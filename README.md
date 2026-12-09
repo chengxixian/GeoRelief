@@ -1,17 +1,20 @@
 # 智绘地形 GeoRelief
 
-基于 **Kotlin + Jetpack Compose (Material 3 Expressive) + OpenGL ES 2.0 + SQLite** 的高精度手机卫星定位地形测绘 Android 应用。通过融合手机多星座 GNSS 定位、NMEA/EGM2008 大地水准面高程改正与手机气压计高频相对高差，在移动走测或定点采样过程中实时重建区域 DEM 数字高程模型、等高线地形图与交互式三维地形模型。
+基于 **Kotlin + Jetpack Compose (Material 3 Expressive) + OpenGL ES 2.0 + SQLite** 的高精度手机卫星定位地形测绘 Android 应用。通过融合手机多星座 GNSS 定位、NMEA/EGM2008 大地水准面高程改正、手机气压计高频相对高差与惯性/步态（ZUPT + 有界 PDR）传感器数据，在移动走测或定点采样过程中实时重建区域 DEM 数字高程模型、等高线地形图与交互式三维地形模型。
 
-> 安装包下载：[Releases v1.0.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.0.0)
+> 安装包下载：[Releases v1.0.2](https://github.com/chengxixian/GeoRelief/releases/tag/v1.0.2)
 
 ---
 
 ## 核心技术亮点
 
-### 1. 高精度高程融合与水准面改正
-- **双状态卡尔曼高程滤波（`ElevationKalmanFilter`）**：
-  - 状态向量 $x = [h_{\text{MSL}}, b_{\text{baro}}]^T$，以手机气压传感器（`Sensor.TYPE_PRESSURE`）捕捉 0.1 m 级快速相对高差变化，同时以质量加权的 GNSS 海拔作为绝对高程锚点，持续估计并抵消天气气压漂移 $b_{\text{baro}}$。
+### 1. 三维惯性-气压-GNSS 高精度融合与水准面改正
+- **垂向无漂移解耦卡尔曼高程滤波（`ElevationKalmanFilter`）**：
+  - 结合 `TYPE_LINEAR_ACCELERATION` 与 `TYPE_ROTATION_VECTOR` 投影地球垂向加速度 $a_{\text{up}}$ 并经高通去直流滤波消除稳态零偏；快环 `[h, v_z]` 与慢环气压偏置 `b` 完全解耦，保证反复上下移动不产生累积高度漂移。
   - 引入基于 `verticalAccuracyMeters`、HDOP、参与解算卫星数、平均载噪比 $C/N_0$ 与解算状态（单点 / DGPS / RTK）的自适应观测方差，并通过 $3.5\sigma$ 马氏距离门控过滤多径跳变野值。
+- **ZUPT 静止零速锁定 + 有界水平 PDR 步态推算（`HorizontalPositionFilter`）**：
+  - 通过滑动窗线性加速度 RMS 自动识别静止状态（ZUPT），在静止打点时锁死垂向速度并阻尼水平抖动。
+  - 结合 `TYPE_STEP_DETECTOR` 步态探测与无万向节锁双轴世界航向角 $\psi$ 进行 2D ENU 航位推算（仅在实时 GNSS 有效且确认步行节律时生效，相邻 GNSS 间最大推算偏移封顶 `2.5 m`），在线校准步长并用马氏距离门控过滤水平多径跳变。
 - **椭球高 → 海拔正高（Orthometric Height）转换**：
   - 优先解析 NMEA `$G*GGA` 报文中的正高与大地水准面差距 $N$（兼容外置差分 / RTK 接收机，并解析 `$G*GST` 精度报文）。
   - 在 Android 14+ 设备上自动调用系统 `android.location.altitude.AltitudeConverter`（本地 EGM2008 模型，无需联网）。
@@ -45,12 +48,14 @@ app/src/main/java/com/georelief/survey/
 │   ├── model/SurveyModels.kt           # 遥测、测区、测点、主题配色与采样参数模型
 │   ├── geo/GeoProjection.kt            # WGS84 局部 ENU 米制正反投影与测地距离
 │   ├── fusion/
-│   │   ├── ElevationKalmanFilter.kt    # 气压计+GNSS 双状态卡尔曼高程滤波器
+│   │   ├── ElevationKalmanFilter.kt    # 惯性+气压+GNSS 解耦无漂移高程滤波器
+│   │   ├── HorizontalPositionFilter.kt # ZUPT 静止锁定 + 有界 PDR 水平卡尔曼滤波器
 │   │   ├── StaticAverager.kt           # 定点逆方差加权平差器
 │   │   └── NmeaParser.kt               # NMEA GGA / GST 校验与解析
 │   └── terrain/TerrainEngine.kt        # IDW DEM 栅格、Horn 坡度、Marching Squares 等高线
 ├── sensor/
 │   ├── BarometerManager.kt             # 气压传感器采集与风噪阻尼平滑
+│   ├── InertialVerticalManager.kt      # 高通垂向线性加速度、双轴航向、ZUPT 与步态管理
 │   └── GnssSurveyManager.kt            # GNSS 位置、星历、NMEA 与 EGM2008 协调器
 ├── service/SurveyForegroundService.kt  # 后台持续测绘前台服务与唤醒锁
 ├── data/
