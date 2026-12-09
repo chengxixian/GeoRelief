@@ -93,6 +93,20 @@ data class SurveyPoint(
     val note: String = ""
 )
 
+enum class ThemeMode(val label: String) {
+    SYSTEM("跟随系统"),
+    LIGHT("浅色"),
+    DARK("深色")
+}
+
+enum class ColorPalette(val label: String, val seedColorHex: Long) {
+    MONET("莫奈动态", 0xFF5B8C7A),
+    FOREST_TEAL("森野青", 0xFF006B58),
+    ALPINE_BLUE("松石蓝", 0xFF00639B),
+    CANYON_AMBER("落日赭", 0xFF9A4520),
+    TWILIGHT_VIOLET("暮山紫", 0xFF6B4FA2)
+}
+
 data class SurveySettings(
     val minDistanceM: Double = 1.5,
     val minElevDeltaM: Double = 0.25,
@@ -100,7 +114,9 @@ data class SurveySettings(
     val maxVAccuracyFilterM: Float = 25f,
     val staticAverageDurationSec: Int = 8,
     val gridCellSizeM: Double = 2.0,
-    val contourIntervalM: Double = 0.5
+    val contourIntervalM: Double = 0.5,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val colorPalette: ColorPalette = ColorPalette.MONET
 )
 
 data class StaticAverageProgress(

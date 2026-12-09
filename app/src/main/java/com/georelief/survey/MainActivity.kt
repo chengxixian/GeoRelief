@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,6 +40,7 @@ import com.georelief.survey.ui.screens.SurveyScreen
 import com.georelief.survey.ui.screens.Terrain3DScreen
 import com.georelief.survey.ui.screens.Topo2DScreen
 import com.georelief.survey.ui.theme.GeoReliefTheme
+import com.georelief.survey.ui.theme.isThemeDark
 
 class MainActivity : ComponentActivity() {
 
@@ -66,7 +68,22 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            GeoReliefTheme {
+            val settings by viewModel.settings.collectAsState()
+            val isDark = isThemeDark(settings.themeMode)
+
+            LaunchedEffect(isDark) {
+                val style = if (isDark) {
+                    SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            }
+
+            GeoReliefTheme(
+                themeMode = settings.themeMode,
+                colorPalette = settings.colorPalette
+            ) {
                 val cs = MaterialTheme.colorScheme
                 val telemetry by viewModel.telemetry.collectAsState()
                 val sessions by viewModel.sessions.collectAsState()
@@ -75,7 +92,6 @@ class MainActivity : ComponentActivity() {
                 val terrainModel by viewModel.terrainModel.collectAsState()
                 val isRecording by viewModel.isRecording.collectAsState()
                 val staticProgress by viewModel.staticProgress.collectAsState()
-                val settings by viewModel.settings.collectAsState()
                 val toastMessage by viewModel.toastMessage.collectAsState()
 
                 var selectedTab by remember { mutableIntStateOf(0) }

@@ -132,7 +132,7 @@ private class TerrainGLSurfaceView(context: Context) : GLSurfaceView(context) {
                         val dy = y - prevY
                         prevX = x
                         prevY = y
-                        renderer.orbitBy(dx * 0.45f, dy * 0.45f)
+                        renderer.orbitBy(-dx * 0.45f, dy * 0.45f)
                         requestRender()
                     }
                 }

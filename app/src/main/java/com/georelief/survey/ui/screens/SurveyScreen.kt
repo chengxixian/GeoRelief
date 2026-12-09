@@ -55,16 +55,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.georelief.survey.domain.model.ColorPalette
 import com.georelief.survey.domain.model.LiveTelemetry
 import com.georelief.survey.domain.model.StaticAverageProgress
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
 import com.georelief.survey.domain.model.SurveySettings
+import com.georelief.survey.domain.model.ThemeMode
 import com.georelief.survey.domain.terrain.TerrainModel
 import com.georelief.survey.ui.components.Terrain2DCanvas
 import java.util.Locale
@@ -419,6 +422,47 @@ fun SurveyScreen(
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("新建测区")
+                    }
+                }
+
+                // Theme Mode (System / Light / Dark)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("明暗模式", color = cs.onSurfaceVariant, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ThemeMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.themeMode == mode,
+                                onClick = { onUpdateSettings { it.copy(themeMode = mode) } },
+                                label = { Text(mode.label, fontSize = 12.sp) },
+                                shape = CircleShape
+                            )
+                        }
+                    }
+                }
+
+                // Color Palette Picker (Monet + Curated Palettes)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("配色方案", color = cs.onSurfaceVariant, fontSize = 12.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ColorPalette.entries.forEach { palette ->
+                            FilterChip(
+                                selected = settings.colorPalette == palette,
+                                onClick = { onUpdateSettings { it.copy(colorPalette = palette) } },
+                                leadingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(12.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(palette.seedColorHex))
+                                    )
+                                },
+                                label = { Text(palette.label, fontSize = 12.sp) },
+                                shape = CircleShape
+                            )
+                        }
                     }
                 }
 

@@ -1,6 +1,7 @@
 package com.georelief.survey.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -11,11 +12,13 @@ import com.georelief.survey.data.SurveyDatabase
 import com.georelief.survey.data.SurveyExporter
 import com.georelief.survey.domain.fusion.StaticAverager
 import com.georelief.survey.domain.geo.GeoProjection
+import com.georelief.survey.domain.model.ColorPalette
 import com.georelief.survey.domain.model.LiveTelemetry
 import com.georelief.survey.domain.model.StaticAverageProgress
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
 import com.georelief.survey.domain.model.SurveySettings
+import com.georelief.survey.domain.model.ThemeMode
 import com.georelief.survey.domain.terrain.TerrainEngine
 import com.georelief.survey.domain.terrain.TerrainModel
 import com.georelief.survey.sensor.GnssSurveyManager
@@ -37,6 +40,7 @@ import kotlin.math.abs
 
 class SurveyViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val prefs = application.getSharedPreferences("georelief_prefs", Context.MODE_PRIVATE)
     private val db = SurveyDatabase(application)
     private val gnssManager = GnssSurveyManager(application)
     private val staticAverager = StaticAverager()
@@ -58,7 +62,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
     private val _isRecording = MutableStateFlow(false)
     val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
 
-    private val _settings = MutableStateFlow(SurveySettings())
+    private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<SurveySettings> = _settings.asStateFlow()
 
     private val _staticProgress = MutableStateFlow(StaticAverageProgress())
@@ -106,7 +110,34 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
     fun updateSettings(transform: (SurveySettings) -> SurveySettings) {
         val updated = transform(_settings.value)
         _settings.value = updated
+        saveSettings(updated)
         rebuildTerrainDebounced()
+    }
+
+    private fun loadSettings(): SurveySettings {
+        val mode = prefs.getString("theme_mode", ThemeMode.SYSTEM.name)
+            ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
+            ?: ThemeMode.SYSTEM
+        val palette = prefs.getString("color_palette", ColorPalette.MONET.name)
+            ?.let { runCatching { ColorPalette.valueOf(it) }.getOrNull() }
+            ?: ColorPalette.MONET
+        return SurveySettings(
+            minDistanceM = prefs.getFloat("min_dist_m", 1.5f).toDouble(),
+            minElevDeltaM = prefs.getFloat("min_elev_delta_m", 0.25f).toDouble(),
+            contourIntervalM = prefs.getFloat("contour_interval_m", 0.5f).toDouble(),
+            themeMode = mode,
+            colorPalette = palette
+        )
+    }
+
+    private fun saveSettings(s: SurveySettings) {
+        prefs.edit()
+            .putString("theme_mode", s.themeMode.name)
+            .putString("color_palette", s.colorPalette.name)
+            .putFloat("min_dist_m", s.minDistanceM.toFloat())
+            .putFloat("min_elev_delta_m", s.minElevDeltaM.toFloat())
+            .putFloat("contour_interval_m", s.contourIntervalM.toFloat())
+            .apply()
     }
 
     suspend fun refreshSessions(selectLatestIfNull: Boolean = false) {
