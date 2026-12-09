@@ -1,0 +1,323 @@
+package com.georelief.survey.sensor
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.location.GnssMeasurementsEvent
+import android.location.GnssStatus
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.location.OnNmeaMessageListener
+import android.location.altitude.AltitudeConverter
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import com.georelief.survey.domain.fusion.ElevationKalmanFilter
+import com.georelief.survey.domain.fusion.NmeaGgaData
+import com.georelief.survey.domain.fusion.NmeaGstData
+import com.georelief.survey.domain.fusion.NmeaParser
+import com.georelief.survey.domain.model.ConstellationStats
+import com.georelief.survey.domain.model.FixQuality
+import com.georelief.survey.domain.model.LiveTelemetry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * Coordinates Android GNSS Location, GnssStatus, NMEA (GGA/GST), Raw Measurements capability,
+ * Android 14+ EGM2008 AltitudeConverter, and Barometer readings into [ElevationKalmanFilter].
+ */
+class GnssSurveyManager(private val context: Context) {
+
+    private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val kalmanFilter = ElevationKalmanFilter()
+    private val altitudeConverter: AltitudeConverter? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) AltitudeConverter() else null
+
+    private val _telemetry = MutableStateFlow(LiveTelemetry())
+    val telemetry: StateFlow<LiveTelemetry> = _telemetry.asStateFlow()
+
+    private val barometerManager = BarometerManager(context) { pressureHpa, baroAltM, ts ->
+        val fused = if (kalmanFilter.isInitialized) {
+            kalmanFilter.updateBarometer(baroAltM, ts)
+        } else {
+            _telemetry.value.fusedAltM
+        }
+        _telemetry.update { cur ->
+            cur.copy(
+                pressureHpa = pressureHpa,
+                baroAltM = baroAltM,
+                baroAvailable = true,
+                fusedAltM = if (kalmanFilter.isInitialized) fused else cur.fusedAltM,
+                baroBiasM = if (kalmanFilter.isInitialized) kalmanFilter.baroBiasM else 0.0,
+                fusedVUncertaintyM = if (kalmanFilter.isInitialized) kalmanFilter.elevationStdM else cur.fusedVUncertaintyM
+            )
+        }
+    }
+
+    @Volatile
+    private var latestGga: NmeaGgaData? = null
+
+    @Volatile
+    private var latestGst: NmeaGstData? = null
+
+    @Volatile
+    private var started = false
+
+    private val locationListener = LocationListener { location ->
+        scope.launch {
+            handleLocation(location)
+        }
+    }
+
+    private val gnssStatusCallback = object : GnssStatus.Callback() {
+        override fun onSatelliteStatusChanged(status: GnssStatus) {
+            val total = status.satelliteCount
+            var used = 0
+            var gps = 0
+            var bds = 0
+            var gal = 0
+            var glo = 0
+            var qzss = 0
+            var cn0Sum = 0.0
+            var cn0Count = 0
+            var maxCn0 = 0.0
+            var dualFreq = false
+
+            for (i in 0 until total) {
+                val cn0 = status.getCn0DbHz(i).toDouble()
+                if (cn0 > 0.0) {
+                    cn0Sum += cn0
+                    cn0Count++
+                    if (cn0 > maxCn0) maxCn0 = cn0
+                }
+                if (status.usedInFix(i)) {
+                    used++
+                }
+                when (status.getConstellationType(i)) {
+                    GnssStatus.CONSTELLATION_GPS -> gps++
+                    GnssStatus.CONSTELLATION_BEIDOU -> bds++
+                    GnssStatus.CONSTELLATION_GALILEO -> gal++
+                    GnssStatus.CONSTELLATION_GLONASS -> glo++
+                    GnssStatus.CONSTELLATION_QZSS -> qzss++
+                }
+                if (status.hasCarrierFrequencyHz(i)) {
+                    val freq = status.getCarrierFrequencyHz(i)
+                    // L5 / E5a / B2a (~1176 MHz) or L2 (~1227 MHz)
+                    if (freq in 1.10e9f..1.30e9f) {
+                        dualFreq = true
+                    }
+                }
+            }
+
+            val stats = ConstellationStats(
+                totalVisible = total,
+                usedInFix = used,
+                gpsCount = gps,
+                bdsCount = bds,
+                galileoCount = gal,
+                glonassCount = glo,
+                qzssCount = qzss,
+                avgCn0DbHz = if (cn0Count > 0) cn0Sum / cn0Count else 0.0,
+                maxCn0DbHz = maxCn0,
+                hasDualFrequency = dualFreq
+            )
+            _telemetry.update { it.copy(constellations = stats) }
+        }
+    }
+
+    private val nmeaListener = OnNmeaMessageListener { message, timestamp ->
+        val trimmed = message.trim()
+        if (trimmed.contains("GGA")) {
+            NmeaParser.parseGga(trimmed, timestamp)?.let { latestGga = it }
+        } else if (trimmed.contains("GST")) {
+            NmeaParser.parseGst(trimmed, timestamp)?.let { latestGst = it }
+        }
+    }
+
+    private val rawMeasCallback = object : GnssMeasurementsEvent.Callback() {
+        override fun onGnssMeasurementsReceived(eventArgs: GnssMeasurementsEvent) {
+            if (!_telemetry.value.rawMeasurementsSupported) {
+                _telemetry.update { it.copy(rawMeasurementsSupported = true) }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun start() {
+        if (started) return
+        started = true
+        _telemetry.update { it.copy(baroAvailable = barometerManager.isAvailable) }
+        barometerManager.start()
+
+        try {
+            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                locationManager.requestLocationUpdates(
+                    LocationManager.GPS_PROVIDER,
+                    1000L,
+                    0f,
+                    locationListener,
+                    Looper.getMainLooper()
+                )
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER)
+            ) {
+                // Keep GPS primary; only fall back to lastKnown if needed
+            }
+        } catch (_: SecurityException) {
+            started = false
+            return
+        }
+
+        try {
+            locationManager.registerGnssStatusCallback(gnssStatusCallback, mainHandler)
+        } catch (_: Exception) {
+        }
+
+        try {
+            locationManager.addNmeaListener(nmeaListener, mainHandler)
+        } catch (_: Exception) {
+        }
+
+        try {
+            locationManager.registerGnssMeasurementsCallback(rawMeasCallback, mainHandler)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun stop() {
+        if (!started) return
+        started = false
+        barometerManager.stop()
+        try {
+            locationManager.removeUpdates(locationListener)
+        } catch (_: Exception) {
+        }
+        try {
+            locationManager.unregisterGnssStatusCallback(gnssStatusCallback)
+        } catch (_: Exception) {
+        }
+        try {
+            locationManager.removeNmeaListener(nmeaListener)
+        } catch (_: Exception) {
+        }
+        try {
+            locationManager.unregisterGnssMeasurementsCallback(rawMeasCallback)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun calibrateBenchmark(knownElevationM: Double) {
+        kalmanFilter.calibrateBenchmark(knownElevationM)
+        _telemetry.update {
+            it.copy(
+                fusedAltM = kalmanFilter.elevationM,
+                baroBiasM = kalmanFilter.baroBiasM,
+                fusedVUncertaintyM = kalmanFilter.elevationStdM
+            )
+        }
+    }
+
+    fun resetFilter() {
+        kalmanFilter.reset()
+    }
+
+    private suspend fun handleLocation(location: Location) {
+        val now = System.currentTimeMillis()
+        val hasValid3dAlt = location.hasAltitude() &&
+            (location.altitude != 0.0 || location.hasVerticalAccuracy())
+        val ellipsoidAlt = if (hasValid3dAlt) location.altitude else _telemetry.value.ellipsoidAltM
+
+        val gga = latestGga?.takeIf { now - it.timestampMs < 4000L }
+        val gst = latestGst?.takeIf { now - it.timestampMs < 4000L }
+
+        var mslAlt = ellipsoidAlt
+        var geoidOffset = _telemetry.value.geoidOffsetM
+        var geoidSource = _telemetry.value.geoidSource
+        var altObserved = false
+
+        // Priority 1: Live NMEA GGA orthometric height + geoid undulation (includes RTK/external GNSS)
+        if (gga?.mslAltitudeM != null) {
+            mslAlt = gga.mslAltitudeM
+            geoidOffset = gga.geoidSeparationM ?: (ellipsoidAlt - mslAlt)
+            geoidSource = "NMEA-GGA"
+            altObserved = true
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && hasValid3dAlt) {
+            // Priority 2: Android 14+ built-in EGM2008 AltitudeConverter
+            try {
+                altitudeConverter?.addMslAltitudeToLocation(context, location)
+                if (location.hasMslAltitude()) {
+                    mslAlt = location.mslAltitudeMeters
+                    geoidOffset = ellipsoidAlt - mslAlt
+                    geoidSource = "EGM2008"
+                    altObserved = true
+                }
+            } catch (_: Exception) {
+                try {
+                    if (altitudeConverter?.tryAddMslAltitudeToLocation(location) == true && location.hasMslAltitude()) {
+                        mslAlt = location.mslAltitudeMeters
+                        geoidOffset = ellipsoidAlt - mslAlt
+                        geoidSource = "EGM2008"
+                        altObserved = true
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        } else if (hasValid3dAlt) {
+            altObserved = true
+        }
+
+        val hAcc = if (location.hasAccuracy()) location.accuracy else 20f
+        val vAcc = when {
+            gst?.altStdM != null -> gst.altStdM.toFloat()
+            location.hasVerticalAccuracy() -> location.verticalAccuracyMeters
+            else -> (hAcc * 1.6f).coerceAtLeast(6f)
+        }
+        val fixQuality = gga?.fixQuality?.takeIf { it != FixQuality.INVALID } ?: FixQuality.GNSS_SINGLE
+        val constStats = _telemetry.value.constellations
+        val satsUsed = maxOf(constStats.usedInFix, gga?.satellitesUsed ?: 0)
+
+        if (altObserved) {
+            kalmanFilter.updateGnss(
+                gnssMslAltM = mslAlt,
+                verticalAccuracyM = vAcc,
+                hdop = gga?.hdop,
+                satellitesUsed = satsUsed,
+                avgCn0DbHz = constStats.avgCn0DbHz,
+                fixQuality = fixQuality,
+                timestampMs = now
+            )
+        }
+
+        _telemetry.update { cur ->
+            cur.copy(
+                latitude = location.latitude,
+                longitude = location.longitude,
+                fusedAltM = if (kalmanFilter.isInitialized) kalmanFilter.elevationM else cur.fusedAltM,
+                rawGnssMslM = if (altObserved) mslAlt else cur.rawGnssMslM,
+                ellipsoidAltM = ellipsoidAlt,
+                geoidOffsetM = geoidOffset,
+                geoidSource = geoidSource,
+                baroBiasM = kalmanFilter.baroBiasM,
+                hAccuracyM = hAcc,
+                vAccuracyM = vAcc,
+                fusedVUncertaintyM = if (kalmanFilter.isInitialized) kalmanFilter.elevationStdM else cur.fusedVUncertaintyM,
+                hdop = gga?.hdop,
+                speedMps = if (location.hasSpeed()) location.speed else 0f,
+                bearingDeg = if (location.hasBearing()) location.bearing else 0f,
+                fixQuality = fixQuality,
+                hasGnssFix = true,
+                lastUpdateMs = now
+            )
+        }
+    }
+}

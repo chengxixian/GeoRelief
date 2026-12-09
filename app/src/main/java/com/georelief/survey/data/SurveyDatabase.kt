@@ -1,0 +1,229 @@
+package com.georelief.survey.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import com.georelief.survey.domain.model.FixQuality
+import com.georelief.survey.domain.model.SurveyPoint
+import com.georelief.survey.domain.model.SurveySession
+
+class SurveyDatabase(context: Context) :
+    SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.setForeignKeyConstraintsEnabled(true)
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE survey_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                origin_lat REAL NOT NULL,
+                origin_lon REAL NOT NULL,
+                is_simulated INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE survey_points (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL REFERENCES survey_sessions(id) ON DELETE CASCADE,
+                timestamp_ms INTEGER NOT NULL,
+                latitude REAL NOT NULL,
+                longitude REAL NOT NULL,
+                east_m REAL NOT NULL,
+                north_m REAL NOT NULL,
+                fused_alt_m REAL NOT NULL,
+                raw_gnss_alt_m REAL NOT NULL,
+                ellipsoid_alt_m REAL NOT NULL,
+                geoid_offset_m REAL NOT NULL,
+                baro_alt_m REAL,
+                pressure_hpa REAL,
+                h_accuracy_m REAL NOT NULL,
+                v_accuracy_m REAL NOT NULL,
+                hdop REAL,
+                satellites_used INTEGER NOT NULL,
+                avg_cn0 REAL NOT NULL,
+                fix_quality INTEGER NOT NULL,
+                is_control_point INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX idx_points_session ON survey_points(session_id, timestamp_ms)")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+    fun createSession(
+        name: String,
+        originLat: Double,
+        originLon: Double,
+        isSimulated: Boolean = false,
+        notes: String = ""
+    ): Long {
+        val now = System.currentTimeMillis()
+        val cv = ContentValues().apply {
+            put("name", name)
+            put("created_at_ms", now)
+            put("updated_at_ms", now)
+            put("origin_lat", originLat)
+            put("origin_lon", originLon)
+            put("is_simulated", if (isSimulated) 1 else 0)
+            put("notes", notes)
+        }
+        return writableDatabase.insertOrThrow("survey_sessions", null, cv)
+    }
+
+    fun updateSessionOrigin(sessionId: Long, originLat: Double, originLon: Double) {
+        val cv = ContentValues().apply {
+            put("origin_lat", originLat)
+            put("origin_lon", originLon)
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+        writableDatabase.update("survey_sessions", cv, "id = ?", arrayOf(sessionId.toString()))
+    }
+
+    fun renameSession(sessionId: Long, newName: String) {
+        val cv = ContentValues().apply {
+            put("name", newName)
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+        writableDatabase.update("survey_sessions", cv, "id = ?", arrayOf(sessionId.toString()))
+    }
+
+    fun deleteSession(sessionId: Long) {
+        writableDatabase.delete("survey_sessions", "id = ?", arrayOf(sessionId.toString()))
+    }
+
+    fun insertPoint(point: SurveyPoint): Long {
+        val db = writableDatabase
+        val id = db.insertOrThrow("survey_points", null, pointToValues(point))
+        val cv = ContentValues().apply { put("updated_at_ms", point.timestampMs) }
+        db.update("survey_sessions", cv, "id = ?", arrayOf(point.sessionId.toString()))
+        return id
+    }
+
+    fun insertPointsBatch(points: List<SurveyPoint>) {
+        if (points.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (pt in points) {
+                db.insertOrThrow("survey_points", null, pointToValues(pt))
+            }
+            val cv = ContentValues().apply { put("updated_at_ms", points.last().timestampMs) }
+            db.update("survey_sessions", cv, "id = ?", arrayOf(points.first().sessionId.toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getAllSessions(): List<SurveySession> {
+        val list = mutableListOf<SurveySession>()
+        val sql = """
+            SELECT s.id, s.name, s.created_at_ms, s.updated_at_ms, s.origin_lat, s.origin_lon,
+                   s.is_simulated, s.notes, COUNT(p.id) AS pt_count
+            FROM survey_sessions s
+            LEFT JOIN survey_points p ON p.session_id = s.id
+            GROUP BY s.id
+            ORDER BY s.updated_at_ms DESC
+        """.trimIndent()
+        readableDatabase.rawQuery(sql, null).use { c ->
+            while (c.moveToNext()) {
+                list += SurveySession(
+                    id = c.getLong(0),
+                    name = c.getString(1),
+                    createdAtMs = c.getLong(2),
+                    updatedAtMs = c.getLong(3),
+                    originLat = c.getDouble(4),
+                    originLon = c.getDouble(5),
+                    isSimulated = c.getInt(6) != 0,
+                    notes = c.getString(7) ?: "",
+                    pointCount = c.getInt(8)
+                )
+            }
+        }
+        return list
+    }
+
+    fun getPointsForSession(sessionId: Long): List<SurveyPoint> {
+        val list = mutableListOf<SurveyPoint>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, session_id, timestamp_ms, latitude, longitude, east_m, north_m,
+                   fused_alt_m, raw_gnss_alt_m, ellipsoid_alt_m, geoid_offset_m,
+                   baro_alt_m, pressure_hpa, h_accuracy_m, v_accuracy_m, hdop,
+                   satellites_used, avg_cn0, fix_quality, is_control_point, note
+            FROM survey_points
+            WHERE session_id = ?
+            ORDER BY timestamp_ms ASC, id ASC
+            """.trimIndent(),
+            arrayOf(sessionId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list += SurveyPoint(
+                    id = c.getLong(0),
+                    sessionId = c.getLong(1),
+                    timestampMs = c.getLong(2),
+                    latitude = c.getDouble(3),
+                    longitude = c.getDouble(4),
+                    eastM = c.getDouble(5),
+                    northM = c.getDouble(6),
+                    fusedAltM = c.getDouble(7),
+                    rawGnssAltM = c.getDouble(8),
+                    ellipsoidAltM = c.getDouble(9),
+                    geoidOffsetM = c.getDouble(10),
+                    baroAltM = if (c.isNull(11)) null else c.getDouble(11),
+                    pressureHpa = if (c.isNull(12)) null else c.getDouble(12),
+                    hAccuracyM = c.getFloat(13),
+                    vAccuracyM = c.getFloat(14),
+                    hdop = if (c.isNull(15)) null else c.getDouble(15),
+                    satellitesUsed = c.getInt(16),
+                    avgCn0 = c.getDouble(17),
+                    fixQuality = FixQuality.fromNmeaCode(c.getInt(18)),
+                    isControlPoint = c.getInt(19) != 0,
+                    note = c.getString(20) ?: ""
+                )
+            }
+        }
+        return list
+    }
+
+    private fun pointToValues(p: SurveyPoint) = ContentValues().apply {
+        put("session_id", p.sessionId)
+        put("timestamp_ms", p.timestampMs)
+        put("latitude", p.latitude)
+        put("longitude", p.longitude)
+        put("east_m", p.eastM)
+        put("north_m", p.northM)
+        put("fused_alt_m", p.fusedAltM)
+        put("raw_gnss_alt_m", p.rawGnssAltM)
+        put("ellipsoid_alt_m", p.ellipsoidAltM)
+        put("geoid_offset_m", p.geoidOffsetM)
+        if (p.baroAltM != null) put("baro_alt_m", p.baroAltM) else putNull("baro_alt_m")
+        if (p.pressureHpa != null) put("pressure_hpa", p.pressureHpa) else putNull("pressure_hpa")
+        put("h_accuracy_m", p.hAccuracyM)
+        put("v_accuracy_m", p.vAccuracyM)
+        if (p.hdop != null) put("hdop", p.hdop) else putNull("hdop")
+        put("satellites_used", p.satellitesUsed)
+        put("avg_cn0", p.avgCn0)
+        put("fix_quality", p.fixQuality.code)
+        put("is_control_point", if (p.isControlPoint) 1 else 0)
+        put("note", p.note)
+    }
+
+    companion object {
+        private const val DB_NAME = "georelief_survey.db"
+        private const val DB_VERSION = 1
+    }
+}

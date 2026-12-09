@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">智绘地形 GeoRelief</string>
+    <string name="survey_channel_name">高精度地形测绘采集</string>
+    <string name="survey_channel_desc">在后台持续记录卫星定位与气压计融合三维高程数据</string>
+</resources>

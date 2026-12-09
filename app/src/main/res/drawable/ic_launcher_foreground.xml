@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Topographic contour rings -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#00A88A"
+        android:strokeWidth="2.4"
+        android:pathData="M24,68 C26,45 40,28 58,28 C76,28 86,44 84,65 C82,80 68,84 50,82 C34,80 23,78 24,68 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#00D4AA"
+        android:strokeWidth="2.6"
+        android:pathData="M34,64 C35,48 45,38 57,38 C70,38 76,49 74,62 C72,72 62,74 50,73 C40,72 33,71 34,64 Z" />
+    <path
+        android:fillColor="#1A00D4AA"
+        android:strokeColor="#FFB020"
+        android:strokeWidth="2.8"
+        android:pathData="M44,59 C45,51 50,47 57,47 C64,47 67,53 65,60 C63,65 57,66 51,65 C46,64 43,63 44,59 Z" />
+    <!-- Summit crosshair -->
+    <path
+        android:fillColor="#FFB020"
+        android:pathData="M55,56m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0" />
+</vector>
