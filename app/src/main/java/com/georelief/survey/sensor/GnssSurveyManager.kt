@@ -346,6 +346,7 @@ class GnssSurveyManager(private val context: Context) {
                 bearingDeg = if (location.hasBearing()) location.bearing else 0f,
                 fixQuality = fixQuality,
                 hasGnssFix = true,
+                hasValidAltitude = cur.hasValidAltitude || altObserved,
                 lastUpdateMs = now
             )
         }

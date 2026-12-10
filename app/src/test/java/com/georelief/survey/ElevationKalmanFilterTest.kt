@@ -39,9 +39,9 @@ class ElevationKalmanFilterTest {
             ts += 500L
             kf.updateBarometer(105.0 + step * 0.5, ts)
         }
-        assertTrue("Fused height should reflect +4m climb quickly", abs(kf.elevationM - 104.0) < 0.8)
+        assertTrue("Fused height should reflect +4m climb accurately", abs(kf.elevationM - 104.0) < 0.2)
 
-        // Sudden 25m GNSS multipath spike should be rejected by Mahalanobis gate
+        // Sudden 25m GNSS multipath spike should be rejected by barometer-anchored gate
         val spikeAccepted = kf.updateGnss(
             gnssMslAltM = 129.0,
             verticalAccuracyM = 2.5f,
@@ -52,7 +52,53 @@ class ElevationKalmanFilterTest {
             timestampMs = ts + 500L
         )
         assertFalse(spikeAccepted)
-        assertTrue(abs(kf.elevationM - 104.0) < 0.8)
+        assertTrue(abs(kf.elevationM - 104.0) < 0.2)
+    }
+
+    @Test
+    fun repeatedUpAndDownCyclesProduceZeroCumulativeDriftAnchoredToBarometer() {
+        val kf = ElevationKalmanFilter()
+        var ts = 1_000L
+        val baseMsl = 120.0
+        val baseBaro = 126.5 // true bias = +6.5 m
+
+        // Calibrate absolute MSL altitude with satellite + barometer
+        kf.calibrateWithSatelliteAndBarometer(
+            calibratedElevationM = baseMsl,
+            elevationSigmaM = 0.6,
+            meanBaroAltM = baseBaro,
+            timestampMs = ts
+        )
+        assertEquals(baseMsl, kf.elevationM, 1e-6)
+        assertEquals(6.5, kf.baroBiasM, 1e-6)
+
+        // Move up +6m and down -6m for 20 full cycles while GNSS has lag and +/-3m noise
+        for (cycle in 1..20) {
+            // Ascend +6m in 6 steps
+            for (step in 1..6) {
+                ts += 500L
+                val deltaH = step.toDouble()
+                kf.updateBarometer(baseBaro + deltaH, ts)
+                if (step % 2 == 0) {
+                    // Lagged & noisy GNSS reading
+                    val laggedNoisyGnss = baseMsl + (deltaH - 2.0) + (if (cycle % 2 == 0) 2.5 else -2.5)
+                    kf.updateGnss(laggedNoisyGnss, 3.0f, 1.4, 14, 33.0, FixQuality.GNSS_SINGLE, ts)
+                }
+            }
+            assertEquals(baseMsl + 6.0, kf.elevationM, 0.15)
+
+            // Descend back to base level in 6 steps
+            for (step in 5 downTo 0) {
+                ts += 500L
+                val deltaH = step.toDouble()
+                kf.updateBarometer(baseBaro + deltaH, ts)
+                if (step % 2 == 0) {
+                    val laggedNoisyGnss = baseMsl + (deltaH + 2.0) + (if (cycle % 2 == 0) -2.2 else 2.2)
+                    kf.updateGnss(laggedNoisyGnss, 3.0f, 1.4, 14, 33.0, FixQuality.GNSS_SINGLE, ts)
+                }
+            }
+            assertEquals("Returning to start height after cycle $cycle must not drift", baseMsl, kf.elevationM, 0.15)
+        }
     }
 
     @Test
@@ -67,7 +113,7 @@ class ElevationKalmanFilterTest {
     }
 
     @Test
-    fun satelliteAndBarometerCalibrationFiltersOutliersAndLocksBias() {
+    fun satelliteAndBarometerCalibrationPreservesAbsoluteMslAltitudeAndLocksBias() {
         val calibrator = AltitudeCalibrator()
         val gnssReadings = listOf(210.1, 209.9, 210.2, 238.0, 210.0, 209.8)
         for (alt in gnssReadings) {
@@ -96,16 +142,17 @@ class ElevationKalmanFilterTest {
     }
 
     @Test
-    fun stationaryAntiDriftGuardPreventsBarometerDriftWithoutAffectingAltitude() {
+    fun stationaryAntiDriftGuardSuppressesMicroJitterWithoutMutatingBaroBias() {
         val kf = ElevationKalmanFilter()
         kf.calibrateWithSatelliteAndBarometer(120.0, 0.5, 125.0, 1000L)
         kf.setStationary(true)
 
-        // Simulate wind gust / weather pressure drift while user stands completely still
+        // Small barometer micro-jitter (< 0.12m) while standing still must not drift height or bias
         for (i in 1..10) {
-            kf.updateBarometer(125.0 + i * 0.25, 1000L + i * 500L)
+            val jitter = if (i % 2 == 0) 0.08 else -0.08
+            kf.updateBarometer(125.0 + jitter, 1000L + i * 500L)
         }
-        assertEquals("Elevation should remain locked while stationary", 120.0, kf.elevationM, 1e-6)
-        assertTrue("Barometer bias should absorb ambient drift", kf.baroBiasM > 5.5)
+        assertEquals("Elevation should remain locked against micro-jitter", 120.0, kf.elevationM, 1e-6)
+        assertEquals("Barometer bias must not be corrupted by stationary jitter", 5.0, kf.baroBiasM, 1e-6)
     }
 }

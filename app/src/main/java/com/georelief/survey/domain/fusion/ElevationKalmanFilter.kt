@@ -7,88 +7,106 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * 2-State Elevation Kalman Filter fusing GNSS orthometric (MSL) altitude with
- * high-rate Barometric altimeter readings.
+ * Barometer-Anchored Decoupled Elevation Filter.
  *
- * State vector x = [h, b]^T:
- *   h : true orthometric elevation (meters above MSL)
- *   b : barometric altitude bias (h_baro = h + b) caused by ambient atmospheric pressure drift
- *
- * High-rate barometer updates instantaneously capture relative slope/step changes (0.05-0.15 m),
- * while quality-weighted GNSS updates continuously anchor absolute height and track slow weather drift in b.
- *
- * Accelerometer data is NEVER used to compute altitude; only a binary stationary flag from the
- * accelerometer anti-drift guard is accepted to freeze random-walk elevation drift while standing still.
+ * Design principles:
+ * 1. **Barometer as primary real-time anchor**: Once calibrated/initialized, altitude is strictly
+ *    anchored to the stable barometer: `h = baroAltM - b`. Vertical movement (`updateBarometer`)
+ *    NEVER leaks into or mutates the barometric bias `b`, guaranteeing zero cumulative drift
+ *    even after dozens of repeated up-and-down cycles.
+ * 2. **Barometer-calibrated GNSS bias tracking**: Incoming GNSS orthometric altitudes are
+ *    continuously validated against the barometer anchor (`b_obs = baroAltM - gnssAltM`).
+ *    Multipath spikes and GNSS lag during vertical motion (`|dz/dt| > 0.35 m/s`) are rejected;
+ *    only consistent GNSS observations slowly track real atmospheric pressure drift in `b`
+ *    via a decoupled 1D Kalman bias filter with strict per-update rate limiting.
+ * 3. **Accelerometer strictly for anti-drift**: Accelerometer data NEVER computes altitude.
+ *    The binary `stationary` flag only suppresses micro-jitter when standing still without
+ *    corrupting `b`.
  */
 class ElevationKalmanFilter {
 
     private var h = 0.0
     private var b = 0.0
 
-    // 2x2 symmetric covariance matrix P = [[p00, p01], [p10, p11]]
-    private var p00 = 100.0
-    private var p01 = 0.0
-    private var p11 = 100.0
+    // Standalone GNSS variance (used only when no barometer is present)
+    private var pHeightGnssOnly = 100.0
+    // Decoupled 1D variance for barometric pressure bias b (m^2)
+    private var pBias = 16.0
 
     private var initialized = false
     private var stationary = false
     private var lastBaroAltM: Double? = null
-    private var lastUpdateMs = 0L
+    private var prevBaroAltM: Double? = null
+    private var lastBaroMs = 0L
+    private var lastGnssMs = 0L
+    private var baroVerticalSpeedMps = 0.0
     private var consecutiveGnssOutliers = 0
+    private var isCalibratedAnchor = false
 
-    // Process noise spectral densities (tuned for pedestrian/field terrain surveying)
-    private val qElevationWalkM2PerSec = 0.85   // allows natural walking climbs/descents (~0.92 m/sqrt(s))
-    private val qBaroBiasDriftM2PerSec = 0.0004 // atmospheric drift ~2 cm/sqrt(s)
-    private val rBaroBaseM2 = 0.09 * 0.09        // barometer measurement noise ~9 cm 1-sigma
+    // Ultra-slow weather pressure drift variance (~0.01 m/sqrt(s), ~0.08 m/min)
+    private val qWeatherBiasDriftM2PerSec = 0.0001
+    // Barometer repeatability floor (~5 cm 1-sigma)
+    private val rBaroNoiseM2 = 0.05 * 0.05
 
     val isInitialized: Boolean get() = initialized
     val isStationary: Boolean get() = stationary
     val elevationM: Double get() = h
     val baroBiasM: Double get() = b
-    val elevationStdM: Double get() = sqrt(max(0.001, p00))
+    val elevationStdM: Double
+        get() = if (lastBaroAltM != null) {
+            sqrt(max(rBaroNoiseM2, pBias + rBaroNoiseM2))
+        } else {
+            sqrt(max(0.01, pHeightGnssOnly))
+        }
 
     @Synchronized
     fun reset() {
         initialized = false
         stationary = false
+        isCalibratedAnchor = false
         h = 0.0
         b = 0.0
-        p00 = 100.0
-        p01 = 0.0
-        p11 = 100.0
+        pHeightGnssOnly = 100.0
+        pBias = 16.0
         lastBaroAltM = null
-        lastUpdateMs = 0L
+        prevBaroAltM = null
+        lastBaroMs = 0L
+        lastGnssMs = 0L
+        baroVerticalSpeedMps = 0.0
         consecutiveGnssOutliers = 0
     }
 
     /**
      * Updates the stationary anti-drift flag from the accelerometer drift guard.
-     * Does NOT alter altitude directly; only suppresses elevation drift while stationary.
+     * Accelerometer NEVER participates in altitude calculation.
      */
     @Synchronized
     fun setStationary(isStationary: Boolean) {
         stationary = isStationary
+        if (isStationary) {
+            baroVerticalSpeedMps = 0.0
+        }
     }
 
     /**
-     * Calibrates the filter to a known benchmark elevation (e.g., survey control monument).
+     * Calibrates the filter to a known benchmark MSL elevation and locks the barometer anchor.
      */
     @Synchronized
     fun calibrateBenchmark(knownElevationM: Double) {
         h = knownElevationM
-        p00 = 0.04 // 0.2m 1-sigma trust at calibrated point
+        pHeightGnssOnly = 0.04
         lastBaroAltM?.let { baro ->
             b = baro - knownElevationM
-            p01 = 0.0
-            p11 = 0.25
+            pBias = 0.04
         }
         initialized = true
+        isCalibratedAnchor = true
         consecutiveGnssOutliers = 0
     }
 
     /**
-     * Calibrates the filter using a joint GNSS + Barometer static calibration result.
-     * Anchors absolute orthometric elevation and locks the ambient barometric altitude bias.
+     * Calibrates the filter using a joint Satellite (GNSS MSL) + Barometer calibration result.
+     * Locks absolute MSL altitude and establishes the barometer anchor offset `b = baroAlt - mslAlt`.
      */
     @Synchronized
     fun calibrateWithSatelliteAndBarometer(
@@ -97,64 +115,59 @@ class ElevationKalmanFilter {
         meanBaroAltM: Double?,
         timestampMs: Long = System.currentTimeMillis()
     ) {
+        val sigmaSq = (elevationSigmaM * elevationSigmaM).coerceIn(0.04, 4.0)
         h = calibratedElevationM
-        p00 = (elevationSigmaM * elevationSigmaM).coerceIn(0.04, 4.0)
+        pHeightGnssOnly = sigmaSq
         val baroRef = meanBaroAltM ?: lastBaroAltM
         if (baroRef != null) {
             lastBaroAltM = baroRef
+            prevBaroAltM = baroRef
+            lastBaroMs = timestampMs
             b = baroRef - calibratedElevationM
-            p01 = 0.0
-            p11 = 0.16
+            pBias = sigmaSq.coerceAtMost(0.64)
         }
         initialized = true
-        lastUpdateMs = timestampMs
+        isCalibratedAnchor = true
+        lastGnssMs = timestampMs
+        baroVerticalSpeedMps = 0.0
         consecutiveGnssOutliers = 0
     }
 
+    /**
+     * Primary real-time elevation update anchored to the barometer.
+     * Vertical motion NEVER alters `b`, eliminating cumulative up/down drift.
+     */
     @Synchronized
     fun updateBarometer(baroAltM: Double, timestampMs: Long): Double {
+        val prev = prevBaroAltM
+        if (prev != null && lastBaroMs > 0L) {
+            val dt = ((timestampMs - lastBaroMs) / 1000.0).coerceIn(0.02, 5.0)
+            val instVz = (baroAltM - prev) / dt
+            baroVerticalSpeedMps = 0.35 * instVz + 0.65 * baroVerticalSpeedMps
+        }
+        prevBaroAltM = baroAltM
         lastBaroAltM = baroAltM
+        lastBaroMs = timestampMs
+
         if (!initialized) {
-            // Wait for first GNSS anchor or initialize bias once GNSS arrives
-            lastUpdateMs = timestampMs
             return baroAltM
         }
 
-        predictTo(timestampMs)
-
-        // Anti-drift guard: while stationary, absorb small barometric wind/weather fluctuations
-        // into the pressure bias b instead of drifting the locked elevation h.
+        val anchoredAlt = baroAltM - b
         if (stationary) {
-            val innovation = baroAltM - (h + b)
-            b += 0.15 * innovation
-            return h
+            // While completely stationary, suppress tiny wind-gust jitter (< 0.12 m)
+            // without ever mutating the barometer bias `b`.
+            if (abs(anchoredAlt - h) < 0.12) {
+                return h
+            }
         }
-
-        // Measurement model: z = h + b + v, H = [1, 1]
-        val y = baroAltM - (h + b)
-        val s = p00 + 2.0 * p01 + p11 + rBaroBaseM2
-        if (s <= 1e-9) return h
-
-        val k0 = (p00 + p01) / s
-        val k1 = (p01 + p11) / s
-
-        h += k0 * y
-        b += k1 * y
-
-        val newP00 = p00 - k0 * (p00 + p01)
-        val newP01 = p01 - k0 * (p01 + p11)
-        val newP11 = p11 - k1 * (p01 + p11)
-
-        p00 = max(1e-4, newP00)
-        p01 = newP01
-        p11 = max(1e-4, newP11)
-
+        h = anchoredAlt
         return h
     }
 
     /**
-     * Updates filter with a GNSS orthometric altitude observation.
-     * Returns true if the observation was accepted, false if rejected as a multipath outlier.
+     * Calibrates GNSS altitude observations against the stable barometer anchor.
+     * Returns true if accepted, false if rejected as a multipath spike or motion-lag outlier.
      */
     @Synchronized
     fun updateGnss(
@@ -177,74 +190,97 @@ class ElevationKalmanFilter {
 
         if (!initialized) {
             h = gnssMslAltM
-            p00 = rGnss.coerceAtLeast(0.25)
-            p01 = 0.0
+            pHeightGnssOnly = rGnss.coerceAtLeast(0.25)
             lastBaroAltM?.let { baro ->
                 b = baro - gnssMslAltM
-                p11 = rGnss.coerceAtLeast(1.0)
+                pBias = rGnss.coerceIn(0.25, 16.0)
             } ?: run {
                 b = 0.0
-                p11 = 100.0
+                pBias = 16.0
             }
             initialized = true
-            lastUpdateMs = timestampMs
+            lastGnssMs = timestampMs
             consecutiveGnssOutliers = 0
             return true
         }
 
-        predictTo(timestampMs)
+        val dtGnss = if (lastGnssMs > 0L) {
+            ((timestampMs - lastGnssMs) / 1000.0).coerceIn(0.0, 15.0)
+        } else {
+            1.0
+        }
+        lastGnssMs = timestampMs
 
-        // Measurement model: z = h + v, H = [1, 0]
-        val y = gnssMslAltM - h
-        val s = p00 + rGnss
-        if (s <= 1e-9) return false
+        val baro = lastBaroAltM
+        if (baro != null) {
+            // Barometer-anchored mode: use GNSS ONLY to slowly calibrate atmospheric bias `b`.
+            // 1. Predict slow weather drift on bias variance
+            pBias = (pBias + qWeatherBiasDriftM2PerSec * dtGnss).coerceAtMost(25.0)
 
-        // Innovation gating: reject sudden multipath jumps (> 3.5 sigma),
-        // unless 4 consecutive fixes agree (indicates real re-convergence / post-tunnel shift).
-        val mahalanobisSq = (y * y) / s
-        if (mahalanobisSq > 12.25 && abs(y) > 3.0) {
-            consecutiveGnssOutliers++
-            if (consecutiveGnssOutliers < 4) {
+            // 2. Compute residual against the barometer-anchored altitude
+            val baroAnchoredAlt = baro - b
+            val residual = gnssMslAltM - baroAnchoredAlt
+            val innovationVar = pBias + rGnss
+            if (innovationVar <= 1e-9) return false
+
+            // 3. Reject GNSS lag during active vertical climbs/descents (barometer is authoritative)
+            if (abs(baroVerticalSpeedMps) > 0.35 && abs(residual) > 0.8) {
                 return false
             }
-            // Re-converge gently when persistent offset occurs
-            p00 += rGnss * 0.5
+
+            // 4. Mahalanobis gating anchored on barometer: reject GNSS multipath spikes (> 3.0 sigma)
+            val mahalanobisSq = (residual * residual) / innovationVar
+            if (mahalanobisSq > 9.0 && abs(residual) > 2.5) {
+                consecutiveGnssOutliers++
+                if (consecutiveGnssOutliers < 5) {
+                    return false
+                }
+                // Only gently relax if 5 consecutive fixes agree on a persistent shift
+                pBias += rGnss * 0.15
+            }
+            consecutiveGnssOutliers = 0
+
+            // 5. Decoupled ultra-slow 1D Kalman update on barometer bias `b`
+            //    b_obs = baro - gnssMslAltM, so (b_obs - b) = -residual
+            val kBias = pBias / (pBias + rGnss)
+            val rawDeltaB = -kBias * residual
+
+            // Clamp single-step bias shift when calibrated so noisy GNSS cannot pull the anchor
+            val maxStep = if (isCalibratedAnchor) {
+                (0.04 * dtGnss.coerceAtLeast(0.5)).coerceIn(0.02, 0.15)
+            } else {
+                (0.25 * dtGnss.coerceAtLeast(0.5)).coerceIn(0.10, 1.0)
+            }
+            val deltaB = rawDeltaB.coerceIn(-maxStep, maxStep)
+
+            b += deltaB
+            pBias = max(0.02, (1.0 - kBias) * pBias)
+
+            // Re-anchor altitude strictly to barometer - b
+            h = baro - b
+            return true
+        } else {
+            // Fallback when device has no barometer: 1D GNSS Kalman filter with stationary lock
+            val elevNoise = if (stationary) 0.0 else 0.35
+            pHeightGnssOnly += elevNoise * dtGnss
+
+            val y = gnssMslAltM - h
+            val s = pHeightGnssOnly + rGnss
+            if (s <= 1e-9) return false
+
+            val mahalanobisSq = (y * y) / s
+            if (mahalanobisSq > 12.25 && abs(y) > 3.0) {
+                consecutiveGnssOutliers++
+                if (consecutiveGnssOutliers < 4) return false
+                pHeightGnssOnly += rGnss * 0.5
+            }
+            consecutiveGnssOutliers = 0
+
+            val k = pHeightGnssOnly / (pHeightGnssOnly + rGnss)
+            h += k * y
+            pHeightGnssOnly = max(0.01, (1.0 - k) * pHeightGnssOnly)
+            return true
         }
-        consecutiveGnssOutliers = 0
-
-        val k0 = p00 / (p00 + rGnss)
-        val k1 = p01 / (p00 + rGnss)
-
-        h += k0 * y
-        b += k1 * y
-
-        val oldP00 = p00
-        val oldP01 = p01
-        p00 = max(1e-4, oldP00 - k0 * oldP00)
-        p01 = oldP01 - k0 * oldP01
-        p11 = max(1e-4, p11 - k1 * oldP01)
-
-        return true
-    }
-
-    private fun predictTo(timestampMs: Long) {
-        if (lastUpdateMs == 0L) {
-            lastUpdateMs = timestampMs
-            return
-        }
-        val dt = ((timestampMs - lastUpdateMs) / 1000.0).coerceIn(0.0, 10.0)
-        lastUpdateMs = timestampMs
-        if (dt <= 0.0) return
-
-        // When stationary (detected by accelerometer anti-drift guard), freeze elevation
-        // random-walk growth so height does not drift while standing still.
-        val elevNoise = when {
-            stationary -> 0.0
-            lastBaroAltM != null -> qElevationWalkM2PerSec
-            else -> 0.35
-        }
-        p00 += elevNoise * dt
-        p11 += qBaroBiasDriftM2PerSec * dt
     }
 
     companion object {

@@ -278,8 +278,8 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         durationSec: Int = 5
     ) {
         val initialTelemetry = telemetry.value
-        if (!initialTelemetry.hasGnssFix) {
-            showToast("尚未获得卫星3D定位，请移至室外开阔处后再使用卫星和气压校准高度")
+        if (!initialTelemetry.hasGnssFix || !initialTelemetry.hasValidAltitude) {
+            showToast("尚未获得有效的卫星海拔高度（3D定位），请移至室外开阔处等待海拔就绪后再校准")
             return
         }
         if (_calibrationState.value.isCalibrating) return
@@ -292,8 +292,8 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             val totalTicks = durationSec * 2
             for (tick in 1..totalTicks) {
                 val cur = telemetry.value
-                if (cur.hasGnssFix) {
-                    val gnssAlt = if (cur.rawGnssMslM != 0.0) cur.rawGnssMslM else cur.fusedAltM
+                if (cur.hasGnssFix && cur.hasValidAltitude) {
+                    val gnssAlt = cur.rawGnssMslM
                     altitudeCalibrator.addGnssSample(
                         gnssMslAltM = gnssAlt,
                         verticalAccuracyM = cur.vAccuracyM,
@@ -403,7 +403,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             showToast(
-                "高度校准完成(${modeDesc})：${String.format(Locale.US, "%.2f", result.calibratedAltM)}m (±${String.format(Locale.US, "%.2f", result.sigmaVerticalM)}m)"
+                "当前海拔校准完成(${modeDesc})：海拔 ${String.format(Locale.US, "%.2f", result.calibratedAltM)}m (±${String.format(Locale.US, "%.2f", result.sigmaVerticalM)}m)"
             )
         }
     }

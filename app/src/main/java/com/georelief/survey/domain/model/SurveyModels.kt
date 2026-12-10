@@ -55,6 +55,7 @@ data class LiveTelemetry(
     val constellations: ConstellationStats = ConstellationStats(),
     val rawMeasurementsSupported: Boolean = false,
     val hasGnssFix: Boolean = false,
+    val hasValidAltitude: Boolean = false,
     val lastUpdateMs: Long = 0L
 )
 
@@ -133,7 +134,7 @@ data class StaticAverageProgress(
 )
 
 /**
- * State of satellite + barometer altitude calibration before and during surveying.
+ * State of satellite + barometer absolute MSL altitude calibration before and during surveying.
  */
 data class AltitudeCalibrationState(
     val isCalibrating: Boolean = false,

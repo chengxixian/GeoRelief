@@ -391,10 +391,10 @@ fun SurveyScreen(
                             )
                             val calibLabel = if (calibrationState.isCalibrated) {
                                 val calAlt = calibrationState.calibratedAltM ?: telemetry.fusedAltM
-                                val baroTag = if (calibrationState.usedBarometer) "卫星+气压已校准" else "卫星已校准"
+                                val baroTag = if (calibrationState.usedBarometer) "卫星+气压已校准海拔" else "卫星已校准海拔"
                                 "$baroTag · ${String.format(Locale.US, "%.2f", calAlt)}m"
                             } else {
-                                "未校准高度 · 测绘前将使用卫星+气压校准"
+                                "未校准海拔 · 测绘前将使用卫星+气压校准当前海拔"
                             }
                             Text(
                                 text = calibLabel,
@@ -878,7 +878,7 @@ private fun CalibrationProgressPill(
                 val estText = state.liveEstimateAltM?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
                 val baroPart = telemetry.pressureHpa?.let { " · ${String.format(Locale.US, "%.1f", it)}hPa" } ?: ""
                 Text(
-                    text = "卫星+气压校准 ${state.elapsedSec}/${state.targetSec}s · ${estText}m$baroPart",
+                    text = "卫星+气压校准海拔 ${state.elapsedSec}/${state.targetSec}s · 海拔 ${estText}m$baroPart",
                     color = cs.onPrimaryContainer,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 12.sp
