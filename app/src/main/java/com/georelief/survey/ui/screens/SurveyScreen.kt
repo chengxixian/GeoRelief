@@ -25,11 +25,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddLocationAlt
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.GpsFixed
+import androidx.compose.material.icons.filled.Landscape
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -61,9 +66,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.georelief.survey.domain.model.AltitudeCalibrationState
 import com.georelief.survey.domain.model.ColorPalette
 import com.georelief.survey.domain.model.LiveTelemetry
 import com.georelief.survey.domain.model.StaticAverageProgress
+import com.georelief.survey.domain.model.SurfaceMeasureState
+import com.georelief.survey.domain.model.SurfacePatch
+import com.georelief.survey.domain.model.SurfacePatchType
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
 import com.georelief.survey.domain.model.SurveySettings
@@ -78,14 +87,23 @@ fun SurveyScreen(
     telemetry: LiveTelemetry,
     activeSession: SurveySession?,
     points: List<SurveyPoint>,
+    surfacePatches: List<SurfacePatch>,
     terrain: TerrainModel?,
     isRecording: Boolean,
     staticProgress: StaticAverageProgress,
+    calibrationState: AltitudeCalibrationState,
+    surfaceMeasureState: SurfaceMeasureState,
     settings: SurveySettings,
     hasLocationPermission: Boolean,
     onRequestPermissions: () -> Unit,
     onToggleRecording: () -> Unit,
     onNewSessionAndRecord: (String?) -> Unit,
+    onCalibrateCurrentAltitude: () -> Unit,
+    onCancelCalibration: () -> Unit,
+    onStartSurfaceMeasure: (SurfacePatchType) -> Unit,
+    onCaptureSurfacePoint: () -> Unit,
+    onFinishSurfaceMeasure: () -> Unit,
+    onCancelSurfaceMeasure: () -> Unit,
     onManualControlPoint: () -> Unit,
     onStartStaticAverage: () -> Unit,
     onCancelStaticAverage: () -> Unit,
@@ -97,6 +115,7 @@ fun SurveyScreen(
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showCalibrateDialog by remember { mutableStateOf(false) }
     var showNewSessionDialog by remember { mutableStateOf(false) }
+    var showSurfaceChoiceDialog by remember { mutableStateOf(false) }
 
     if (isRecording) {
         // FULL-SCREEN LIVE TOPOGRAPHIC CONTOUR PREVIEW
@@ -107,6 +126,8 @@ fun SurveyScreen(
                 liveTelemetry = telemetry,
                 isLiveSession = activeSession != null && !activeSession.isSimulated,
                 fullScreenMode = true,
+                surfacePatches = surfacePatches,
+                draftSurfacePoints = surfaceMeasureState.collectedPoints,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -138,8 +159,11 @@ fun SurveyScreen(
                     .statusBarsPadding()
                     .padding(16.dp)
             ) {
+                val calibSuffix = if (calibrationState.calibrationCount > 0) {
+                    " · 校准${calibrationState.calibrationCount}"
+                } else ""
                 Text(
-                    text = "${if (telemetry.hasGnssFix) String.format(Locale.US, "%.2f", telemetry.fusedAltM) else "--"} m · ${points.size}点",
+                    text = "${if (telemetry.hasGnssFix) String.format(Locale.US, "%.2f", telemetry.fusedAltM) else "--"} m · ${points.size}点$calibSuffix",
                     color = cs.onSurface,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
@@ -148,37 +172,99 @@ fun SurveyScreen(
                 )
             }
 
-            // Bottom-right: Compact Settings Trigger
-            FilledTonalIconButton(
-                onClick = { showSettingsSheet = true },
-                shape = RoundedCornerShape(20.dp),
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = cs.secondaryContainer.copy(alpha = 0.92f),
-                    contentColor = cs.onSecondaryContainer
-                ),
+            // Bottom Floating Area: Calibration / Static Progress + Action Bar
+            Column(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(16.dp)
-                    .size(54.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Default.Settings, contentDescription = "设置")
-            }
+                if (calibrationState.isCalibrating) {
+                    CalibrationProgressPill(
+                        state = calibrationState,
+                        telemetry = telemetry,
+                        onCancel = onCancelCalibration,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
 
-            // Static Averaging Progress Pill (if active mid-survey)
-            if (staticProgress.isRunning) {
-                StaticProgressPill(
-                    progress = staticProgress,
-                    onCancel = onCancelStaticAverage,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .navigationBarsPadding()
-                        .padding(start = 16.dp, end = 82.dp, bottom = 16.dp)
-                )
+                if (staticProgress.isRunning) {
+                    StaticProgressPill(
+                        progress = staticProgress,
+                        onCancel = onCancelStaticAverage,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (surfaceMeasureState.isActive) {
+                    SurfaceMeasureBar(
+                        state = surfaceMeasureState,
+                        onCapturePoint = onCaptureSurfacePoint,
+                        onFinish = onFinishSurfaceMeasure,
+                        onCancel = onCancelSurfaceMeasure,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Mid-survey Satellite + Barometer Altitude Calibration Button
+                        Button(
+                            onClick = onCalibrateCurrentAltitude,
+                            enabled = !calibrationState.isCalibrating,
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = cs.primary.copy(alpha = 0.94f),
+                                contentColor = cs.onPrimary
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(54.dp)
+                        ) {
+                            Icon(Icons.Default.MyLocation, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("校准当前高度", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+
+                        // Flat Ground / Slope Quick Measure Trigger
+                        FilledTonalButton(
+                            onClick = { showSurfaceChoiceDialog = true },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = cs.tertiaryContainer.copy(alpha = 0.94f),
+                                contentColor = cs.onTertiaryContainer
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            modifier = Modifier.height(54.dp)
+                        ) {
+                            Icon(Icons.Default.Landscape, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("平地/坡面", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        }
+
+                        // Compact Settings Trigger
+                        FilledTonalIconButton(
+                            onClick = { showSettingsSheet = true },
+                            shape = RoundedCornerShape(20.dp),
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = cs.secondaryContainer.copy(alpha = 0.92f),
+                                contentColor = cs.onSecondaryContainer
+                            ),
+                            modifier = Modifier.size(54.dp)
+                        ) {
+                            Icon(Icons.Default.Settings, contentDescription = "设置")
+                        }
+                    }
+                }
             }
         }
     } else {
-        // STANDBY HERO SCREEN: Big Elevation + 2 Bottom Buttons (开始移动测绘 + 设置)
+        // STANDBY HERO SCREEN: Big Elevation + Calibration Status + Bottom Controls
         Column(
             modifier = modifier
                 .fillMaxSize()
@@ -230,7 +316,7 @@ fun SurveyScreen(
                 }
             }
 
-            // Center Hero Elevation Card (Big Altitude Number)
+            // Center Hero Elevation Card (Big Altitude Number + Calibration Status)
             Surface(
                 color = cs.surfaceContainerLow,
                 shape = RoundedCornerShape(36.dp),
@@ -239,7 +325,7 @@ fun SurveyScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 40.dp),
+                        .padding(horizontal = 24.dp, vertical = 34.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
@@ -258,7 +344,7 @@ fun SurveyScreen(
                                 "--.--"
                             },
                             color = cs.primary,
-                            fontSize = 68.sp,
+                            fontSize = 66.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace
                         )
@@ -272,7 +358,7 @@ fun SurveyScreen(
                         )
                     }
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
                     val accuracyText = if (telemetry.hasGnssFix) {
                         "垂直 ±${String.format(Locale.US, "%.2f", telemetry.fusedVUncertaintyM)} m · 水平 ±${String.format(Locale.US, "%.1f", telemetry.hAccuracyM)} m"
                     } else {
@@ -285,14 +371,49 @@ fun SurveyScreen(
                         fontSize = 12.sp
                     )
 
+                    Spacer(Modifier.height(14.dp))
+
+                    // Altitude Calibration Status Pill
+                    Surface(
+                        color = if (calibrationState.isCalibrated) cs.primaryContainer else cs.tertiaryContainer,
+                        shape = CircleShape
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (calibrationState.isCalibrated) Icons.Default.CheckCircle else Icons.Default.Tune,
+                                contentDescription = null,
+                                tint = if (calibrationState.isCalibrated) cs.onPrimaryContainer else cs.onTertiaryContainer,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            val calibLabel = if (calibrationState.isCalibrated) {
+                                val calAlt = calibrationState.calibratedAltM ?: telemetry.fusedAltM
+                                val baroTag = if (calibrationState.usedBarometer) "卫星+气压已校准" else "卫星已校准"
+                                "$baroTag · ${String.format(Locale.US, "%.2f", calAlt)}m"
+                            } else {
+                                "未校准高度 · 测绘前将使用卫星+气压校准"
+                            }
+                            Text(
+                                text = calibLabel,
+                                color = if (calibrationState.isCalibrated) cs.onPrimaryContainer else cs.onTertiaryContainer,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+
                     if (activeSession != null) {
-                        Spacer(Modifier.height(16.dp))
+                        Spacer(Modifier.height(12.dp))
                         Surface(
                             color = cs.secondaryContainer,
                             shape = CircleShape
                         ) {
+                            val patchSuffix = if (surfacePatches.isNotEmpty()) " · ${surfacePatches.size}面片" else ""
                             Text(
-                                text = "${activeSession.name} · ${points.size} 点",
+                                text = "${activeSession.name} · ${points.size} 点$patchSuffix",
                                 color = cs.onSecondaryContainer,
                                 fontSize = 12.sp,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
@@ -302,60 +423,126 @@ fun SurveyScreen(
                 }
             }
 
-            // Static Averaging Progress (if running while standing)
-            if (staticProgress.isRunning) {
-                StaticProgressPill(
-                    progress = staticProgress,
-                    onCancel = onCancelStaticAverage,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            } else {
-                Spacer(Modifier.height(4.dp))
+            // Active Progress Bars (Calibration / Static Average / Surface Measure)
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (calibrationState.isCalibrating) {
+                    CalibrationProgressPill(
+                        state = calibrationState,
+                        telemetry = telemetry,
+                        onCancel = onCancelCalibration,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (staticProgress.isRunning) {
+                    StaticProgressPill(
+                        progress = staticProgress,
+                        onCancel = onCancelStaticAverage,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (surfaceMeasureState.isActive) {
+                    SurfaceMeasureBar(
+                        state = surfaceMeasureState,
+                        onCapturePoint = onCaptureSurfacePoint,
+                        onFinish = onFinishSurfaceMeasure,
+                        onCancel = onCancelSurfaceMeasure,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
 
-            // Bottom Row: ONLY 2 Buttons (开始移动测绘 + 设置)
-            Row(
+            // Bottom Action Area: Calibrate Current Altitude + Start Moving Survey + Settings
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Button(
-                    onClick = onToggleRecording,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = cs.primary,
-                        contentColor = cs.onPrimary
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(64.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(22.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("开始移动测绘", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    FilledTonalButton(
+                        onClick = onCalibrateCurrentAltitude,
+                        enabled = !calibrationState.isCalibrating,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = cs.tertiaryContainer,
+                            contentColor = cs.onTertiaryContainer
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Default.MyLocation, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("校准当前高度", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+
+                    FilledTonalButton(
+                        onClick = { showSurfaceChoiceDialog = true },
+                        shape = CircleShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = cs.secondaryContainer,
+                            contentColor = cs.onSecondaryContainer
+                        ),
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Icon(Icons.Default.Landscape, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("平地/坡面", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
 
-                FilledTonalButton(
-                    onClick = { showSettingsSheet = true },
-                    shape = RoundedCornerShape(24.dp),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = cs.secondaryContainer,
-                        contentColor = cs.onSecondaryContainer
-                    ),
-                    contentPadding = PaddingValues(horizontal = 18.dp),
-                    modifier = Modifier.height(64.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Settings, contentDescription = "设置", modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("设置", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Button(
+                        onClick = onToggleRecording,
+                        enabled = !calibrationState.isCalibrating,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = cs.primary,
+                            contentColor = cs.onPrimary
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(62.dp)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(22.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (calibrationState.isCalibrated) "开始移动测绘" else "校准并开始测绘",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = { showSettingsSheet = true },
+                        shape = RoundedCornerShape(24.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = cs.secondaryContainer,
+                            contentColor = cs.onSecondaryContainer
+                        ),
+                        contentPadding = PaddingValues(horizontal = 18.dp),
+                        modifier = Modifier.height(62.dp)
+                    ) {
+                        Icon(Icons.Default.Settings, contentDescription = "设置", modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("设置", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
     }
 
-    // Settings & Surveying Tools Bottom Sheet (All moved buttons & telemetry details live here)
+    // Settings & Surveying Tools Bottom Sheet
     if (showSettingsSheet) {
         ModalBottomSheet(
             onDismissRequest = { showSettingsSheet = false },
@@ -373,11 +560,44 @@ fun SurveyScreen(
             ) {
                 Text("测绘设置与工具", style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
 
-                // Tools moved out of main screen
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    FilledTonalButton(
+                        onClick = {
+                            showSettingsSheet = false
+                            onCalibrateCurrentAltitude()
+                        },
+                        enabled = !calibrationState.isCalibrating,
+                        shape = CircleShape
+                    ) {
+                        Icon(Icons.Default.MyLocation, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("校准当前高度")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            showSettingsSheet = false
+                            onStartSurfaceMeasure(SurfacePatchType.FLAT)
+                        },
+                        shape = CircleShape
+                    ) {
+                        Icon(Icons.Default.CropSquare, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("测平地(≥3点)")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            showSettingsSheet = false
+                            onStartSurfaceMeasure(SurfacePatchType.SLOPE)
+                        },
+                        shape = CircleShape
+                    ) {
+                        Icon(Icons.Default.Landscape, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("测坡面(≥3点)")
+                    }
                     FilledTonalButton(
                         onClick = {
                             showSettingsSheet = false
@@ -410,7 +630,7 @@ fun SurveyScreen(
                     ) {
                         Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("高程标定")
+                        Text("已知水准点标定")
                     }
                     FilledTonalButton(
                         onClick = {
@@ -521,6 +741,11 @@ fun SurveyScreen(
                             fontSize = 11.sp
                         )
                         Text(
+                            text = "气压偏置 ${String.format(Locale.US, "%+.2f", telemetry.baroBiasM)}m · 校准次数 ${calibrationState.calibrationCount}",
+                            color = cs.onSurfaceVariant,
+                            fontSize = 11.sp
+                        )
+                        Text(
                             text = "北斗 ${c.bdsCount} · GPS ${c.gpsCount} · Galileo ${c.galileoCount} · GLONASS ${c.glonassCount} · C/N0 ${String.format(Locale.US, "%.1f", c.avgCn0DbHz)}dBHz",
                             color = cs.onSurfaceVariant,
                             fontSize = 11.sp
@@ -531,6 +756,50 @@ fun SurveyScreen(
         }
     }
 
+    if (showSurfaceChoiceDialog) {
+        AlertDialog(
+            onDismissRequest = { showSurfaceChoiceDialog = false },
+            title = { Text("平地 / 坡面现场测绘") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "选择地形类型后，依次测量 3 个以上边界点即可自动拟合生成；也可前往「二维」页从已测点中选取 3 个以上点生成。",
+                        fontSize = 13.sp,
+                        color = cs.onSurfaceVariant
+                    )
+                    Button(
+                        onClick = {
+                            showSurfaceChoiceDialog = false
+                            onStartSurfaceMeasure(SurfacePatchType.FLAT)
+                        },
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.CropSquare, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("测量平地（≥3 个点）")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            showSurfaceChoiceDialog = false
+                            onStartSurfaceMeasure(SurfacePatchType.SLOPE)
+                        },
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Landscape, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("测量坡面（≥3 个点）")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showSurfaceChoiceDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
     if (showCalibrateDialog) {
         var inputElev by remember {
             mutableStateOf(
@@ -539,7 +808,7 @@ fun SurveyScreen(
         }
         AlertDialog(
             onDismissRequest = { showCalibrateDialog = false },
-            title = { Text("水准点标定") },
+            title = { Text("已知水准点标定") },
             text = {
                 OutlinedTextField(
                     value = inputElev,
@@ -584,6 +853,115 @@ fun SurveyScreen(
                 TextButton(onClick = { showNewSessionDialog = false }) { Text("取消") }
             }
         )
+    }
+}
+
+@Composable
+private fun CalibrationProgressPill(
+    state: AltitudeCalibrationState,
+    telemetry: LiveTelemetry,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val cs = MaterialTheme.colorScheme
+    Surface(
+        color = cs.primaryContainer,
+        shape = RoundedCornerShape(24.dp),
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val estText = state.liveEstimateAltM?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
+                val baroPart = telemetry.pressureHpa?.let { " · ${String.format(Locale.US, "%.1f", it)}hPa" } ?: ""
+                Text(
+                    text = "卫星+气压校准 ${state.elapsedSec}/${state.targetSec}s · ${estText}m$baroPart",
+                    color = cs.onPrimaryContainer,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp
+                )
+                TextButton(onClick = onCancel, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                    Text("取消", color = cs.error, fontSize = 12.sp)
+                }
+            }
+            Text(
+                text = "请保持静止 · 卫星 ${state.gnssSampleCount} 帧 / 气压 ${state.baroSampleCount} 帧",
+                color = cs.onPrimaryContainer.copy(alpha = 0.8f),
+                fontSize = 11.sp
+            )
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(
+                progress = { state.elapsedSec.toFloat() / state.targetSec.coerceAtLeast(1) },
+                color = cs.primary,
+                trackColor = cs.surfaceContainerHighest,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+private fun SurfaceMeasureBar(
+    state: SurfaceMeasureState,
+    onCapturePoint: () -> Unit,
+    onFinish: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val cs = MaterialTheme.colorScheme
+    val count = state.collectedPoints.size
+    Surface(
+        color = cs.surfaceContainerHigh.copy(alpha = 0.96f),
+        shape = RoundedCornerShape(24.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${state.type.label}采点模式 · 已采 $count 个点（需 ≥3）",
+                    color = cs.onSurface,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+                TextButton(onClick = onCancel, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                    Text("取消", color = cs.error, fontSize = 12.sp)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onCapturePoint,
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.AddLocationAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("采当前点", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Button(
+                    onClick = onFinish,
+                    enabled = count >= 3,
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("生成${state.type.label}", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
     }
 }
 

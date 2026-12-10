@@ -1,9 +1,11 @@
 package com.georelief.survey
 
+import com.georelief.survey.domain.fusion.AltitudeCalibrator
 import com.georelief.survey.domain.fusion.ElevationKalmanFilter
 import com.georelief.survey.domain.model.FixQuality
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -62,5 +64,48 @@ class ElevationKalmanFilterTest {
 
         assertEquals(148.50, kf.elevationM, 1e-4)
         assertEquals(152.30 - 148.50, kf.baroBiasM, 1e-4)
+    }
+
+    @Test
+    fun satelliteAndBarometerCalibrationFiltersOutliersAndLocksBias() {
+        val calibrator = AltitudeCalibrator()
+        val gnssReadings = listOf(210.1, 209.9, 210.2, 238.0, 210.0, 209.8)
+        for (alt in gnssReadings) {
+            calibrator.addGnssSample(
+                gnssMslAltM = alt,
+                verticalAccuracyM = 2.0f,
+                hdop = 1.1,
+                satellitesUsed = 16,
+                avgCn0DbHz = 35.0,
+                fixQuality = FixQuality.GNSS_SINGLE
+            )
+            calibrator.addBaroSample(baroAltM = 216.5, pressureHpa = 988.2)
+        }
+
+        val res = calibrator.computeResult()
+        assertNotNull(res)
+        res!!
+        assertTrue(res.usedBarometer)
+        assertEquals(210.0, res.calibratedAltM, 0.25)
+        assertEquals(6.5, res.baroBiasM!!, 0.25)
+
+        val kf = ElevationKalmanFilter()
+        kf.calibrateWithSatelliteAndBarometer(res.calibratedAltM, res.sigmaVerticalM, res.meanBaroAltM, 5000L)
+        assertEquals(res.calibratedAltM, kf.elevationM, 1e-4)
+        assertEquals(res.baroBiasM!!, kf.baroBiasM, 1e-4)
+    }
+
+    @Test
+    fun stationaryAntiDriftGuardPreventsBarometerDriftWithoutAffectingAltitude() {
+        val kf = ElevationKalmanFilter()
+        kf.calibrateWithSatelliteAndBarometer(120.0, 0.5, 125.0, 1000L)
+        kf.setStationary(true)
+
+        // Simulate wind gust / weather pressure drift while user stands completely still
+        for (i in 1..10) {
+            kf.updateBarometer(125.0 + i * 0.25, 1000L + i * 500L)
+        }
+        assertEquals("Elevation should remain locked while stationary", 120.0, kf.elevationM, 1e-6)
+        assertTrue("Barometer bias should absorb ambient drift", kf.baroBiasM > 5.5)
     }
 }

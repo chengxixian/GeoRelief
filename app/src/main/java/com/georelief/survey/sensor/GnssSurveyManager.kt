@@ -30,7 +30,8 @@ import kotlinx.coroutines.launch
 
 /**
  * Coordinates Android GNSS Location, GnssStatus, NMEA (GGA/GST), Raw Measurements capability,
- * Android 14+ EGM2008 AltitudeConverter, and Barometer readings into [ElevationKalmanFilter].
+ * Android 14+ EGM2008 AltitudeConverter, Barometer readings, and an Accelerometer stationary
+ * anti-drift guard (accelerometer is strictly used to prevent drift, never for altitude calculation).
  */
 class GnssSurveyManager(private val context: Context) {
 
@@ -44,6 +45,11 @@ class GnssSurveyManager(private val context: Context) {
 
     private val _telemetry = MutableStateFlow(LiveTelemetry())
     val telemetry: StateFlow<LiveTelemetry> = _telemetry.asStateFlow()
+
+    private val driftGuard = AccelerometerDriftGuard(context) { isStationary ->
+        kalmanFilter.setStationary(isStationary)
+        _telemetry.update { it.copy(isStationary = isStationary) }
+    }
 
     private val barometerManager = BarometerManager(context) { pressureHpa, baroAltM, ts ->
         val fused = if (kalmanFilter.isInitialized) {
@@ -157,6 +163,7 @@ class GnssSurveyManager(private val context: Context) {
         started = true
         _telemetry.update { it.copy(baroAvailable = barometerManager.isAvailable) }
         barometerManager.start()
+        driftGuard.start()
 
         try {
             if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
@@ -175,6 +182,8 @@ class GnssSurveyManager(private val context: Context) {
             }
         } catch (_: SecurityException) {
             started = false
+            barometerManager.stop()
+            driftGuard.stop()
             return
         }
 
@@ -198,6 +207,7 @@ class GnssSurveyManager(private val context: Context) {
         if (!started) return
         started = false
         barometerManager.stop()
+        driftGuard.stop()
         try {
             locationManager.removeUpdates(locationListener)
         } catch (_: Exception) {
@@ -218,6 +228,26 @@ class GnssSurveyManager(private val context: Context) {
 
     fun calibrateBenchmark(knownElevationM: Double) {
         kalmanFilter.calibrateBenchmark(knownElevationM)
+        _telemetry.update {
+            it.copy(
+                fusedAltM = kalmanFilter.elevationM,
+                baroBiasM = kalmanFilter.baroBiasM,
+                fusedVUncertaintyM = kalmanFilter.elevationStdM
+            )
+        }
+    }
+
+    fun calibrateWithSatelliteAndBarometer(
+        calibratedElevationM: Double,
+        elevationSigmaM: Double,
+        meanBaroAltM: Double?
+    ) {
+        kalmanFilter.calibrateWithSatelliteAndBarometer(
+            calibratedElevationM = calibratedElevationM,
+            elevationSigmaM = elevationSigmaM,
+            meanBaroAltM = meanBaroAltM,
+            timestampMs = System.currentTimeMillis()
+        )
         _telemetry.update {
             it.copy(
                 fusedAltM = kalmanFilter.elevationM,

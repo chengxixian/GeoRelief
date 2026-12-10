@@ -5,8 +5,13 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.georelief.survey.domain.model.FixQuality
+import com.georelief.survey.domain.model.SurfacePatch
+import com.georelief.survey.domain.model.SurfacePatchType
+import com.georelief.survey.domain.model.SurfaceVertex2D
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
+import org.json.JSONArray
+import org.json.JSONObject
 
 class SurveyDatabase(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
@@ -59,9 +64,38 @@ class SurveyDatabase(context: Context) :
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX idx_points_session ON survey_points(session_id, timestamp_ms)")
+        createSurfacePatchesTable(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            createSurfacePatchesTable(db)
+        }
+    }
+
+    private fun createSurfacePatchesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS surface_patches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL REFERENCES survey_sessions(id) ON DELETE CASCADE,
+                type TEXT NOT NULL,
+                name TEXT NOT NULL,
+                polygon_json TEXT NOT NULL,
+                source_point_ids_json TEXT NOT NULL,
+                plane_a REAL NOT NULL,
+                plane_b REAL NOT NULL,
+                plane_c REAL NOT NULL,
+                slope_deg REAL NOT NULL,
+                aspect_deg REAL NOT NULL,
+                area_m2 REAL NOT NULL,
+                rmse_m REAL NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_patches_session ON surface_patches(session_id, created_at_ms)")
+    }
 
     fun createSession(
         name: String,
@@ -126,6 +160,92 @@ class SurveyDatabase(context: Context) :
         } finally {
             db.endTransaction()
         }
+    }
+
+    fun insertSurfacePatch(patch: SurfacePatch): Long {
+        val polyJson = JSONArray().apply {
+            for (v in patch.polygonVertices) {
+                put(JSONObject().apply {
+                    put("e", v.eastM)
+                    put("n", v.northM)
+                })
+            }
+        }.toString()
+        val idsJson = JSONArray().apply {
+            for (pid in patch.sourcePointIds) {
+                put(pid)
+            }
+        }.toString()
+
+        val cv = ContentValues().apply {
+            put("session_id", patch.sessionId)
+            put("type", patch.type.name)
+            put("name", patch.name)
+            put("polygon_json", polyJson)
+            put("source_point_ids_json", idsJson)
+            put("plane_a", patch.planeA)
+            put("plane_b", patch.planeB)
+            put("plane_c", patch.planeC)
+            put("slope_deg", patch.slopeDeg)
+            put("aspect_deg", patch.aspectDeg)
+            put("area_m2", patch.areaM2)
+            put("rmse_m", patch.rmseM)
+            put("created_at_ms", patch.createdAtMs)
+        }
+        return writableDatabase.insertOrThrow("surface_patches", null, cv)
+    }
+
+    fun getSurfacePatchesForSession(sessionId: Long): List<SurfacePatch> {
+        val list = mutableListOf<SurfacePatch>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, session_id, type, name, polygon_json, source_point_ids_json,
+                   plane_a, plane_b, plane_c, slope_deg, aspect_deg, area_m2, rmse_m, created_at_ms
+            FROM surface_patches
+            WHERE session_id = ?
+            ORDER BY created_at_ms ASC, id ASC
+            """.trimIndent(),
+            arrayOf(sessionId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val vertices = mutableListOf<SurfaceVertex2D>()
+                runCatching {
+                    val arr = JSONArray(c.getString(4))
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.getJSONObject(i)
+                        vertices += SurfaceVertex2D(obj.getDouble("e"), obj.getDouble("n"))
+                    }
+                }
+                val pointIds = mutableListOf<Long>()
+                runCatching {
+                    val arr = JSONArray(c.getString(5))
+                    for (i in 0 until arr.length()) {
+                        pointIds += arr.getLong(i)
+                    }
+                }
+                list += SurfacePatch(
+                    id = c.getLong(0),
+                    sessionId = c.getLong(1),
+                    type = SurfacePatchType.fromName(c.getString(2)),
+                    name = c.getString(3),
+                    polygonVertices = vertices,
+                    sourcePointIds = pointIds,
+                    planeA = c.getDouble(6),
+                    planeB = c.getDouble(7),
+                    planeC = c.getDouble(8),
+                    slopeDeg = c.getDouble(9),
+                    aspectDeg = c.getDouble(10),
+                    areaM2 = c.getDouble(11),
+                    rmseM = c.getDouble(12),
+                    createdAtMs = c.getLong(13)
+                )
+            }
+        }
+        return list
+    }
+
+    fun deleteSurfacePatch(patchId: Long) {
+        writableDatabase.delete("surface_patches", "id = ?", arrayOf(patchId.toString()))
     }
 
     fun getAllSessions(): List<SurveySession> {
@@ -224,6 +344,6 @@ class SurveyDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "georelief_survey.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 }

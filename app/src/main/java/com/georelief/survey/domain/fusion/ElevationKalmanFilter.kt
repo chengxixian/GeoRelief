@@ -16,6 +16,9 @@ import kotlin.math.sqrt
  *
  * High-rate barometer updates instantaneously capture relative slope/step changes (0.05-0.15 m),
  * while quality-weighted GNSS updates continuously anchor absolute height and track slow weather drift in b.
+ *
+ * Accelerometer data is NEVER used to compute altitude; only a binary stationary flag from the
+ * accelerometer anti-drift guard is accepted to freeze random-walk elevation drift while standing still.
  */
 class ElevationKalmanFilter {
 
@@ -28,6 +31,7 @@ class ElevationKalmanFilter {
     private var p11 = 100.0
 
     private var initialized = false
+    private var stationary = false
     private var lastBaroAltM: Double? = null
     private var lastUpdateMs = 0L
     private var consecutiveGnssOutliers = 0
@@ -38,6 +42,7 @@ class ElevationKalmanFilter {
     private val rBaroBaseM2 = 0.09 * 0.09        // barometer measurement noise ~9 cm 1-sigma
 
     val isInitialized: Boolean get() = initialized
+    val isStationary: Boolean get() = stationary
     val elevationM: Double get() = h
     val baroBiasM: Double get() = b
     val elevationStdM: Double get() = sqrt(max(0.001, p00))
@@ -45,6 +50,7 @@ class ElevationKalmanFilter {
     @Synchronized
     fun reset() {
         initialized = false
+        stationary = false
         h = 0.0
         b = 0.0
         p00 = 100.0
@@ -53,6 +59,15 @@ class ElevationKalmanFilter {
         lastBaroAltM = null
         lastUpdateMs = 0L
         consecutiveGnssOutliers = 0
+    }
+
+    /**
+     * Updates the stationary anti-drift flag from the accelerometer drift guard.
+     * Does NOT alter altitude directly; only suppresses elevation drift while stationary.
+     */
+    @Synchronized
+    fun setStationary(isStationary: Boolean) {
+        stationary = isStationary
     }
 
     /**
@@ -71,6 +86,31 @@ class ElevationKalmanFilter {
         consecutiveGnssOutliers = 0
     }
 
+    /**
+     * Calibrates the filter using a joint GNSS + Barometer static calibration result.
+     * Anchors absolute orthometric elevation and locks the ambient barometric altitude bias.
+     */
+    @Synchronized
+    fun calibrateWithSatelliteAndBarometer(
+        calibratedElevationM: Double,
+        elevationSigmaM: Double,
+        meanBaroAltM: Double?,
+        timestampMs: Long = System.currentTimeMillis()
+    ) {
+        h = calibratedElevationM
+        p00 = (elevationSigmaM * elevationSigmaM).coerceIn(0.04, 4.0)
+        val baroRef = meanBaroAltM ?: lastBaroAltM
+        if (baroRef != null) {
+            lastBaroAltM = baroRef
+            b = baroRef - calibratedElevationM
+            p01 = 0.0
+            p11 = 0.16
+        }
+        initialized = true
+        lastUpdateMs = timestampMs
+        consecutiveGnssOutliers = 0
+    }
+
     @Synchronized
     fun updateBarometer(baroAltM: Double, timestampMs: Long): Double {
         lastBaroAltM = baroAltM
@@ -81,6 +121,14 @@ class ElevationKalmanFilter {
         }
 
         predictTo(timestampMs)
+
+        // Anti-drift guard: while stationary, absorb small barometric wind/weather fluctuations
+        // into the pressure bias b instead of drifting the locked elevation h.
+        if (stationary) {
+            val innovation = baroAltM - (h + b)
+            b += 0.15 * innovation
+            return h
+        }
 
         // Measurement model: z = h + b + v, H = [1, 1]
         val y = baroAltM - (h + b)
@@ -188,9 +236,13 @@ class ElevationKalmanFilter {
         lastUpdateMs = timestampMs
         if (dt <= 0.0) return
 
-        // If no barometer has reported recently, let elevation uncertainty grow more gently
-        // so standalone GNSS still smooths cleanly.
-        val elevNoise = if (lastBaroAltM != null) qElevationWalkM2PerSec else 0.35
+        // When stationary (detected by accelerometer anti-drift guard), freeze elevation
+        // random-walk growth so height does not drift while standing still.
+        val elevNoise = when {
+            stationary -> 0.0
+            lastBaroAltM != null -> qElevationWalkM2PerSec
+            else -> 0.35
+        }
         p00 += elevNoise * dt
         p11 += qBaroBiasDriftM2PerSec * dt
     }

@@ -4,10 +4,10 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -41,15 +41,21 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.georelief.survey.domain.geo.GeoProjection
 import com.georelief.survey.domain.model.LiveTelemetry
+import com.georelief.survey.domain.model.SurfacePatch
+import com.georelief.survey.domain.model.SurfacePatchType
+import com.georelief.survey.domain.model.SurfaceVertex2D
 import com.georelief.survey.domain.model.SurveyPoint
+import com.georelief.survey.domain.terrain.SurfacePatchEngine
 import com.georelief.survey.domain.terrain.TerrainEngine
 import com.georelief.survey.domain.terrain.TerrainModel
 import java.util.Locale
@@ -61,6 +67,7 @@ import kotlin.math.min
 /**
  * Interactive offline 2D Topographic Contour & Hypsometric Heatmap Canvas
  * styled with Material 3 Expressive + Monet colors.
+ * Supports displaying flat/sloped SurfacePatches, calibration points, and tap-to-select points.
  */
 @Composable
 fun Terrain2DCanvas(
@@ -72,15 +79,24 @@ fun Terrain2DCanvas(
     showTrack: Boolean = true,
     showContourLabels: Boolean = true,
     fullScreenMode: Boolean = false,
+    surfacePatches: List<SurfacePatch> = emptyList(),
+    selectedPointIds: Set<Long> = emptySet(),
+    draftSurfacePoints: List<SurveyPoint> = emptyList(),
+    onPointTapped: ((SurveyPoint) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val cs = MaterialTheme.colorScheme
     var userZoom by remember(terrain?.originLat, terrain?.originLon) { mutableFloatStateOf(1f) }
     var panOffset by remember(terrain?.originLat, terrain?.originLon) { mutableStateOf(Offset.Zero) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
     val canvasBg = Color(0xFF0A1014)
     val trackColor = cs.primary
     val controlPointColor = cs.tertiary
+    val calibrationPointColor = Color(0xFF00E5FF)
+    val selectedPointColor = Color(0xFFFFD54F)
+    val flatPatchColor = Color(0xFF26C6DA)
+    val slopePatchColor = Color(0xFFFFB300)
     val liveMarkerColor = cs.primary
 
     val labelPaint = remember {
@@ -99,6 +115,15 @@ fun Terrain2DCanvas(
             style = Paint.Style.FILL
         }
     }
+    val patchLabelPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            color = android.graphics.Color.WHITE
+            textSize = 24f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+    }
     val gridTextPaint = remember {
         Paint().apply {
             isAntiAlias = true
@@ -109,6 +134,7 @@ fun Terrain2DCanvas(
     }
 
     val containerShape = if (fullScreenMode) RectangleShape else RoundedCornerShape(28.dp)
+    val effectivePatches = if (surfacePatches.isNotEmpty()) surfacePatches else terrain?.surfacePatches.orEmpty()
 
     Box(
         modifier = modifier
@@ -118,14 +144,48 @@ fun Terrain2DCanvas(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
+                .onSizeChanged { canvasSize = it }
                 .pointerInput(terrain) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         userZoom = (userZoom * zoom).coerceIn(0.45f, 8.0f)
                         panOffset += pan
                     }
                 }
+                .pointerInput(terrain, points, onPointTapped, userZoom, panOffset, canvasSize) {
+                    if (onPointTapped != null && terrain != null && points.isNotEmpty()) {
+                        detectTapGestures { tapOffset ->
+                            val w = canvasSize.width.toFloat()
+                            val h = canvasSize.height.toFloat()
+                            if (w <= 0f || h <= 0f) return@detectTapGestures
+                            val pad = if (fullScreenMode) 72f else 48f
+                            val worldW = max(1.0, terrain.widthM)
+                            val worldH = max(1.0, terrain.heightM)
+                            val baseScale = min((w - pad * 2f) / worldW.toFloat(), (h - pad * 2f) / worldH.toFloat())
+                            val scale = baseScale * userZoom
+                            val centerWorldE = terrain.minEastM + worldW * 0.5
+                            val centerWorldN = terrain.minNorthM + worldH * 0.5
+                            val screenCenterX = w * 0.5f + panOffset.x
+                            val screenCenterY = h * 0.5f + panOffset.y
+
+                            var bestPt: SurveyPoint? = null
+                            var bestDistSq = 48f * 48f
+                            for (pt in points) {
+                                val sx = screenCenterX + ((pt.eastM - centerWorldE) * scale).toFloat()
+                                val sy = screenCenterY - ((pt.northM - centerWorldN) * scale).toFloat()
+                                val dx = sx - tapOffset.x
+                                val dy = sy - tapOffset.y
+                                val dSq = dx * dx + dy * dy
+                                if (dSq < bestDistSq) {
+                                    bestDistSq = dSq
+                                    bestPt = pt
+                                }
+                            }
+                            bestPt?.let { onPointTapped(it) }
+                        }
+                    }
+                }
         ) {
-            if (terrain == null || points.isEmpty()) {
+            if (terrain == null || (points.isEmpty() && effectivePatches.isEmpty())) {
                 // Draw subtle live position radar if live & waiting for first point
                 if (isLiveSession && liveTelemetry.hasGnssFix) {
                     val center = Offset(size.width * 0.5f, size.height * 0.5f)
@@ -220,6 +280,46 @@ fun Terrain2DCanvas(
                 }
             }
 
+            // 2.5 Flat & Sloped Surface Patches Overlay
+            for (patch in effectivePatches) {
+                if (patch.polygonVertices.size < 3) continue
+                val patchColor = if (patch.type == SurfacePatchType.FLAT) flatPatchColor else slopePatchColor
+                val path = Path()
+                var cx = 0.0
+                var cy = 0.0
+                patch.polygonVertices.forEachIndexed { idx, v ->
+                    cx += v.eastM
+                    cy += v.northM
+                    val pt = toScreen(v.eastM, v.northM)
+                    if (idx == 0) path.moveTo(pt.x, pt.y) else path.lineTo(pt.x, pt.y)
+                }
+                path.close()
+                drawPath(path = path, color = patchColor.copy(alpha = 0.22f), style = Fill)
+                drawPath(
+                    path = path,
+                    color = patchColor.copy(alpha = 0.92f),
+                    style = Stroke(width = 3.2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+
+                val centerPx = toScreen(cx / patch.polygonVertices.size, cy / patch.polygonVertices.size)
+                val label = if (patch.type == SurfacePatchType.FLAT) {
+                    "${patch.name} ${String.format(Locale.US, "%.2f", patch.planeC)}m"
+                } else {
+                    "${patch.name} ${String.format(Locale.US, "%.1f", patch.slopeDeg)}°"
+                }
+                val tw = patchLabelPaint.measureText(label)
+                drawContext.canvas.nativeCanvas.drawRoundRect(
+                    centerPx.x - tw * 0.5f - 10f,
+                    centerPx.y - 24f,
+                    centerPx.x + tw * 0.5f + 10f,
+                    centerPx.y + 8f,
+                    10f,
+                    10f,
+                    labelBgPaint
+                )
+                drawContext.canvas.nativeCanvas.drawText(label, centerPx.x, centerPx.y, patchLabelPaint)
+            }
+
             // 3. Marching Squares Contour Lines + Non-overlapping Index Labels
             val placedLabels = mutableListOf<Offset>()
             for (contour in terrain.contours) {
@@ -271,7 +371,33 @@ fun Terrain2DCanvas(
                 }
             }
 
-            // 4. Survey Track & Control Points
+            // 3.5 Draft Polygon Preview (when measuring or selecting >= 3 points)
+            val previewPts = when {
+                draftSurfacePoints.size >= 2 -> draftSurfacePoints
+                selectedPointIds.size >= 3 -> points.filter { it.id in selectedPointIds }
+                else -> emptyList()
+            }
+            if (previewPts.size >= 3) {
+                val hull = SurfacePatchEngine.computeConvexHull(
+                    previewPts.map { SurfaceVertex2D(it.eastM, it.northM) }
+                )
+                if (hull.size >= 3) {
+                    val hullPath = Path()
+                    hull.forEachIndexed { idx, v ->
+                        val pt = toScreen(v.eastM, v.northM)
+                        if (idx == 0) hullPath.moveTo(pt.x, pt.y) else hullPath.lineTo(pt.x, pt.y)
+                    }
+                    hullPath.close()
+                    drawPath(hullPath, color = selectedPointColor.copy(alpha = 0.18f), style = Fill)
+                    drawPath(
+                        hullPath,
+                        color = selectedPointColor.copy(alpha = 0.90f),
+                        style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                }
+            }
+
+            // 4. Survey Track, Control Points, Calibration Points & Selected Points
             if (showTrack) {
                 if (points.size >= 2) {
                     val trackPath = Path()
@@ -290,11 +416,27 @@ fun Terrain2DCanvas(
 
                 for (pt in points) {
                     val pos = toScreen(pt.eastM, pt.northM)
-                    if (pt.isControlPoint) {
-                        drawCircle(color = Color.Black, radius = 9f, center = pos)
-                        drawCircle(color = controlPointColor, radius = 6.5f, center = pos)
-                    } else {
-                        drawCircle(color = Color.White.copy(alpha = 0.78f), radius = 2.8f, center = pos)
+                    val isSelected = pt.id in selectedPointIds || draftSurfacePoints.any { it.id == pt.id }
+                    val isCalib = pt.note.contains("高度校准点")
+                    when {
+                        isSelected -> {
+                            drawCircle(color = selectedPointColor.copy(alpha = 0.30f), radius = 18f, center = pos)
+                            drawCircle(color = Color.Black, radius = 10.5f, center = pos)
+                            drawCircle(color = selectedPointColor, radius = 8f, center = pos)
+                        }
+                        isCalib -> {
+                            drawCircle(color = calibrationPointColor.copy(alpha = 0.28f), radius = 15f, center = pos)
+                            drawCircle(color = Color.Black, radius = 9.5f, center = pos)
+                            drawCircle(color = calibrationPointColor, radius = 7f, center = pos)
+                        }
+                        pt.isControlPoint -> {
+                            drawCircle(color = Color.Black, radius = 9f, center = pos)
+                            drawCircle(color = controlPointColor, radius = 6.5f, center = pos)
+                        }
+                        else -> {
+                            val r = if (onPointTapped != null) 5.2f else 2.8f
+                            drawCircle(color = Color.White.copy(alpha = 0.82f), radius = r, center = pos)
+                        }
                     }
                 }
             }
@@ -320,7 +462,7 @@ fun Terrain2DCanvas(
             val barMeters = niceMetricStep((barTargetPx / max(0.001f, scale)).toDouble())
             val barLenPx = (barMeters * scale).toFloat().coerceIn(32f, w * 0.36f)
             val barX = 28f
-            val barY = if (fullScreenMode) h - 72f else h - 32f
+            val barY = if (fullScreenMode) h - 102f else h - 32f
             drawLine(Color.White.copy(alpha = 0.85f), Offset(barX, barY), Offset(barX + barLenPx, barY), strokeWidth = 3f)
             drawLine(Color.White.copy(alpha = 0.85f), Offset(barX, barY - 6f), Offset(barX, barY + 6f), strokeWidth = 2.5f)
             drawLine(Color.White.copy(alpha = 0.85f), Offset(barX + barLenPx, barY - 6f), Offset(barX + barLenPx, barY + 6f), strokeWidth = 2.5f)
@@ -332,7 +474,7 @@ fun Terrain2DCanvas(
             )
         }
 
-        if (terrain == null || points.isEmpty()) {
+        if (terrain == null || (points.isEmpty() && effectivePatches.isEmpty())) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
                     text = if (isLiveSession) "正在采集首点，等高线即将展开…" else "暂无测绘地形",

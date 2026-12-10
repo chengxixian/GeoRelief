@@ -10,15 +10,22 @@ import com.georelief.survey.data.DemoSurveyGenerator
 import com.georelief.survey.data.ExportFormat
 import com.georelief.survey.data.SurveyDatabase
 import com.georelief.survey.data.SurveyExporter
+import com.georelief.survey.domain.fusion.AltitudeCalibrator
 import com.georelief.survey.domain.fusion.StaticAverager
 import com.georelief.survey.domain.geo.GeoProjection
+import com.georelief.survey.domain.model.AltitudeCalibrationState
 import com.georelief.survey.domain.model.ColorPalette
 import com.georelief.survey.domain.model.LiveTelemetry
 import com.georelief.survey.domain.model.StaticAverageProgress
+import com.georelief.survey.domain.model.SurfaceMeasureState
+import com.georelief.survey.domain.model.SurfacePatch
+import com.georelief.survey.domain.model.SurfacePatchType
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
 import com.georelief.survey.domain.model.SurveySettings
 import com.georelief.survey.domain.model.ThemeMode
+import com.georelief.survey.domain.terrain.SurfaceBuildResult
+import com.georelief.survey.domain.terrain.SurfacePatchEngine
 import com.georelief.survey.domain.terrain.TerrainEngine
 import com.georelief.survey.domain.terrain.TerrainModel
 import com.georelief.survey.sensor.GnssSurveyManager
@@ -44,6 +51,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
     private val db = SurveyDatabase(application)
     private val gnssManager = GnssSurveyManager(application)
     private val staticAverager = StaticAverager()
+    private val altitudeCalibrator = AltitudeCalibrator()
 
     val telemetry: StateFlow<LiveTelemetry> = gnssManager.telemetry
 
@@ -55,6 +63,9 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _activePoints = MutableStateFlow<List<SurveyPoint>>(emptyList())
     val activePoints: StateFlow<List<SurveyPoint>> = _activePoints.asStateFlow()
+
+    private val _surfacePatches = MutableStateFlow<List<SurfacePatch>>(emptyList())
+    val surfacePatches: StateFlow<List<SurfacePatch>> = _surfacePatches.asStateFlow()
 
     private val _terrainModel = MutableStateFlow<TerrainModel?>(null)
     val terrainModel: StateFlow<TerrainModel?> = _terrainModel.asStateFlow()
@@ -68,12 +79,19 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
     private val _staticProgress = MutableStateFlow(StaticAverageProgress())
     val staticProgress: StateFlow<StaticAverageProgress> = _staticProgress.asStateFlow()
 
+    private val _calibrationState = MutableStateFlow(AltitudeCalibrationState())
+    val calibrationState: StateFlow<AltitudeCalibrationState> = _calibrationState.asStateFlow()
+
+    private val _surfaceMeasureState = MutableStateFlow(SurfaceMeasureState())
+    val surfaceMeasureState: StateFlow<SurfaceMeasureState> = _surfaceMeasureState.asStateFlow()
+
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     private var lastRecordedTelemetryMs = 0L
     private var terrainJob: Job? = null
     private var staticJob: Job? = null
+    private var calibrationJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -156,15 +174,32 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         if (_isRecording.value && _activeSession.value?.id != session.id) {
             stopRecording()
         }
+        _surfaceMeasureState.value = SurfaceMeasureState()
         _activeSession.value = session
         viewModelScope.launch {
-            val pts = withContext(Dispatchers.IO) { db.getPointsForSession(session.id) }
+            val (pts, patches) = withContext(Dispatchers.IO) {
+                db.getPointsForSession(session.id) to db.getSurfacePatchesForSession(session.id)
+            }
             _activePoints.value = pts
-            rebuildTerrainNow(pts, session)
+            _surfacePatches.value = patches
+            rebuildTerrainNow(pts, patches, session)
         }
     }
 
     fun createNewSessionAndStartRecording(customName: String? = null) {
+        if (!_calibrationState.value.isCalibrated) {
+            startAltitudeCalibration(
+                autoStartRecording = true,
+                forceNewSession = true,
+                pendingNewSessionName = customName,
+                recordCalibrationPoint = true
+            )
+            return
+        }
+        createNewSessionAndStartRecordingInternal(customName)
+    }
+
+    private fun createNewSessionAndStartRecordingInternal(customName: String? = null) {
         val t = telemetry.value
         val timeTag = SimpleDateFormat("MMdd_HHmm", Locale.CHINA).format(Date())
         val name = customName?.takeIf { it.isNotBlank() } ?: "测区_$timeTag"
@@ -180,6 +215,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             if (session != null) {
                 _activeSession.value = session
                 _activePoints.value = emptyList()
+                _surfacePatches.value = emptyList()
                 _terrainModel.value = null
                 startRecordingOnSession(session)
             }
@@ -191,9 +227,22 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             stopRecording()
             return
         }
+        if (!_calibrationState.value.isCalibrated) {
+            startAltitudeCalibration(
+                autoStartRecording = true,
+                forceNewSession = false,
+                pendingNewSessionName = null,
+                recordCalibrationPoint = true
+            )
+            return
+        }
+        startOrResumeRecordingInternal()
+    }
+
+    private fun startOrResumeRecordingInternal() {
         val current = _activeSession.value
         if (current == null || current.isSimulated) {
-            createNewSessionAndStartRecording()
+            createNewSessionAndStartRecordingInternal()
         } else {
             startRecordingOnSession(current)
         }
@@ -216,6 +265,410 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         SurveyForegroundService.stop(getApplication())
         showToast("已暂停/结束测绘采集")
     }
+
+    /**
+     * Performs joint Satellite (GNSS) + Barometer altitude calibration.
+     * Used both before starting a survey and mid-survey to insert a calibration control point.
+     */
+    fun startAltitudeCalibration(
+        autoStartRecording: Boolean = false,
+        forceNewSession: Boolean = false,
+        pendingNewSessionName: String? = null,
+        recordCalibrationPoint: Boolean = _isRecording.value,
+        durationSec: Int = 5
+    ) {
+        val initialTelemetry = telemetry.value
+        if (!initialTelemetry.hasGnssFix) {
+            showToast("尚未获得卫星3D定位，请移至室外开阔处后再使用卫星和气压校准高度")
+            return
+        }
+        if (_calibrationState.value.isCalibrating) return
+
+        val isMidSurvey = _isRecording.value
+        calibrationJob?.cancel()
+        altitudeCalibrator.clear()
+
+        calibrationJob = viewModelScope.launch {
+            val totalTicks = durationSec * 2
+            for (tick in 1..totalTicks) {
+                val cur = telemetry.value
+                if (cur.hasGnssFix) {
+                    val gnssAlt = if (cur.rawGnssMslM != 0.0) cur.rawGnssMslM else cur.fusedAltM
+                    altitudeCalibrator.addGnssSample(
+                        gnssMslAltM = gnssAlt,
+                        verticalAccuracyM = cur.vAccuracyM,
+                        hdop = cur.hdop,
+                        satellitesUsed = cur.constellations.usedInFix,
+                        avgCn0DbHz = cur.constellations.avgCn0DbHz,
+                        fixQuality = cur.fixQuality
+                    )
+                }
+                val baroAlt = cur.baroAltM
+                val pressure = cur.pressureHpa
+                if (baroAlt != null && pressure != null) {
+                    altitudeCalibrator.addBaroSample(baroAltM = baroAlt, pressureHpa = pressure)
+                }
+
+                val partial = altitudeCalibrator.computeResult()
+                _calibrationState.update { prev ->
+                    prev.copy(
+                        isCalibrating = true,
+                        elapsedSec = ((tick + 1) / 2).coerceAtMost(durationSec),
+                        targetSec = durationSec,
+                        gnssSampleCount = altitudeCalibrator.gnssCount,
+                        baroSampleCount = altitudeCalibrator.baroCount,
+                        liveEstimateAltM = partial?.calibratedAltM ?: cur.fusedAltM,
+                        autoStartAfterCalibration = autoStartRecording,
+                        isMidSurveyCalibration = isMidSurvey
+                    )
+                }
+                delay(500L)
+            }
+
+            val result = altitudeCalibrator.computeResult()
+            if (result == null) {
+                _calibrationState.update {
+                    it.copy(
+                        isCalibrating = false,
+                        autoStartAfterCalibration = false,
+                        isMidSurveyCalibration = false
+                    )
+                }
+                showToast("卫星高度校准失败：有效样本不足，请保持静止重试")
+                return@launch
+            }
+
+            gnssManager.calibrateWithSatelliteAndBarometer(
+                calibratedElevationM = result.calibratedAltM,
+                elevationSigmaM = result.sigmaVerticalM,
+                meanBaroAltM = result.meanBaroAltM
+            )
+
+            val now = System.currentTimeMillis()
+            _calibrationState.update { prev ->
+                prev.copy(
+                    isCalibrating = false,
+                    isCalibrated = true,
+                    elapsedSec = durationSec,
+                    targetSec = durationSec,
+                    gnssSampleCount = result.gnssSampleCount,
+                    baroSampleCount = result.baroSampleCount,
+                    liveEstimateAltM = result.calibratedAltM,
+                    calibratedAltM = result.calibratedAltM,
+                    calibratedSigmaM = result.sigmaVerticalM,
+                    calibratedPressureHpa = result.meanPressureHpa,
+                    calibratedBaroBiasM = result.baroBiasM,
+                    usedBarometer = result.usedBarometer,
+                    calibrationCount = prev.calibrationCount + 1,
+                    lastCalibratedAtMs = now,
+                    autoStartAfterCalibration = false,
+                    isMidSurveyCalibration = false
+                )
+            }
+
+            val modeDesc = if (result.usedBarometer && result.meanPressureHpa != null) {
+                "卫星+气压 ${String.format(Locale.US, "%.1f", result.meanPressureHpa)}hPa"
+            } else {
+                "卫星平差(无气压计)"
+            }
+
+            if (autoStartRecording) {
+                if (forceNewSession) {
+                    val session = createSessionSync(pendingNewSessionName)
+                    if (session != null) {
+                        if (recordCalibrationPoint) {
+                            persistCalibrationPoint(session, result, modeDesc)
+                        }
+                        startRecordingOnSession(session)
+                    }
+                } else {
+                    val current = _activeSession.value
+                    val session = if (current == null || current.isSimulated) {
+                        createSessionSync(null)
+                    } else {
+                        current
+                    }
+                    if (session != null) {
+                        if (recordCalibrationPoint) {
+                            persistCalibrationPoint(session, result, modeDesc)
+                        }
+                        startRecordingOnSession(session)
+                    }
+                }
+            } else if (recordCalibrationPoint) {
+                val session = ensureWritableSession()
+                if (session != null) {
+                    persistCalibrationPoint(session, result, modeDesc)
+                }
+            }
+
+            showToast(
+                "高度校准完成(${modeDesc})：${String.format(Locale.US, "%.2f", result.calibratedAltM)}m (±${String.format(Locale.US, "%.2f", result.sigmaVerticalM)}m)"
+            )
+        }
+    }
+
+    /**
+     * Triggered by the mid-survey "校准当前高度" button to re-calibrate altitude with
+     * satellite + barometer and insert a calibration control point into the active survey.
+     */
+    fun calibrateCurrentAltitudeMidSurvey() {
+        startAltitudeCalibration(
+            autoStartRecording = false,
+            forceNewSession = false,
+            pendingNewSessionName = null,
+            recordCalibrationPoint = true
+        )
+    }
+
+    fun cancelAltitudeCalibration() {
+        calibrationJob?.cancel()
+        altitudeCalibrator.clear()
+        _calibrationState.update {
+            it.copy(
+                isCalibrating = false,
+                autoStartAfterCalibration = false,
+                isMidSurveyCalibration = false
+            )
+        }
+    }
+
+    private suspend fun createSessionSync(customName: String?): SurveySession? {
+        val t = telemetry.value
+        val timeTag = SimpleDateFormat("MMdd_HHmm", Locale.CHINA).format(Date())
+        val name = customName?.takeIf { it.isNotBlank() } ?: "测区_$timeTag"
+        val originLat = if (t.hasGnssFix) t.latitude else 0.0
+        val originLon = if (t.hasGnssFix) t.longitude else 0.0
+
+        val id = withContext(Dispatchers.IO) {
+            db.createSession(name = name, originLat = originLat, originLon = originLon)
+        }
+        refreshSessions()
+        val session = _sessions.value.firstOrNull { it.id == id }
+        if (session != null) {
+            _activeSession.value = session
+            _activePoints.value = emptyList()
+            _surfacePatches.value = emptyList()
+            _terrainModel.value = null
+        }
+        return session
+    }
+
+    private suspend fun ensureWritableSession(): SurveySession? {
+        val t = telemetry.value
+        var session = _activeSession.value
+        if (session == null || session.isSimulated) {
+            session = createSessionSync(null) ?: return null
+        } else if (session.originLat == 0.0 && session.originLon == 0.0 && t.hasGnssFix) {
+            withContext(Dispatchers.IO) {
+                db.updateSessionOrigin(session.id, t.latitude, t.longitude)
+            }
+            session = session.copy(originLat = t.latitude, originLon = t.longitude)
+            _activeSession.value = session
+        }
+        return session
+    }
+
+    private suspend fun persistCalibrationPoint(
+        session: SurveySession,
+        result: com.georelief.survey.domain.fusion.AltitudeCalibrationResult,
+        modeDesc: String
+    ) {
+        val t = telemetry.value
+        if (!t.hasGnssFix) return
+        var anchoredSession = session
+        if (anchoredSession.originLat == 0.0 && anchoredSession.originLon == 0.0) {
+            withContext(Dispatchers.IO) {
+                db.updateSessionOrigin(anchoredSession.id, t.latitude, t.longitude)
+            }
+            anchoredSession = anchoredSession.copy(originLat = t.latitude, originLon = t.longitude)
+            _activeSession.value = anchoredSession
+        }
+        val (eastM, northM) = GeoProjection.toLocalEnuMeters(
+            t.latitude,
+            t.longitude,
+            anchoredSession.originLat,
+            anchoredSession.originLon
+        )
+        val pt = SurveyPoint(
+            sessionId = anchoredSession.id,
+            timestampMs = System.currentTimeMillis(),
+            latitude = t.latitude,
+            longitude = t.longitude,
+            eastM = eastM,
+            northM = northM,
+            fusedAltM = result.calibratedAltM,
+            rawGnssAltM = t.rawGnssMslM,
+            ellipsoidAltM = t.ellipsoidAltM,
+            geoidOffsetM = t.geoidOffsetM,
+            baroAltM = result.meanBaroAltM ?: t.baroAltM,
+            pressureHpa = result.meanPressureHpa ?: t.pressureHpa,
+            hAccuracyM = t.hAccuracyM,
+            vAccuracyM = result.sigmaVerticalM.toFloat(),
+            hdop = t.hdop,
+            satellitesUsed = t.constellations.usedInFix,
+            avgCn0 = t.constellations.avgCn0DbHz,
+            fixQuality = t.fixQuality,
+            isControlPoint = true,
+            note = "高度校准点($modeDesc, σv=${String.format(Locale.US, "%.2f", result.sigmaVerticalM)}m)"
+        )
+        persistPoint(pt, anchoredSession)
+    }
+
+    // ==================== Flat Ground & Slope Surface Generation ====================
+
+    fun startSurfaceMeasureMode(type: SurfacePatchType) {
+        _surfaceMeasureState.value = SurfaceMeasureState(
+            isActive = true,
+            type = type,
+            collectedPoints = emptyList()
+        )
+        showToast("已进入${type.label}采点模式，请依次测量 3 个以上边界点")
+    }
+
+    fun captureSurfaceMeasurePoint() {
+        val state = _surfaceMeasureState.value
+        if (!state.isActive) return
+        val t = telemetry.value
+        if (!t.hasGnssFix) {
+            showToast("尚未获得卫星定位，无法采集${state.type.label}点")
+            return
+        }
+        viewModelScope.launch {
+            val session = ensureWritableSession() ?: return@launch
+            val (eastM, northM) = GeoProjection.toLocalEnuMeters(
+                t.latitude,
+                t.longitude,
+                session.originLat,
+                session.originLon
+            )
+            val idx = state.collectedPoints.size + 1
+            val pt = SurveyPoint(
+                sessionId = session.id,
+                timestampMs = System.currentTimeMillis(),
+                latitude = t.latitude,
+                longitude = t.longitude,
+                eastM = eastM,
+                northM = northM,
+                fusedAltM = t.fusedAltM,
+                rawGnssAltM = t.rawGnssMslM,
+                ellipsoidAltM = t.ellipsoidAltM,
+                geoidOffsetM = t.geoidOffsetM,
+                baroAltM = t.baroAltM,
+                pressureHpa = t.pressureHpa,
+                hAccuracyM = t.hAccuracyM,
+                vAccuracyM = t.vAccuracyM,
+                hdop = t.hdop,
+                satellitesUsed = t.constellations.usedInFix,
+                avgCn0 = t.constellations.avgCn0DbHz,
+                fixQuality = t.fixQuality,
+                isControlPoint = true,
+                note = "${state.type.label}测点 #$idx"
+            )
+            val saved = persistPoint(pt, session)
+            _surfaceMeasureState.update { cur ->
+                cur.copy(collectedPoints = cur.collectedPoints + saved)
+            }
+            showToast("已采第 $idx 个${state.type.label}点 (${String.format(Locale.US, "%.2f", saved.fusedAltM)}m)")
+        }
+    }
+
+    fun finishSurfaceMeasureMode() {
+        val state = _surfaceMeasureState.value
+        if (!state.isActive) return
+        val session = _activeSession.value
+        if (session == null) {
+            showToast("当前没有活动测区")
+            return
+        }
+        if (state.collectedPoints.size < 3) {
+            showToast("已采集 ${state.collectedPoints.size} 个点，至少需要 3 个点才能生成${state.type.label}")
+            return
+        }
+        viewModelScope.launch {
+            val ok = buildAndSaveSurfacePatch(session, state.type, state.collectedPoints)
+            if (ok) {
+                _surfaceMeasureState.value = SurfaceMeasureState()
+            }
+        }
+    }
+
+    fun cancelSurfaceMeasureMode() {
+        _surfaceMeasureState.value = SurfaceMeasureState()
+    }
+
+    fun createSurfaceFromSelectedPoints(type: SurfacePatchType, pointIds: Set<Long>, onSuccess: () -> Unit = {}) {
+        val session = _activeSession.value
+        if (session == null) {
+            showToast("当前没有活动测区")
+            return
+        }
+        val selected = _activePoints.value.filter { it.id in pointIds }
+        if (selected.size < 3) {
+            showToast("请至少选取 3 个已测点以生成${type.label}")
+            return
+        }
+        viewModelScope.launch {
+            val ok = buildAndSaveSurfacePatch(session, type, selected)
+            if (ok) {
+                onSuccess()
+            }
+        }
+    }
+
+    private suspend fun buildAndSaveSurfacePatch(
+        session: SurveySession,
+        type: SurfacePatchType,
+        sourcePoints: List<SurveyPoint>
+    ): Boolean {
+        val existingOfType = _surfacePatches.value.count { it.type == type }
+        val name = "${type.label} #${existingOfType + 1}"
+        val buildResult = withContext(Dispatchers.Default) {
+            SurfacePatchEngine.createSurfacePatch(
+                sessionId = session.id,
+                type = type,
+                points = sourcePoints,
+                name = name
+            )
+        }
+        return when (buildResult) {
+            is SurfaceBuildResult.Failure -> {
+                showToast(buildResult.reason)
+                false
+            }
+            is SurfaceBuildResult.Success -> {
+                val id = withContext(Dispatchers.IO) {
+                    db.insertSurfacePatch(buildResult.patch)
+                }
+                val savedPatch = buildResult.patch.copy(id = id)
+                val updatedPatches = _surfacePatches.value + savedPatch
+                _surfacePatches.value = updatedPatches
+                rebuildTerrainNow(_activePoints.value, updatedPatches, session)
+
+                val detail = if (type == SurfacePatchType.FLAT) {
+                    "高程 ${String.format(Locale.US, "%.2f", savedPatch.planeC)}m · 面积 ${String.format(Locale.US, "%.1f", savedPatch.areaM2)}㎡"
+                } else {
+                    val dir = SurfacePatchEngine.formatAspectDirection(savedPatch.aspectDeg)
+                    "坡度 ${String.format(Locale.US, "%.1f", savedPatch.slopeDeg)}°(${dir}坡) · 面积 ${String.format(Locale.US, "%.1f", savedPatch.areaM2)}㎡"
+                }
+                showToast("已生成${savedPatch.name}：$detail")
+                true
+            }
+        }
+    }
+
+    fun deleteSurfacePatch(patchId: Long) {
+        val session = _activeSession.value ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { db.deleteSurfacePatch(patchId) }
+            val updated = _surfacePatches.value.filterNot { it.id == patchId }
+            _surfacePatches.value = updated
+            rebuildTerrainNow(_activePoints.value, updated, session)
+            showToast("已移除地形面片")
+        }
+    }
+
+    // ==================== Adaptive & Control Point Recording ====================
 
     private suspend fun maybeRecordAdaptivePoint(t: LiveTelemetry) {
         val session = _activeSession.value ?: return
@@ -289,24 +742,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         viewModelScope.launch {
-            var session = _activeSession.value
-            if (session == null || session.isSimulated) {
-                val timeTag = SimpleDateFormat("MMdd_HHmm", Locale.CHINA).format(Date())
-                val id = withContext(Dispatchers.IO) {
-                    db.createSession("测区_$timeTag", t.latitude, t.longitude)
-                }
-                refreshSessions()
-                session = _sessions.value.firstOrNull { it.id == id } ?: return@launch
-                _activeSession.value = session
-                _activePoints.value = emptyList()
-            } else if (session.originLat == 0.0 && session.originLon == 0.0) {
-                withContext(Dispatchers.IO) {
-                    db.updateSessionOrigin(session.id, t.latitude, t.longitude)
-                }
-                session = session.copy(originLat = t.latitude, originLon = t.longitude)
-                _activeSession.value = session
-            }
-
+            val session = ensureWritableSession() ?: return@launch
             val (eastM, northM) = GeoProjection.toLocalEnuMeters(
                 t.latitude,
                 t.longitude,
@@ -394,6 +830,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
                     session = _sessions.value.firstOrNull { it.id == id }
                     _activeSession.value = session
                     _activePoints.value = emptyList()
+                    _surfacePatches.value = emptyList()
                 }
                 if (session != null) {
                     if (session.originLat == 0.0 && session.originLon == 0.0) {
@@ -449,10 +886,23 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
 
     fun calibrateKnownElevation(knownElevationM: Double) {
         gnssManager.calibrateBenchmark(knownElevationM)
+        val cur = telemetry.value
+        _calibrationState.update { prev ->
+            prev.copy(
+                isCalibrated = true,
+                calibratedAltM = knownElevationM,
+                calibratedSigmaM = 0.20,
+                calibratedPressureHpa = cur.pressureHpa,
+                calibratedBaroBiasM = cur.baroBiasM,
+                usedBarometer = cur.baroAvailable,
+                calibrationCount = prev.calibrationCount + 1,
+                lastCalibratedAtMs = System.currentTimeMillis()
+            )
+        }
         showToast("已完成水准点标定：${String.format(Locale.US, "%.2f", knownElevationM)} m")
     }
 
-    private suspend fun persistPoint(pt: SurveyPoint, session: SurveySession) {
+    private suspend fun persistPoint(pt: SurveyPoint, session: SurveySession): SurveyPoint {
         val insertedId = withContext(Dispatchers.IO) { db.insertPoint(pt) }
         val saved = pt.copy(id = insertedId)
         val updatedList = _activePoints.value + saved
@@ -465,19 +915,25 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         rebuildTerrainDebounced()
+        return saved
     }
 
     private fun rebuildTerrainDebounced() {
         val pts = _activePoints.value
+        val patches = _surfacePatches.value
         val session = _activeSession.value ?: return
         terrainJob?.cancel()
         terrainJob = viewModelScope.launch {
             delay(180L)
-            rebuildTerrainNow(pts, session)
+            rebuildTerrainNow(pts, patches, session)
         }
     }
 
-    private suspend fun rebuildTerrainNow(pts: List<SurveyPoint>, session: SurveySession) {
+    private suspend fun rebuildTerrainNow(
+        pts: List<SurveyPoint>,
+        patches: List<SurfacePatch>,
+        session: SurveySession
+    ) {
         val cfg = _settings.value
         val model = withContext(Dispatchers.Default) {
             TerrainEngine.buildTerrainModel(
@@ -485,7 +941,8 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
                 originLat = session.originLat,
                 originLon = session.originLon,
                 requestedCellSizeM = cfg.gridCellSizeM,
-                requestedContourIntervalM = cfg.contourIntervalM
+                requestedContourIntervalM = cfg.contourIntervalM,
+                surfacePatches = patches
             )
         }
         _terrainModel.value = model
@@ -543,6 +1000,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             if (_activeSession.value?.id == session.id) {
                 _activeSession.value = null
                 _activePoints.value = emptyList()
+                _surfacePatches.value = emptyList()
                 _terrainModel.value = null
             }
             refreshSessions(selectLatestIfNull = true)

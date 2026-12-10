@@ -2,7 +2,7 @@
 
 基于 **Kotlin + Jetpack Compose (Material 3 Expressive) + OpenGL ES 2.0 + SQLite** 的高精度手机卫星定位地形测绘 Android 应用。通过融合手机多星座 GNSS 定位、NMEA/EGM2008 大地水准面高程改正、手机气压计高频相对高差与惯性/步态（ZUPT + 有界 PDR）传感器数据，在移动走测或定点采样过程中实时重建区域 DEM 数字高程模型、等高线地形图与交互式三维地形模型。
 
-> 安装包下载：[Releases v1.0.2](https://github.com/chengxixian/GeoRelief/releases/tag/v1.0.2)
+> 安装包下载：[Releases v1.1.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.1.0)
 
 ---
 

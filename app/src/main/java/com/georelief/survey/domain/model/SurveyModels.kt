@@ -44,6 +44,7 @@ data class LiveTelemetry(
     val pressureHpa: Double? = null,
     val baroAvailable: Boolean = false,
     val baroBiasM: Double = 0.0,
+    val isStationary: Boolean = false,
     val hAccuracyM: Float = 999f,
     val vAccuracyM: Float = 999f,
     val fusedVUncertaintyM: Double = 99.0,
@@ -129,4 +130,75 @@ data class StaticAverageProgress(
     val currentAltM: Double = 0.0,
     val estimatedSigmaH: Double = 0.0,
     val estimatedSigmaV: Double = 0.0
+)
+
+/**
+ * State of satellite + barometer altitude calibration before and during surveying.
+ */
+data class AltitudeCalibrationState(
+    val isCalibrating: Boolean = false,
+    val isCalibrated: Boolean = false,
+    val elapsedSec: Int = 0,
+    val targetSec: Int = 5,
+    val gnssSampleCount: Int = 0,
+    val baroSampleCount: Int = 0,
+    val liveEstimateAltM: Double? = null,
+    val calibratedAltM: Double? = null,
+    val calibratedSigmaM: Double? = null,
+    val calibratedPressureHpa: Double? = null,
+    val calibratedBaroBiasM: Double? = null,
+    val usedBarometer: Boolean = false,
+    val calibrationCount: Int = 0,
+    val lastCalibratedAtMs: Long = 0L,
+    val autoStartAfterCalibration: Boolean = false,
+    val isMidSurveyCalibration: Boolean = false
+)
+
+enum class SurfacePatchType(val label: String) {
+    FLAT("平地"),
+    SLOPE("坡面");
+
+    companion object {
+        fun fromName(name: String): SurfacePatchType =
+            entries.firstOrNull { it.name == name } ?: FLAT
+    }
+}
+
+data class SurfaceVertex2D(
+    val eastM: Double,
+    val northM: Double
+)
+
+/**
+ * A user-defined flat plane (z = c) or sloped plane (z = a*E + b*N + c)
+ * fitted from 3 or more measured/selected survey points.
+ */
+data class SurfacePatch(
+    val id: Long = 0L,
+    val sessionId: Long,
+    val type: SurfacePatchType,
+    val name: String,
+    val polygonVertices: List<SurfaceVertex2D>,
+    val sourcePointIds: List<Long>,
+    val planeA: Double,
+    val planeB: Double,
+    val planeC: Double,
+    val slopeDeg: Double,
+    val aspectDeg: Double,
+    val areaM2: Double,
+    val rmseM: Double,
+    val createdAtMs: Long = System.currentTimeMillis()
+) {
+    fun evaluateElevation(eastM: Double, northM: Double): Double =
+        planeA * eastM + planeB * northM + planeC
+}
+
+/**
+ * Interactive state when the user is measuring 3+ points in the field
+ * to generate a flat area or a sloped surface.
+ */
+data class SurfaceMeasureState(
+    val isActive: Boolean = false,
+    val type: SurfacePatchType = SurfacePatchType.FLAT,
+    val collectedPoints: List<SurveyPoint> = emptyList()
 )

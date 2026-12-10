@@ -1,5 +1,6 @@
 package com.georelief.survey.domain.terrain
 
+import com.georelief.survey.domain.model.SurfacePatch
 import com.georelief.survey.domain.model.SurveyPoint
 import kotlin.math.PI
 import kotlin.math.abs
@@ -38,7 +39,7 @@ data class TerrainStats(
 
 /**
  * Regular Digital Elevation Model (DEM) + extracted contours + terrain analytics
- * generated from scattered 3D GNSS + Barometer survey points.
+ * generated from scattered 3D GNSS + Barometer survey points and optional flat/slope surface patches.
  */
 data class TerrainModel(
     val originLat: Double,
@@ -55,7 +56,8 @@ data class TerrainModel(
     val minElevM: Double,
     val maxElevM: Double,
     val contours: List<ContourLine>,
-    val stats: TerrainStats
+    val stats: TerrainStats,
+    val surfacePatches: List<SurfacePatch> = emptyList()
 ) {
     val widthM: Double get() = (cols - 1) * cellSizeM
     val heightM: Double get() = (rows - 1) * cellSizeM
@@ -75,9 +77,10 @@ object TerrainEngine {
         originLat: Double,
         originLon: Double,
         requestedCellSizeM: Double = 2.0,
-        requestedContourIntervalM: Double = 0.5
+        requestedContourIntervalM: Double = 0.5,
+        surfacePatches: List<SurfacePatch> = emptyList()
     ): TerrainModel? {
-        if (points.isEmpty()) return null
+        if (points.isEmpty() && surfacePatches.isEmpty()) return null
 
         var minE = Double.POSITIVE_INFINITY
         var maxE = Double.NEGATIVE_INFINITY
@@ -93,6 +96,18 @@ object TerrainEngine {
             if (p.northM > maxN) maxN = p.northM
             if (p.fusedAltM < minZ) minZ = p.fusedAltM
             if (p.fusedAltM > maxZ) maxZ = p.fusedAltM
+        }
+
+        for (patch in surfacePatches) {
+            for (v in patch.polygonVertices) {
+                if (v.eastM < minE) minE = v.eastM
+                if (v.eastM > maxE) maxE = v.eastM
+                if (v.northM < minN) minN = v.northM
+                if (v.northM > maxN) maxN = v.northM
+                val z = patch.evaluateElevation(v.eastM, v.northM)
+                if (z < minZ) minZ = z
+                if (z > maxZ) maxZ = z
+            }
         }
 
         // Pad bounds by 10% (min 3m) so outer track edges sit comfortably inside grid
@@ -145,25 +160,46 @@ object TerrainEngine {
             for (c in 0 until cols) {
                 val gx = gridMinE + c * cellSize
 
-                var wSum = 0.0
-                var wzSum = 0.0
-                var minDistSq = Double.POSITIVE_INFINITY
-
-                for (i in points.indices) {
-                    val p = points[i]
-                    val dx = gx - p.eastM
-                    val dy = gy - p.northM
-                    val dSq = dx * dx + dy * dy
-                    if (dSq < minDistSq) minDistSq = dSq
-                    val w = reliability[i] / (dSq + smoothingSq)
-                    wSum += w
-                    wzSum += w * p.fusedAltM
+                // Check if this grid cell falls inside a user-defined flat or sloped surface patch.
+                // Later patches take precedence when overlapping.
+                var matchedPatch: SurfacePatch? = null
+                if (surfacePatches.isNotEmpty()) {
+                    for (idxPatch in surfacePatches.indices.reversed()) {
+                        val patch = surfacePatches[idxPatch]
+                        if (SurfacePatchEngine.pointInPolygon(gx, gy, patch.polygonVertices)) {
+                            matchedPatch = patch
+                            break
+                        }
+                    }
                 }
 
-                val z = if (wSum > 0.0) wzSum / wSum else minZ
+                val z: Double
+                val isCovered: Boolean
+                if (matchedPatch != null) {
+                    z = matchedPatch.evaluateElevation(gx, gy)
+                    isCovered = true
+                } else {
+                    var wSum = 0.0
+                    var wzSum = 0.0
+                    var minDistSq = Double.POSITIVE_INFINITY
+
+                    for (i in points.indices) {
+                        val p = points[i]
+                        val dx = gx - p.eastM
+                        val dy = gy - p.northM
+                        val dSq = dx * dx + dy * dy
+                        if (dSq < minDistSq) minDistSq = dSq
+                        val w = reliability[i] / (dSq + smoothingSq)
+                        wSum += w
+                        wzSum += w * p.fusedAltM
+                    }
+
+                    z = if (wSum > 0.0) wzSum / wSum else minZ
+                    isCovered = minDistSq <= coverageRadiusSq
+                }
+
                 val idx = r * cols + c
                 elevations[idx] = z
-                val isCovered = minDistSq <= coverageRadiusSq
                 validMask[idx] = isCovered
                 if (isCovered) {
                     validCellCount++
@@ -277,7 +313,8 @@ object TerrainEngine {
             minElevM = gridMinZ,
             maxElevM = gridMaxZ,
             contours = contours,
-            stats = stats
+            stats = stats,
+            surfacePatches = surfacePatches
         )
     }
 

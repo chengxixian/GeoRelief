@@ -89,9 +89,12 @@ class MainActivity : ComponentActivity() {
                 val sessions by viewModel.sessions.collectAsState()
                 val activeSession by viewModel.activeSession.collectAsState()
                 val activePoints by viewModel.activePoints.collectAsState()
+                val surfacePatches by viewModel.surfacePatches.collectAsState()
                 val terrainModel by viewModel.terrainModel.collectAsState()
                 val isRecording by viewModel.isRecording.collectAsState()
                 val staticProgress by viewModel.staticProgress.collectAsState()
+                val calibrationState by viewModel.calibrationState.collectAsState()
+                val surfaceMeasureState by viewModel.surfaceMeasureState.collectAsState()
                 val toastMessage by viewModel.toastMessage.collectAsState()
 
                 var selectedTab by remember { mutableIntStateOf(0) }
@@ -145,14 +148,23 @@ class MainActivity : ComponentActivity() {
                                 telemetry = telemetry,
                                 activeSession = activeSession,
                                 points = activePoints,
+                                surfacePatches = surfacePatches,
                                 terrain = terrainModel,
                                 isRecording = isRecording,
                                 staticProgress = staticProgress,
+                                calibrationState = calibrationState,
+                                surfaceMeasureState = surfaceMeasureState,
                                 settings = settings,
                                 hasLocationPermission = hasFineLocationState,
                                 onRequestPermissions = { requestSurveyPermissions() },
                                 onToggleRecording = { viewModel.toggleRecording() },
                                 onNewSessionAndRecord = { viewModel.createNewSessionAndStartRecording(it) },
+                                onCalibrateCurrentAltitude = { viewModel.calibrateCurrentAltitudeMidSurvey() },
+                                onCancelCalibration = { viewModel.cancelAltitudeCalibration() },
+                                onStartSurfaceMeasure = { viewModel.startSurfaceMeasureMode(it) },
+                                onCaptureSurfacePoint = { viewModel.captureSurfaceMeasurePoint() },
+                                onFinishSurfaceMeasure = { viewModel.finishSurfaceMeasureMode() },
+                                onCancelSurfaceMeasure = { viewModel.cancelSurfaceMeasureMode() },
                                 onManualControlPoint = { viewModel.recordManualPoint() },
                                 onStartStaticAverage = { viewModel.startStaticControlPoint() },
                                 onCancelStaticAverage = { viewModel.cancelStaticControlPoint() },
@@ -162,10 +174,15 @@ class MainActivity : ComponentActivity() {
                             1 -> Topo2DScreen(
                                 session = activeSession,
                                 points = activePoints,
+                                surfacePatches = surfacePatches,
                                 terrain = terrainModel,
                                 telemetry = telemetry,
                                 settings = settings,
-                                onUpdateSettings = { viewModel.updateSettings(it) }
+                                onUpdateSettings = { viewModel.updateSettings(it) },
+                                onCreateSurfaceFromSelected = { type, ids, onSuccess ->
+                                    viewModel.createSurfaceFromSelectedPoints(type, ids, onSuccess)
+                                },
+                                onDeleteSurfacePatch = { viewModel.deleteSurfacePatch(it) }
                             )
                             2 -> Terrain3DScreen(
                                 session = activeSession,
