@@ -47,6 +47,9 @@ import kotlin.math.abs
 
 class SurveyViewModel(application: Application) : AndroidViewModel(application) {
 
+    /** Max seconds to wait for a 3D satellite fix before giving up on calibration. */
+    private val WAIT_FIX_TIMEOUT_SEC = 120
+
     private val prefs = application.getSharedPreferences("georelief_prefs", Context.MODE_PRIVATE)
     private val db = SurveyDatabase(application)
     private val gnssManager = GnssSurveyManager(application)
@@ -277,11 +280,6 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         recordCalibrationPoint: Boolean = _isRecording.value,
         durationSec: Int = 5
     ) {
-        val initialTelemetry = telemetry.value
-        if (!initialTelemetry.hasGnssFix || !initialTelemetry.hasValidAltitude) {
-            showToast("尚未获得有效的卫星海拔高度（3D定位），请移至室外开阔处等待海拔就绪后再校准")
-            return
-        }
         if (_calibrationState.value.isCalibrating) return
 
         val isMidSurvey = _isRecording.value
@@ -289,6 +287,45 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         altitudeCalibrator.clear()
 
         calibrationJob = viewModelScope.launch {
+            // If no 3D satellite fix is available yet, wait for it (outdoors ~30-90s)
+            // instead of failing immediately. The waiting progress is shown in the UI.
+            if (!telemetry.value.hasGnssFix || !telemetry.value.hasValidAltitude) {
+                _calibrationState.update { prev ->
+                    prev.copy(
+                        isCalibrating = true,
+                        waitingForFix = true,
+                        elapsedSec = 0,
+                        targetSec = WAIT_FIX_TIMEOUT_SEC,
+                        autoStartAfterCalibration = autoStartRecording,
+                        isMidSurveyCalibration = isMidSurvey
+                    )
+                }
+                var waited = 0
+                while (waited < WAIT_FIX_TIMEOUT_SEC) {
+                    if (telemetry.value.hasGnssFix && telemetry.value.hasValidAltitude) break
+                    delay(1000L)
+                    waited++
+                    _calibrationState.update { it.copy(elapsedSec = waited) }
+                }
+                if (!telemetry.value.hasGnssFix || !telemetry.value.hasValidAltitude) {
+                    _calibrationState.update {
+                        it.copy(
+                            isCalibrating = false,
+                            waitingForFix = false,
+                            elapsedSec = 0,
+                            targetSec = durationSec,
+                            autoStartAfterCalibration = false,
+                            isMidSurveyCalibration = false
+                        )
+                    }
+                    showToast("等待卫星 3D 定位超时（${WAIT_FIX_TIMEOUT_SEC}s）：请移至室外开阔处，看到可用卫星后再校准")
+                    return@launch
+                }
+                _calibrationState.update {
+                    it.copy(waitingForFix = false, elapsedSec = 0, targetSec = durationSec)
+                }
+            }
+
             val totalTicks = durationSec * 2
             for (tick in 1..totalTicks) {
                 val cur = telemetry.value
@@ -427,6 +464,9 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         _calibrationState.update {
             it.copy(
                 isCalibrating = false,
+                waitingForFix = false,
+                elapsedSec = 0,
+                targetSec = 5,
                 autoStartAfterCalibration = false,
                 isMidSurveyCalibration = false
             )

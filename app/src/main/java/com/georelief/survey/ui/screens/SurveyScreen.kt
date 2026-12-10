@@ -297,8 +297,9 @@ fun SurveyScreen(
                         val baroText = telemetry.pressureHpa?.let {
                             " · ${String.format(Locale.US, "%.0f", it)}hPa"
                         } ?: ""
+                        val statusLabel = if (!telemetry.hasGnssFix) "搜星中" else telemetry.fixQuality.label
                         Text(
-                            text = "${telemetry.fixQuality.label} · ${telemetry.constellations.usedInFix}/${telemetry.constellations.totalVisible}星$baroText",
+                            text = "$statusLabel · ${telemetry.constellations.usedInFix}/${telemetry.constellations.totalVisible}星$baroText",
                             color = cs.onSurfaceVariant,
                             fontSize = 12.sp
                         )
@@ -878,7 +879,11 @@ private fun CalibrationProgressPill(
                 val estText = state.liveEstimateAltM?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
                 val baroPart = telemetry.pressureHpa?.let { " · ${String.format(Locale.US, "%.1f", it)}hPa" } ?: ""
                 Text(
-                    text = "卫星+气压校准海拔 ${state.elapsedSec}/${state.targetSec}s · 海拔 ${estText}m$baroPart",
+                    text = if (state.waitingForFix) {
+                        "等待卫星 3D 定位 ${state.elapsedSec}/${state.targetSec}s · 可用卫星 ${telemetry.constellations.usedInFix}/${telemetry.constellations.totalVisible}"
+                    } else {
+                        "卫星+气压校准海拔 ${state.elapsedSec}/${state.targetSec}s · 海拔 ${estText}m$baroPart"
+                    },
                     color = cs.onPrimaryContainer,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 12.sp
@@ -888,7 +893,11 @@ private fun CalibrationProgressPill(
                 }
             }
             Text(
-                text = "请保持静止 · 卫星 ${state.gnssSampleCount} 帧 / 气压 ${state.baroSampleCount} 帧",
+                text = if (state.waitingForFix) {
+                    "请到室外开阔处并保持设备静止；拿到 3D 定位后会自动开始 5 秒采样"
+                } else {
+                    "请保持静止 · 卫星 ${state.gnssSampleCount} 帧 / 气压 ${state.baroSampleCount} 帧"
+                },
                 color = cs.onPrimaryContainer.copy(alpha = 0.8f),
                 fontSize = 11.sp
             )

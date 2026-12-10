@@ -138,6 +138,7 @@ data class StaticAverageProgress(
  */
 data class AltitudeCalibrationState(
     val isCalibrating: Boolean = false,
+    val waitingForFix: Boolean = false,
     val isCalibrated: Boolean = false,
     val elapsedSec: Int = 0,
     val targetSec: Int = 5,

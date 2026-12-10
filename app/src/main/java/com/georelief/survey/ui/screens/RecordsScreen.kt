@@ -182,7 +182,7 @@ fun RecordsScreen(
                 )
             }
         } else {
-            items(sessions, key = { it.id }) { s ->
+            items(sessions, key = { "session-${it.id}" }) { s ->
                 val selected = activeSession?.id == s.id
                 Surface(
                     color = if (selected) cs.secondaryContainer else cs.surfaceContainerLow,
@@ -232,7 +232,7 @@ fun RecordsScreen(
                 )
             }
             val recent = activePoints.asReversed().take(20)
-            items(recent, key = { it.id }) { pt ->
+            items(recent, key = { "point-${it.id}" }) { pt ->
                 Surface(
                     color = cs.surfaceContainerLow,
                     shape = RoundedCornerShape(16.dp),
