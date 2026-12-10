@@ -297,9 +297,9 @@ fun SurveyScreen(
                         val baroText = telemetry.pressureHpa?.let {
                             " · ${String.format(Locale.US, "%.0f", it)}hPa"
                         } ?: ""
-                        val statusLabel = if (!telemetry.hasGnssFix) "搜星中" else telemetry.fixQuality.label
+                        val statusLabel = if (!telemetry.hasValidAltitude) "搜星中" else telemetry.fixQuality.label
                         Text(
-                            text = "$statusLabel · ${telemetry.constellations.usedInFix}/${telemetry.constellations.totalVisible}星$baroText",
+                            text = "$statusLabel · 参与定位 ${telemetry.constellations.usedInFix} / 可见 ${telemetry.constellations.totalVisible}星$baroText",
                             color = cs.onSurfaceVariant,
                             fontSize = 12.sp
                         )
@@ -880,7 +880,7 @@ private fun CalibrationProgressPill(
                 val baroPart = telemetry.pressureHpa?.let { " · ${String.format(Locale.US, "%.1f", it)}hPa" } ?: ""
                 Text(
                     text = if (state.waitingForFix) {
-                        "等待卫星 3D 定位 ${state.elapsedSec}/${state.targetSec}s · 可用卫星 ${telemetry.constellations.usedInFix}/${telemetry.constellations.totalVisible}"
+                        "等待卫星 3D 定位 ${state.elapsedSec}/${state.targetSec}s · 参与定位 ${telemetry.constellations.usedInFix} / 可见 ${telemetry.constellations.totalVisible}"
                     } else {
                         "卫星+气压校准海拔 ${state.elapsedSec}/${state.targetSec}s · 海拔 ${estText}m$baroPart"
                     },
