@@ -11,6 +11,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.padding
@@ -28,19 +36,23 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.core.content.ContextCompat
 import com.georelief.survey.ui.SurveyViewModel
 import com.georelief.survey.ui.screens.RecordsScreen
 import com.georelief.survey.ui.screens.SurveyScreen
 import com.georelief.survey.ui.screens.Terrain3DScreen
 import com.georelief.survey.ui.screens.Topo2DScreen
+import com.georelief.survey.ui.theme.GeoMotion
 import com.georelief.survey.ui.theme.GeoReliefTheme
 import com.georelief.survey.ui.theme.isThemeDark
+import kotlinx.coroutines.CancellationException
 
 class MainActivity : ComponentActivity() {
 
@@ -99,6 +111,23 @@ class MainActivity : ComponentActivity() {
 
                 var selectedTab by remember { mutableIntStateOf(0) }
 
+                // 手势返回的实时进度，驱动当前页的缩放/淡出预览。
+                var backPreview by remember { mutableFloatStateOf(0f) }
+
+                // 非首个 tab 时接管返回手势：手指左滑→页面缩小暗化，松手才回「采集」。
+                PredictiveBackHandler(enabled = selectedTab != 0) { progress ->
+                    try {
+                        progress.collect { event ->
+                            backPreview = event.progress.coerceIn(0f, 1f)
+                        }
+                        backPreview = 0f
+                        selectedTab = 0
+                    } catch (e: CancellationException) {
+                        backPreview = 0f
+                        throw e
+                    }
+                }
+
                 LaunchedEffect(toastMessage) {
                     toastMessage?.let { msg ->
                         Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
@@ -142,8 +171,29 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 ) { innerPadding ->
-                    Box(modifier = Modifier.padding(innerPadding)) {
-                        when (selectedTab) {
+                    Box(
+                        modifier = Modifier
+                            .padding(innerPadding)
+                            .graphicsLayer {
+                                scaleX = 1f - GeoMotion.BACK_PREVIEW_SCALE * backPreview
+                                scaleY = 1f - GeoMotion.BACK_PREVIEW_SCALE * backPreview
+                                alpha = 1f - GeoMotion.BACK_PREVIEW_FADE * backPreview
+                            }
+                    ) {
+                        AnimatedContent(
+                            targetState = selectedTab,
+                            transitionSpec = {
+                                val forward = targetState >= initialState
+                                val enter = fadeIn(GeoMotion.fade()) +
+                                    scaleIn(initialScale = 0.96f, animationSpec = GeoMotion.page()) +
+                                    slideInHorizontally(GeoMotion.page()) { w -> if (forward) w / 14 else -w / 14 }
+                                val exit = fadeOut(GeoMotion.fade()) +
+                                    scaleOut(targetScale = 0.985f, animationSpec = GeoMotion.page())
+                                enter togetherWith exit
+                            },
+                            label = "tab"
+                        ) { tab ->
+                        when (tab) {
                             0 -> SurveyScreen(
                                 telemetry = telemetry,
                                 activeSession = activeSession,
@@ -209,6 +259,7 @@ class MainActivity : ComponentActivity() {
                                     Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                                 }
                             )
+                        }
                         }
                     }
                 }
