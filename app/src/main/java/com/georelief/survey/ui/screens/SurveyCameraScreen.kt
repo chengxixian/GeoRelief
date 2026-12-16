@@ -1,0 +1,957 @@
+package com.georelief.survey.ui.screens
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.media.ImageReader
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Size
+import android.view.OrientationEventListener
+import android.view.Surface
+import android.view.TextureView
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.FlashAuto
+import androidx.compose.material.icons.filled.FlashOff
+import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.georelief.survey.domain.fusion.OrientationMath
+import com.georelief.survey.domain.model.LiveTelemetry
+import kotlinx.coroutines.delay
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+private enum class CameraFlashMode(val label: String) {
+    AUTO("自动"),
+    ON("开启"),
+    OFF("关闭")
+}
+
+private data class CameraHardwareInfo(
+    val cameraId: String,
+    val sensorOrientation: Int,
+    val sensorRect: Rect?,
+    val baseFocalMm: Double,
+    val baseEq35Mm: Double,
+    val minZoom: Float,
+    val maxZoom: Float,
+    val supportsZoomRatioControl: Boolean,
+    val previewSize: Size,
+    val captureSize: Size,
+    val zoomPresets: List<Float>
+)
+
+/**
+ * Full-screen in-app Camera2 viewfinder that keeps GeoRelief in the foreground so GNSS,
+ * Barometer, and RotationVector telemetry stay uninterrupted and bind directly to each photo.
+ */
+@Composable
+fun SurveyCameraScreen(
+    telemetry: LiveTelemetry,
+    photoCount: Int,
+    onClose: () -> Unit,
+    onPhotoCaptured: (
+        jpegBytes: ByteArray,
+        shutterTelemetry: LiveTelemetry,
+        physicalFocalMm: Double?,
+        equivFocal35mm: Double,
+        shutterTimeMs: Long
+    ) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val cs = MaterialTheme.colorScheme
+    val latestTelemetry by rememberUpdatedState(telemetry)
+    val latestOnPhotoCaptured by rememberUpdatedState(onPhotoCaptured)
+
+    val hwInfo = remember { queryBackCameraHardware(context) }
+    var zoomRatio by remember { mutableFloatStateOf(1.0f) }
+    var flashMode by remember { mutableStateOf(CameraFlashMode.AUTO) }
+    var isCapturing by remember { mutableStateOf(false) }
+    var flashPulse by remember { mutableStateOf(false) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+
+    val flashOverlayAlpha by animateFloatAsState(
+        targetValue = if (flashPulse) 0.55f else 0f,
+        animationSpec = tween(durationMillis = 120),
+        label = "shutterFlash"
+    )
+    LaunchedEffect(flashPulse) {
+        if (flashPulse) {
+            delay(130L)
+            flashPulse = false
+        }
+    }
+
+    val controller = remember {
+        Camera2SessionController(
+            context = context,
+            hwInfo = hwInfo,
+            onError = { msg -> cameraError = msg }
+        )
+    }
+
+    DisposableEffect(controller) {
+        controller.start()
+        onDispose {
+            controller.release()
+        }
+    }
+
+    LaunchedEffect(zoomRatio, flashMode) {
+        controller.updateControls(zoomRatio, flashMode)
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        // Camera2 Preview TextureView + pinch zoom
+        AndroidView(
+            factory = { ctx ->
+                TextureView(ctx).also { tv ->
+                    controller.attachTextureView(tv)
+                }
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(hwInfo) {
+                    val minZ = hwInfo?.minZoom ?: 1f
+                    val maxZ = min(hwInfo?.maxZoom ?: 5f, 10f)
+                    detectTransformGestures { _, _, zoom, _ ->
+                        if (abs(zoom - 1f) > 0.005f) {
+                            zoomRatio = (zoomRatio * zoom).coerceIn(minZ, maxZ)
+                        }
+                    }
+                }
+        )
+
+        // Subtle shutter flash visual feedback
+        if (flashOverlayAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White.copy(alpha = flashOverlayAlpha))
+            )
+        }
+
+        // Optical crosshair + live roll-stabilized artificial horizon HUD
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.46f
+            val reticleColor = Color.White.copy(alpha = 0.72f)
+            val rollRad = Math.toRadians(-telemetry.cameraRollDeg)
+            val levelHalf = 54f
+            val dx = (cos(rollRad) * levelHalf).toFloat()
+            val dy = (sin(rollRad) * levelHalf).toFloat()
+
+            // Horizon tilt wing bars (with center gap for reticle)
+            drawLine(
+                color = Color(0xFF40E8FF).copy(alpha = 0.85f),
+                start = Offset(cx - dx, cy - dy),
+                end = Offset(cx - dx * 0.36f, cy - dy * 0.36f),
+                strokeWidth = 3f,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = Color(0xFF40E8FF).copy(alpha = 0.85f),
+                start = Offset(cx + dx * 0.36f, cy + dy * 0.36f),
+                end = Offset(cx + dx, cy + dy),
+                strokeWidth = 3f,
+                cap = StrokeCap.Round
+            )
+            // Center crosshair
+            drawLine(reticleColor, Offset(cx - 12f, cy), Offset(cx + 12f, cy), strokeWidth = 2f)
+            drawLine(reticleColor, Offset(cx, cy - 12f), Offset(cx, cy + 12f), strokeWidth = 2f)
+        }
+
+        // Top Bar: Close + Live Software Position/Altitude Pill + Flash
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalIconButton(
+                    onClick = onClose,
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = Color.Black.copy(alpha = 0.56f),
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.size(42.dp)
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = "关闭相机", modifier = Modifier.size(20.dp))
+                }
+
+                // Live Foreground GeoRelief Coordinates & Elevation Pill
+                Surface(
+                    color = Color.Black.copy(alpha = 0.62f),
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.LocationOn,
+                            contentDescription = null,
+                            tint = if (telemetry.hasGnssFix) Color(0xFF7AD7C0) else Color(0xFFFFB74D),
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Column {
+                            val coordStr = if (telemetry.hasGnssFix) {
+                                String.format(Locale.US, "%.6f°, %.6f°", telemetry.latitude, telemetry.longitude)
+                            } else {
+                                "等待卫星定位 (${telemetry.constellations.usedInFix}/${telemetry.constellations.totalVisible}星)"
+                            }
+                            val altStr = if (telemetry.hasValidAltitude) {
+                                String.format(
+                                    Locale.US,
+                                    "海拔 %.2fm (±H%.1fm ±V%.2fm)",
+                                    telemetry.fusedAltM,
+                                    telemetry.hAccuracyM,
+                                    telemetry.fusedVUncertaintyM
+                                )
+                            } else {
+                                "等待海拔校准"
+                            }
+                            Text(
+                                text = coordStr,
+                                color = Color.White,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                text = altStr,
+                                color = Color(0xFFB2EBE0),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+                }
+
+                FilledTonalIconButton(
+                    onClick = {
+                        flashMode = when (flashMode) {
+                            CameraFlashMode.AUTO -> CameraFlashMode.ON
+                            CameraFlashMode.ON -> CameraFlashMode.OFF
+                            CameraFlashMode.OFF -> CameraFlashMode.AUTO
+                        }
+                    },
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = Color.Black.copy(alpha = 0.56f),
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.size(42.dp)
+                ) {
+                    val flashIcon = when (flashMode) {
+                        CameraFlashMode.AUTO -> Icons.Default.FlashAuto
+                        CameraFlashMode.ON -> Icons.Default.FlashOn
+                        CameraFlashMode.OFF -> Icons.Default.FlashOff
+                    }
+                    Icon(flashIcon, contentDescription = "闪光灯: ${flashMode.label}", modifier = Modifier.size(20.dp))
+                }
+            }
+
+            // Live 3D Shooting Orientation Pill (Azimuth + Pitch + Eq Focal)
+            val baseEq = hwInfo?.baseEq35Mm ?: 24.0
+            val liveEq35 = baseEq * zoomRatio.toDouble()
+            Surface(
+                color = Color.Black.copy(alpha = 0.56f),
+                shape = CircleShape,
+                modifier = Modifier.align(Alignment.CenterHorizontally)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Default.Explore, contentDescription = null, tint = Color(0xFF40E8FF), modifier = Modifier.size(14.dp))
+                    val dirText = if (telemetry.cameraOrientationValid) {
+                        "${telemetry.cameraDirectionLabel} · ${OrientationMath.formatPitchSummary(telemetry.cameraPitchDeg)}"
+                    } else {
+                        "姿态初始化中…"
+                    }
+                    Text(
+                        text = "$dirText · 等效 ${String.format(Locale.US, "%.0f", liveEq35)}mm",
+                        color = Color.White,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+        }
+
+        cameraError?.let { err ->
+            Surface(
+                color = cs.errorContainer.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp)
+            ) {
+                Text(
+                    text = err,
+                    color = cs.onErrorContainer,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                )
+            }
+        }
+
+        // Bottom Controls: Zoom/Focal Presets + Shutter + Saved Photo Counter
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Zoom & 35mm Equivalent Focal Length Selector Pills
+            val presets = hwInfo?.zoomPresets ?: listOf(1.0f, 2.0f)
+            val baseEq = hwInfo?.baseEq35Mm ?: 24.0
+            Surface(
+                color = Color.Black.copy(alpha = 0.56f),
+                shape = CircleShape
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    presets.forEach { preset ->
+                        val active = abs(zoomRatio - preset) < 0.12f
+                        val eqMm = (baseEq * preset).roundToInt()
+                        val zLabel = if (abs(preset - preset.roundToInt()) < 0.05f) {
+                            "${preset.roundToInt()}×"
+                        } else {
+                            String.format(Locale.US, "%.1f×", preset)
+                        }
+                        Surface(
+                            color = if (active) Color(0xFFFFD54F) else Color.Transparent,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { zoomRatio = preset }
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = zLabel,
+                                    color = if (active) Color.Black else Color.White,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                                Text(
+                                    text = "${eqMm}mm",
+                                    color = if (active) Color.Black.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.72f),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 9.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Shutter Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Left: Photo Counter Pill
+                Surface(
+                    color = Color.White.copy(alpha = 0.16f),
+                    shape = CircleShape,
+                    modifier = Modifier.width(88.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "${photoCount}图",
+                            color = Color.White,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                // Center: Expressive Camera Shutter Button
+                Box(
+                    modifier = Modifier
+                        .size(76.dp)
+                        .clip(CircleShape)
+                        .border(3.5.dp, Color.White, CircleShape)
+                        .padding(6.dp)
+                        .clip(CircleShape)
+                        .background(if (isCapturing) Color(0xFF7AD7C0) else Color.White)
+                        .clickable(enabled = !isCapturing) {
+                            isCapturing = true
+                            flashPulse = true
+                            val shutterTelemetry = latestTelemetry
+                            val shutterZoom = zoomRatio
+                            val shutterTimeMs = System.currentTimeMillis()
+                            val estEq35 = (hwInfo?.baseEq35Mm ?: 24.0) * shutterZoom.toDouble()
+                            controller.captureStill(
+                                zoomRatio = shutterZoom,
+                                flashMode = flashMode
+                            ) { bytes, actualFocalMm ->
+                                isCapturing = false
+                                if (bytes != null) {
+                                    latestOnPhotoCaptured(
+                                        bytes,
+                                        shutterTelemetry,
+                                        actualFocalMm ?: hwInfo?.baseFocalMm,
+                                        estEq35,
+                                        shutterTimeMs
+                                    )
+                                }
+                            }
+                        }
+                )
+
+                // Right: Live Coordinate Filename Preview Hint
+                Surface(
+                    color = Color.White.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.width(88.dp)
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+                    ) {
+                        Text("经纬命名", color = Color.White.copy(alpha = 0.72f), fontSize = 9.sp)
+                        Text(
+                            text = if (telemetry.hasGnssFix) "已锁定" else "待定位",
+                            color = if (telemetry.hasGnssFix) Color(0xFF7AD7C0) else Color(0xFFFFB74D),
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun queryBackCameraHardware(context: Context): CameraHardwareInfo? {
+    return runCatching {
+        val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        for (camId in cm.cameraIdList) {
+            val chars = cm.getCameraCharacteristics(camId)
+            if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+
+            val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val sensorRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            val baseFocal = focalLengths?.firstOrNull()?.toDouble() ?: 6.8
+            val baseEq35 = if (sensorSize != null && sensorSize.width > 0.5f && sensorSize.height > 0.5f) {
+                OrientationMath.equivalent35mmFocalLength(
+                    physicalFocalMm = baseFocal,
+                    sensorWidthMm = sensorSize.width.toDouble(),
+                    sensorHeightMm = sensorSize.height.toDouble(),
+                    zoomRatio = 1.0
+                )
+            } else {
+                24.0
+            }
+
+            var minZoom = 1.0f
+            var maxZoom = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f
+            var supportsZoomControl = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val range = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                if (range != null) {
+                    minZoom = range.lower
+                    maxZoom = range.upper
+                    supportsZoomControl = true
+                }
+            }
+
+            val presets = buildList {
+                if (minZoom <= 0.65f) add((minZoom * 10f).roundToInt() / 10f)
+                add(1.0f)
+                if (maxZoom >= 2.0f) add(2.0f)
+                if (maxZoom >= 3.0f) add(3.0f)
+                if (maxZoom >= 4.3f) add(4.3f) else if (maxZoom >= 4.0f) add(4.0f)
+            }.distinct()
+
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val previewChoices = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+            val jpegChoices = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+
+            val previewSize = chooseBest43Size(previewChoices, maxW = 1920, targetW = 1440) ?: Size(1280, 960)
+            val captureSize = chooseBest43Size(jpegChoices, maxW = 4096, targetW = 4000) ?: Size(4000, 3000)
+
+            return@runCatching CameraHardwareInfo(
+                cameraId = camId,
+                sensorOrientation = sensorOrient,
+                sensorRect = sensorRect,
+                baseFocalMm = baseFocal,
+                baseEq35Mm = baseEq35,
+                minZoom = minZoom,
+                maxZoom = maxZoom,
+                supportsZoomRatioControl = supportsZoomControl,
+                previewSize = previewSize,
+                captureSize = captureSize,
+                zoomPresets = presets
+            )
+        }
+        null
+    }.getOrNull()
+}
+
+private fun chooseBest43Size(choices: List<Size>, maxW: Int, targetW: Int): Size? {
+    if (choices.isEmpty()) return null
+    val bounded = choices.filter { it.width <= maxW && it.height <= maxW }.ifEmpty { choices }
+    val fourThree = bounded.filter {
+        val ratio = it.width.toDouble() / max(1, it.height)
+        abs(ratio - 4.0 / 3.0) < 0.08
+    }.ifEmpty { bounded }
+    return fourThree.minByOrNull { abs(it.width - targetW) }
+}
+
+private class Camera2SessionController(
+    private val context: Context,
+    private val hwInfo: CameraHardwareInfo?,
+    private val onError: (String) -> Unit
+) {
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private var handlerThread: HandlerThread? = null
+    private var bgHandler: Handler? = null
+
+    private var textureView: TextureView? = null
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
+
+    private var currentZoom = 1.0f
+    private var currentFlash = CameraFlashMode.AUTO
+    private var snappedDeviceOrientDeg = 0
+    private var released = false
+
+    private val lastFrameFocalMm = AtomicReference<Double?>(null)
+    private val pendingCaptureLock = Any()
+    private var pendingCallback: ((ByteArray?, Double?) -> Unit)? = null
+
+    private val orientationListener = object : OrientationEventListener(context) {
+        override fun onOrientationChanged(orientation: Int) {
+            if (orientation == ORIENTATION_UNKNOWN) return
+            snappedDeviceOrientDeg = when {
+                orientation >= 315 || orientation < 45 -> 0
+                orientation < 135 -> 90
+                orientation < 225 -> 180
+                else -> 270
+            }
+        }
+    }
+
+    fun start() {
+        released = false
+        val thread = HandlerThread("GeoReliefCamera").apply { start() }
+        handlerThread = thread
+        bgHandler = Handler(thread.looper)
+        if (orientationListener.canDetectOrientation()) {
+            orientationListener.enable()
+        }
+        val tv = textureView
+        if (tv != null && tv.isAvailable) {
+            openCamera(tv.width, tv.height)
+        }
+    }
+
+    fun attachTextureView(tv: TextureView) {
+        textureView = tv
+        tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                openCamera(width, height)
+            }
+
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                configurePreviewTransform(tv, width, height)
+            }
+
+            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+        }
+        if (tv.isAvailable) {
+            openCamera(tv.width, tv.height)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCamera(viewW: Int, viewH: Int) {
+        if (released || cameraDevice != null) return
+        val info = hwInfo ?: run {
+            onError("未检测到后置摄像头")
+            return
+        }
+        val handler = bgHandler ?: return
+        textureView?.let { configurePreviewTransform(it, viewW, viewH) }
+
+        imageReader?.close()
+        imageReader = ImageReader.newInstance(
+            info.captureSize.width,
+            info.captureSize.height,
+            ImageFormat.JPEG,
+            2
+        ).apply {
+            setOnImageAvailableListener({ reader ->
+                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                val bytes = try {
+                    val buf = img.planes[0].buffer
+                    ByteArray(buf.remaining()).also { buf.get(it) }
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    img.close()
+                }
+                val cb = synchronized(pendingCaptureLock) {
+                    val c = pendingCallback
+                    pendingCallback = null
+                    c
+                }
+                val focal = lastFrameFocalMm.get() ?: info.baseFocalMm
+                Handler(context.mainLooper).post {
+                    cb?.invoke(bytes, focal)
+                }
+            }, handler)
+        }
+
+        try {
+            cameraManager.openCamera(
+                info.cameraId,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(device: CameraDevice) {
+                        if (released) {
+                            device.close()
+                            return
+                        }
+                        cameraDevice = device
+                        createPreviewSession(device)
+                    }
+
+                    override fun onDisconnected(device: CameraDevice) {
+                        device.close()
+                        if (cameraDevice === device) cameraDevice = null
+                    }
+
+                    override fun onError(device: CameraDevice, error: Int) {
+                        device.close()
+                        if (cameraDevice === device) cameraDevice = null
+                        this@Camera2SessionController.onError("相机打开失败 (错误码 $error)")
+                    }
+                },
+                handler
+            )
+        } catch (se: SecurityException) {
+            onError("缺少相机权限：请在系统设置中允许 GeoRelief 使用相机")
+        } catch (e: Exception) {
+            onError("相机初始化异常：${e.message}")
+        }
+    }
+
+    private fun createPreviewSession(device: CameraDevice) {
+        val info = hwInfo ?: return
+        val tv = textureView ?: return
+        val st = tv.surfaceTexture ?: return
+        val reader = imageReader ?: return
+        val handler = bgHandler ?: return
+
+        st.setDefaultBufferSize(info.previewSize.width, info.previewSize.height)
+        val previewSurface = Surface(st)
+
+        try {
+            @Suppress("DEPRECATION")
+            device.createCaptureSession(
+                listOf(previewSurface, reader.surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (released) {
+                            session.close()
+                            return
+                        }
+                        captureSession = session
+                        applyRepeatingPreview(previewSurface)
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        onError("相机会话配置失败")
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            onError("创建预览会话失败：${e.message}")
+        }
+    }
+
+    fun updateControls(zoomRatio: Float, flashMode: CameraFlashMode) {
+        currentZoom = zoomRatio
+        currentFlash = flashMode
+        val tv = textureView ?: return
+        val st = tv.surfaceTexture ?: return
+        if (captureSession != null && cameraDevice != null) {
+            applyRepeatingPreview(Surface(st))
+        }
+    }
+
+    private fun applyRepeatingPreview(previewSurface: Surface) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val handler = bgHandler ?: return
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(previewSurface)
+                configureCommonRequest(this, currentZoom, currentFlash)
+            }
+            session.setRepeatingRequest(
+                builder.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        result.get(CaptureResult.LENS_FOCAL_LENGTH)?.let { f ->
+                            lastFrameFocalMm.set(f.toDouble())
+                        }
+                    }
+                },
+                handler
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    fun captureStill(
+        zoomRatio: Float,
+        flashMode: CameraFlashMode,
+        onResult: (ByteArray?, Double?) -> Unit
+    ) {
+        val device = cameraDevice
+        val session = captureSession
+        val reader = imageReader
+        val info = hwInfo
+        val handler = bgHandler
+        if (device == null || session == null || reader == null || info == null || handler == null) {
+            onResult(null, null)
+            return
+        }
+
+        synchronized(pendingCaptureLock) {
+            pendingCallback = onResult
+        }
+
+        try {
+            val still = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader.surface)
+                configureCommonRequest(this, zoomRatio, flashMode)
+                val jpegOrientation = (info.sensorOrientation + snappedDeviceOrientDeg) % 360
+                set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+                set(CaptureRequest.JPEG_QUALITY, 94.toByte())
+            }
+            session.capture(
+                still.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        result.get(CaptureResult.LENS_FOCAL_LENGTH)?.let { f ->
+                            lastFrameFocalMm.set(f.toDouble())
+                        }
+                    }
+                },
+                handler
+            )
+        } catch (_: Exception) {
+            val cb = synchronized(pendingCaptureLock) {
+                val c = pendingCallback
+                pendingCallback = null
+                c
+            }
+            cb?.invoke(null, null)
+        }
+    }
+
+    private fun configureCommonRequest(
+        builder: CaptureRequest.Builder,
+        zoomRatio: Float,
+        flashMode: CameraFlashMode
+    ) {
+        val info = hwInfo ?: return
+        builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+
+        when (flashMode) {
+            CameraFlashMode.AUTO -> {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            }
+            CameraFlashMode.ON -> {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+            }
+            CameraFlashMode.OFF -> {
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            }
+        }
+
+        val clampedZoom = zoomRatio.coerceIn(info.minZoom, info.maxZoom)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && info.supportsZoomRatioControl) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
+        } else if (info.sensorRect != null && clampedZoom >= 1.0f) {
+            val r = info.sensorRect
+            val cropW = (r.width() / clampedZoom).roundToInt().coerceAtLeast(16)
+            val cropH = (r.height() / clampedZoom).roundToInt().coerceAtLeast(16)
+            val left = (r.width() - cropW) / 2
+            val top = (r.height() - cropH) / 2
+            builder.set(
+                CaptureRequest.SCALER_CROP_REGION,
+                Rect(left, top, left + cropW, top + cropH)
+            )
+        }
+    }
+
+    private fun configurePreviewTransform(tv: TextureView, viewWidth: Int, viewHeight: Int) {
+        val info = hwInfo ?: return
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        val matrix = Matrix()
+        val viewRect = RectF(0f, 0f, viewWidth.toFloat(), viewHeight.toFloat())
+        // Camera sensor buffer is landscape (width > height); rotated by 90/270 in portrait
+        val isPortrait = viewHeight >= viewWidth
+        val bufW = if (isPortrait) info.previewSize.height.toFloat() else info.previewSize.width.toFloat()
+        val bufH = if (isPortrait) info.previewSize.width.toFloat() else info.previewSize.height.toFloat()
+        val bufRect = RectF(0f, 0f, bufW, bufH)
+
+        val centerX = viewRect.centerX()
+        val centerY = viewRect.centerY()
+        bufRect.offset(centerX - bufRect.centerX(), centerY - bufRect.centerY())
+        matrix.setRectToRect(viewRect, bufRect, Matrix.ScaleToFit.FILL)
+        val scale = min(viewWidth / bufW, viewHeight / bufH)
+        matrix.postScale(scale, scale, centerX, centerY)
+        tv.post { tv.setTransform(matrix) }
+    }
+
+    fun release() {
+        released = true
+        orientationListener.disable()
+        runCatching { captureSession?.close() }
+        captureSession = null
+        runCatching { cameraDevice?.close() }
+        cameraDevice = null
+        runCatching { imageReader?.close() }
+        imageReader = null
+        runCatching { handlerThread?.quitSafely() }
+        handlerThread = null
+        bgHandler = null
+        synchronized(pendingCaptureLock) {
+            pendingCallback = null
+        }
+    }
+}

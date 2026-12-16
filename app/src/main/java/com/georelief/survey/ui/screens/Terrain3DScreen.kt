@@ -38,6 +38,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
 import com.georelief.survey.domain.terrain.TerrainModel
@@ -48,6 +49,7 @@ import java.util.Locale
 fun Terrain3DScreen(
     session: SurveySession?,
     points: List<SurveyPoint>,
+    photos: List<SurveyPhoto> = emptyList(),
     terrain: TerrainModel?,
     modifier: Modifier = Modifier
 ) {
@@ -74,6 +76,7 @@ fun Terrain3DScreen(
             Terrain3DGLView(
                 terrain = terrain,
                 points = points,
+                photos = photos,
                 verticalExaggeration = verticalExag,
                 showWireframe = showWireframe,
                 showTrack3D = showTrack3D,
@@ -84,14 +87,15 @@ fun Terrain3DScreen(
             // Minimal Top-left Elevation Range Pill
             if (terrain != null) {
                 Surface(
-                    color = cs.surfaceContainerHigh.copy(alpha = 0.82f),
+                    color = cs.surfaceContainerHigh.copy(alpha = 0.86f),
                     shape = CircleShape,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(12.dp)
                 ) {
+                    val photoTag = if (photos.isNotEmpty()) " · ${photos.size}图" else ""
                     Text(
-                        text = "${String.format(Locale.US, "%.1f", terrain.minElevM)} ~ ${String.format(Locale.US, "%.1f", terrain.maxElevM)} m",
+                        text = "${String.format(Locale.US, "%.1f", terrain.minElevM)} ~ ${String.format(Locale.US, "%.1f", terrain.maxElevM)} m$photoTag",
                         color = cs.onSurface,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,

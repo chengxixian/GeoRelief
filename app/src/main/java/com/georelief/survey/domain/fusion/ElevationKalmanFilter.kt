@@ -177,14 +177,16 @@ class ElevationKalmanFilter {
         satellitesUsed: Int,
         avgCn0DbHz: Double,
         fixQuality: FixQuality,
-        timestampMs: Long
+        timestampMs: Long,
+        hasDualFrequency: Boolean = false
     ): Boolean {
         val effectiveSigma = computeEffectiveGnssSigma(
             verticalAccuracyM = verticalAccuracyM,
             hdop = hdop,
             satellitesUsed = satellitesUsed,
             avgCn0DbHz = avgCn0DbHz,
-            fixQuality = fixQuality
+            fixQuality = fixQuality,
+            hasDualFrequency = hasDualFrequency
         )
         val rGnss = effectiveSigma * effectiveSigma
 
@@ -289,7 +291,8 @@ class ElevationKalmanFilter {
             hdop: Double?,
             satellitesUsed: Int,
             avgCn0DbHz: Double,
-            fixQuality: FixQuality
+            fixQuality: FixQuality,
+            hasDualFrequency: Boolean = false
         ): Double {
             val baseSigma = when {
                 fixQuality == FixQuality.RTK_FIXED -> 0.05
@@ -309,6 +312,9 @@ class ElevationKalmanFilter {
                 penalty *= 1.6
             } else if (avgCn0DbHz >= 34.0) {
                 penalty *= 0.85
+            }
+            if (hasDualFrequency && fixQuality != FixQuality.RTK_FIXED) {
+                penalty *= 0.78
             }
             return (baseSigma * penalty).coerceIn(0.03, 60.0)
         }

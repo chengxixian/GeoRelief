@@ -1,5 +1,7 @@
 package com.georelief.survey.ui.screens
 
+import android.content.Intent
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +26,7 @@ import androidx.compose.material.icons.filled.CropSquare
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Landscape
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -50,15 +53,18 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.georelief.survey.domain.fusion.OrientationMath
 import com.georelief.survey.domain.model.LiveTelemetry
 import com.georelief.survey.domain.model.SurfacePatch
 import com.georelief.survey.domain.model.SurfacePatchType
+import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
 import com.georelief.survey.domain.model.SurveySettings
 import com.georelief.survey.domain.terrain.SurfacePatchEngine
 import com.georelief.survey.domain.terrain.TerrainModel
 import com.georelief.survey.ui.components.ElevationProfileChart
+import com.georelief.survey.ui.components.PhotoDetailDialog
 import com.georelief.survey.ui.components.Terrain2DCanvas
 import java.util.Locale
 
@@ -66,6 +72,7 @@ import java.util.Locale
 fun Topo2DScreen(
     session: SurveySession?,
     points: List<SurveyPoint>,
+    photos: List<SurveyPhoto> = emptyList(),
     surfacePatches: List<SurfacePatch>,
     terrain: TerrainModel?,
     telemetry: LiveTelemetry,
@@ -73,17 +80,21 @@ fun Topo2DScreen(
     onUpdateSettings: ((SurveySettings) -> SurveySettings) -> Unit,
     onCreateSurfaceFromSelected: (SurfacePatchType, Set<Long>, () -> Unit) -> Unit,
     onDeleteSurfacePatch: (Long) -> Unit,
+    onSharePhoto: (SurveyPhoto) -> Intent? = { null },
+    onDeletePhoto: (SurveyPhoto) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val cs = MaterialTheme.colorScheme
     var showGrid by remember { mutableStateOf(true) }
     var showTrack by remember { mutableStateOf(true) }
     var showLabels by remember { mutableStateOf(true) }
+    var showPhotos by remember { mutableStateOf(true) }
     var showLayerMenu by remember { mutableStateOf(false) }
 
     var isSelectingPoints by remember(session?.id) { mutableStateOf(false) }
     var selectedPointIds by remember(session?.id) { mutableStateOf<Set<Long>>(emptySet()) }
     var showPointListDialog by remember { mutableStateOf(false) }
+    var inspectingPhoto by remember { mutableStateOf<SurveyPhoto?>(null) }
 
     Column(
         modifier = modifier
@@ -154,6 +165,11 @@ fun Topo2DScreen(
                             onClick = { showLabels = !showLabels }
                         )
                         DropdownMenuItem(
+                            text = { Text("照片方位") },
+                            trailingIcon = { if (showPhotos) Icon(Icons.Default.Check, null) },
+                            onClick = { showPhotos = !showPhotos }
+                        )
+                        DropdownMenuItem(
                             text = { Text("米制网格") },
                             trailingIcon = { if (showGrid) Icon(Icons.Default.Check, null) },
                             onClick = { showGrid = !showGrid }
@@ -198,6 +214,8 @@ fun Topo2DScreen(
                     selectedPointIds + pt.id
                 }
             } else null,
+            photos = photos,
+            showPhotos = showPhotos,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(380.dp)
@@ -373,6 +391,72 @@ fun Topo2DScreen(
         ElevationProfileChart(
             points = points,
             modifier = Modifier.fillMaxWidth()
+        )
+
+        if (photos.isNotEmpty()) {
+            Surface(
+                color = cs.surfaceContainerLow,
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "照片与视线方位 (${photos.size})",
+                        color = cs.onSurface,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        photos.forEach { ph ->
+                            Surface(
+                                color = cs.surfaceContainerHigh,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier.clickable { inspectingPhoto = ph }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Default.PhotoCamera, contentDescription = null, tint = cs.primary, modifier = Modifier.size(16.dp))
+                                    Column {
+                                        val eqTag = ph.equivFocal35mm?.let { " · ${String.format(Locale.US, "%.0f", it)}mm" } ?: ""
+                                        Text(
+                                            text = "${ph.photoCode} · ${ph.directionLabel}$eqTag",
+                                            color = cs.onSurface,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        )
+                                        Text(
+                                            text = "${OrientationMath.formatPitchSummary(ph.pitchDeg)} · ${String.format(Locale.US, "%.2f", ph.fusedAltM)}m",
+                                            color = cs.onSurfaceVariant,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    inspectingPhoto?.let { ph ->
+        PhotoDetailDialog(
+            photo = ph,
+            onDismiss = { inspectingPhoto = null },
+            onSharePhoto = onSharePhoto,
+            onDeletePhoto = onDeletePhoto
         )
     }
 

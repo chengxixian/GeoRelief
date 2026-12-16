@@ -56,7 +56,12 @@ data class LiveTelemetry(
     val rawMeasurementsSupported: Boolean = false,
     val hasGnssFix: Boolean = false,
     val hasValidAltitude: Boolean = false,
-    val lastUpdateMs: Long = 0L
+    val lastUpdateMs: Long = 0L,
+    val cameraAzimuthDeg: Double = 0.0,
+    val cameraPitchDeg: Double = 0.0,
+    val cameraRollDeg: Double = 0.0,
+    val cameraDirectionLabel: String = "--",
+    val cameraOrientationValid: Boolean = false
 )
 
 data class SurveySession(
@@ -68,7 +73,34 @@ data class SurveySession(
     val originLon: Double,
     val isSimulated: Boolean = false,
     val notes: String = "",
-    val pointCount: Int = 0
+    val pointCount: Int = 0,
+    val photoCount: Int = 0
+)
+
+data class SurveyPhoto(
+    val id: Long = 0L,
+    val sessionId: Long,
+    val pointId: Long? = null,
+    val photoNumber: Int,
+    val photoCode: String,
+    val fileName: String,
+    val filePath: String,
+    val timestampMs: Long,
+    val latitude: Double,
+    val longitude: Double,
+    val eastM: Double,
+    val northM: Double,
+    val fusedAltM: Double,
+    val rawGnssAltM: Double,
+    val ellipsoidAltM: Double,
+    val azimuthDeg: Double,
+    val directionLabel: String,
+    val pitchDeg: Double,
+    val rollDeg: Double = 0.0,
+    val focalLengthMm: Double? = null,
+    val equivFocal35mm: Double? = null,
+    val hAccuracyM: Float = 999f,
+    val vAccuracyM: Float = 999f
 )
 
 data class SurveyPoint(

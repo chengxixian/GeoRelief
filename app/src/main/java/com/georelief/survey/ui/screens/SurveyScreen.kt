@@ -1,5 +1,6 @@
 package com.georelief.survey.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Landscape
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
@@ -61,11 +63,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.georelief.survey.domain.fusion.OrientationMath
 import com.georelief.survey.domain.model.AltitudeCalibrationState
 import com.georelief.survey.domain.model.ColorPalette
 import com.georelief.survey.domain.model.LiveTelemetry
@@ -73,6 +77,7 @@ import com.georelief.survey.domain.model.StaticAverageProgress
 import com.georelief.survey.domain.model.SurfaceMeasureState
 import com.georelief.survey.domain.model.SurfacePatch
 import com.georelief.survey.domain.model.SurfacePatchType
+import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
 import com.georelief.survey.domain.model.SurveySettings
@@ -87,6 +92,7 @@ fun SurveyScreen(
     telemetry: LiveTelemetry,
     activeSession: SurveySession?,
     points: List<SurveyPoint>,
+    photos: List<SurveyPhoto> = emptyList(),
     surfacePatches: List<SurfacePatch>,
     terrain: TerrainModel?,
     isRecording: Boolean,
@@ -105,6 +111,7 @@ fun SurveyScreen(
     onFinishSurfaceMeasure: () -> Unit,
     onCancelSurfaceMeasure: () -> Unit,
     onManualControlPoint: () -> Unit,
+    onCapturePhoto: () -> Unit,
     onStartStaticAverage: () -> Unit,
     onCancelStaticAverage: () -> Unit,
     onCalibrateBenchmark: (Double) -> Unit,
@@ -128,6 +135,7 @@ fun SurveyScreen(
                 fullScreenMode = true,
                 surfacePatches = surfacePatches,
                 draftSurfacePoints = surfaceMeasureState.collectedPoints,
+                photos = photos,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -150,26 +158,48 @@ fun SurveyScreen(
                 Text("结束测绘", fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
 
-            // Top-right: Minimal Live Altitude + Point Count Pill
-            Surface(
-                color = cs.surfaceContainerHigh.copy(alpha = 0.88f),
-                shape = CircleShape,
+            // Top-right: Minimal Live Altitude + Point/Photo Count + Attitude Pill
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
                     .padding(16.dp)
             ) {
-                val calibSuffix = if (calibrationState.calibrationCount > 0) {
-                    " · 校准${calibrationState.calibrationCount}"
-                } else ""
-                Text(
-                    text = "${if (telemetry.hasGnssFix) String.format(Locale.US, "%.2f", telemetry.fusedAltM) else "--"} m · ${points.size}点$calibSuffix",
-                    color = cs.onSurface,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
-                )
+                Surface(
+                    color = cs.surfaceContainerHigh.copy(alpha = 0.90f),
+                    shape = CircleShape
+                ) {
+                    val photoSuffix = if (photos.isNotEmpty()) " · ${photos.size}图" else ""
+                    val calibSuffix = if (calibrationState.calibrationCount > 0) {
+                        " · 校准${calibrationState.calibrationCount}"
+                    } else ""
+                    Text(
+                        text = "${if (telemetry.hasGnssFix) String.format(Locale.US, "%.2f", telemetry.fusedAltM) else "--"} m · ${points.size}点$photoSuffix$calibSuffix",
+                        color = cs.onSurface,
+                        fontFamily = FontFamily.Monospace,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                    )
+                }
+
+                if (telemetry.cameraOrientationValid) {
+                    Surface(
+                        color = cs.surfaceContainer.copy(alpha = 0.84f),
+                        shape = CircleShape
+                    ) {
+                        Text(
+                            text = "${telemetry.cameraDirectionLabel} · ${OrientationMath.formatPitchSummary(telemetry.cameraPitchDeg)}",
+                            color = cs.onSurfaceVariant,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+                        )
+                    }
+                }
             }
 
             // Bottom Floating Area: Calibration / Static Progress + Action Bar
@@ -247,6 +277,19 @@ fun SurveyScreen(
                             Text("平地/坡面", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                         }
 
+                        // Camera Capture Trigger (Records numbered photo with software coords & 3D orientation)
+                        FilledTonalIconButton(
+                            onClick = onCapturePhoto,
+                            shape = CircleShape,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = cs.primaryContainer.copy(alpha = 0.94f),
+                                contentColor = cs.onPrimaryContainer
+                            ),
+                            modifier = Modifier.size(54.dp)
+                        ) {
+                            Icon(Icons.Default.PhotoCamera, contentDescription = "拍照定位")
+                        }
+
                         // Compact Settings Trigger
                         FilledTonalIconButton(
                             onClick = { showSettingsSheet = true },
@@ -306,13 +349,29 @@ fun SurveyScreen(
                     }
                 }
 
-                if (!hasLocationPermission) {
-                    FilledTonalButton(
-                        onClick = onRequestPermissions,
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!hasLocationPermission) {
+                        FilledTonalButton(
+                            onClick = onRequestPermissions,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Text("授权定位", fontSize = 12.sp)
+                        }
+                    }
+                    FilledTonalIconButton(
+                        onClick = onCapturePhoto,
                         shape = CircleShape,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = cs.secondaryContainer,
+                            contentColor = cs.onSecondaryContainer
+                        ),
+                        modifier = Modifier.size(38.dp)
                     ) {
-                        Text("授权定位", fontSize = 12.sp)
+                        Icon(Icons.Default.PhotoCamera, contentDescription = "拍照定位", modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -321,6 +380,7 @@ fun SurveyScreen(
             Surface(
                 color = cs.surfaceContainerLow,
                 shape = RoundedCornerShape(36.dp),
+                border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.28f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -345,6 +405,7 @@ fun SurveyScreen(
                                 "--.--"
                             },
                             color = cs.primary,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
                             fontSize = 66.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace
@@ -360,10 +421,13 @@ fun SurveyScreen(
                     }
 
                     Spacer(Modifier.height(10.dp))
-                    val accuracyText = if (telemetry.hasGnssFix) {
-                        "垂直 ±${String.format(Locale.US, "%.2f", telemetry.fusedVUncertaintyM)} m · 水平 ±${String.format(Locale.US, "%.1f", telemetry.hAccuracyM)} m"
-                    } else {
-                        "正在等待卫星 3D 定位"
+                    val accuracyText = when {
+                        telemetry.hasValidAltitude ->
+                            "垂直 ±${String.format(Locale.US, "%.2f", telemetry.fusedVUncertaintyM)} m · 水平 ±${String.format(Locale.US, "%.1f", telemetry.hAccuracyM)} m"
+                        telemetry.baroAvailable ->
+                            "气压传感器就绪 · 等待卫星 3D 定位"
+                        else ->
+                            "正在等待卫星 3D 定位"
                     }
                     Text(
                         text = accuracyText,
@@ -380,7 +444,7 @@ fun SurveyScreen(
                         shape = CircleShape
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
@@ -392,15 +456,16 @@ fun SurveyScreen(
                             )
                             val calibLabel = if (calibrationState.isCalibrated) {
                                 val calAlt = calibrationState.calibratedAltM ?: telemetry.fusedAltM
-                                val baroTag = if (calibrationState.usedBarometer) "卫星+气压已校准海拔" else "卫星已校准海拔"
+                                val baroTag = if (calibrationState.usedBarometer) "卫星+气压已校准" else "卫星已校准"
                                 "$baroTag · ${String.format(Locale.US, "%.2f", calAlt)}m"
                             } else {
-                                "未校准海拔 · 测绘前将使用卫星+气压校准当前海拔"
+                                "待校准 · 测绘前将用卫星+气压锁定海拔"
                             }
                             Text(
                                 text = calibLabel,
                                 color = if (calibrationState.isCalibrated) cs.onPrimaryContainer else cs.onTertiaryContainer,
                                 fontSize = 11.sp,
+                                maxLines = 1,
                                 fontWeight = FontWeight.Medium
                             )
                         }
@@ -413,12 +478,41 @@ fun SurveyScreen(
                             shape = CircleShape
                         ) {
                             val patchSuffix = if (surfacePatches.isNotEmpty()) " · ${surfacePatches.size}面片" else ""
+                            val photoSuffix = if (photos.isNotEmpty()) " · ${photos.size}图" else ""
                             Text(
-                                text = "${activeSession.name} · ${points.size} 点$patchSuffix",
+                                text = "${activeSession.name} · ${points.size} 点$photoSuffix$patchSuffix",
                                 color = cs.onSecondaryContainer,
                                 fontSize = 12.sp,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                             )
+                        }
+                    }
+
+                    if (telemetry.cameraOrientationValid) {
+                        Spacer(Modifier.height(10.dp))
+                        Surface(
+                            color = cs.surfaceContainerHigh.copy(alpha = 0.72f),
+                            shape = CircleShape
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Explore,
+                                    contentDescription = null,
+                                    tint = cs.primary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "${telemetry.cameraDirectionLabel} · ${OrientationMath.formatPitchSummary(telemetry.cameraPitchDeg)}",
+                                    color = cs.onSurfaceVariant,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }
@@ -614,6 +708,17 @@ fun SurveyScreen(
                     FilledTonalButton(
                         onClick = {
                             showSettingsSheet = false
+                            onCapturePhoto()
+                        },
+                        shape = CircleShape
+                    ) {
+                        Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("相机拍照定位")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            showSettingsSheet = false
                             onManualControlPoint()
                         },
                         shape = CircleShape
@@ -747,10 +852,17 @@ fun SurveyScreen(
                             fontSize = 11.sp
                         )
                         Text(
-                            text = "北斗 ${c.bdsCount} · GPS ${c.gpsCount} · Galileo ${c.galileoCount} · GLONASS ${c.glonassCount} · C/N0 ${String.format(Locale.US, "%.1f", c.avgCn0DbHz)}dBHz",
+                            text = "北斗 ${c.bdsCount} · GPS ${c.gpsCount} · Galileo ${c.galileoCount} · GLONASS ${c.glonassCount} · C/N0 ${String.format(Locale.US, "%.1f", c.avgCn0DbHz)}dBHz${if (c.hasDualFrequency) " · 双频" else ""}",
                             color = cs.onSurfaceVariant,
                             fontSize = 11.sp
                         )
+                        if (telemetry.cameraOrientationValid) {
+                            Text(
+                                text = "姿态: ${telemetry.cameraDirectionLabel} (${String.format(Locale.US, "%.1f", telemetry.cameraAzimuthDeg)}°) · ${OrientationMath.formatPitchSummary(telemetry.cameraPitchDeg)} · 横滚 ${String.format(Locale.US, "%+.1f", telemetry.cameraRollDeg)}°",
+                                color = cs.onSurfaceVariant,
+                                fontSize = 11.sp
+                            )
+                        }
                     }
                 }
             }

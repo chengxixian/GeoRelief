@@ -3,7 +3,9 @@ package com.georelief.survey.data
 import android.content.Context
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.georelief.survey.domain.fusion.OrientationMath
 import com.georelief.survey.domain.geo.GeoProjection
+import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
 import com.georelief.survey.domain.terrain.TerrainModel
@@ -16,7 +18,8 @@ import java.util.Locale
 
 enum class ExportFormat(val ext: String, val mimeType: String, val label: String) {
     CSV("csv", "text/csv", "CSV 三维测点表"),
-    GEOJSON("geojson", "application/geo+json", "GeoJSON 三维矢量"),
+    PHOTOS_CSV("photos.csv", "text/csv", "照片位置方位表 (.photos.csv)"),
+    GEOJSON("geojson", "application/geo+json", "GeoJSON 三维矢量(含照片)"),
     ESRI_ASC("asc", "text/plain", "DEM 栅格 (.asc)"),
     OBJ_3D("obj", "text/plain", "三维地形网格 (.obj)"),
     XYZ("xyz", "text/plain", "ENU 局部点云 (.xyz)")
@@ -30,10 +33,12 @@ object SurveyExporter {
         format: ExportFormat,
         session: SurveySession,
         points: List<SurveyPoint>,
-        terrain: TerrainModel?
+        terrain: TerrainModel?,
+        photos: List<SurveyPhoto> = emptyList()
     ): String = when (format) {
         ExportFormat.CSV -> buildCsv(points)
-        ExportFormat.GEOJSON -> buildGeoJson(session, points)
+        ExportFormat.PHOTOS_CSV -> buildPhotosCsv(photos)
+        ExportFormat.GEOJSON -> buildGeoJson(session, points, photos)
         ExportFormat.ESRI_ASC -> buildEsriAsciiGrid(terrain, points, session)
         ExportFormat.OBJ_3D -> buildWavefrontObj(terrain)
         ExportFormat.XYZ -> buildXyzPointCloud(points)
@@ -44,12 +49,13 @@ object SurveyExporter {
         format: ExportFormat,
         session: SurveySession,
         points: List<SurveyPoint>,
-        terrain: TerrainModel?
+        terrain: TerrainModel?,
+        photos: List<SurveyPhoto> = emptyList()
     ): Uri {
         val dir = File(context.cacheDir, "exports").apply { mkdirs() }
         val safeName = session.name.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fa5_-]"), "_")
         val file = File(dir, "${safeName}_${session.id}.${format.ext}")
-        val content = exportContent(format, session, points, terrain)
+        val content = exportContent(format, session, points, terrain, photos)
         file.writeText(content, Charsets.UTF_8)
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     }
@@ -93,7 +99,51 @@ object SurveyExporter {
         return sb.toString()
     }
 
-    private fun buildGeoJson(session: SurveySession, points: List<SurveyPoint>): String {
+    private fun buildPhotosCsv(photos: List<SurveyPhoto>): String {
+        val sb = StringBuilder()
+        sb.append('\uFEFF')
+        sb.appendLine(
+            "photo_number,photo_code,file_name,point_id,timestamp_iso,latitude,longitude," +
+                "east_m,north_m,fused_msl_alt_m,raw_gnss_msl_m,ellipsoid_alt_m," +
+                "azimuth_deg,direction_label,pitch_deg,roll_deg,focal_length_mm,equiv_focal_35mm,h_fov_deg,h_acc_m,v_acc_m"
+        )
+        for (ph in photos) {
+            val iso = isoFormat.format(Date(ph.timestampMs))
+            val fovDeg = OrientationMath.horizontalFovDeg(ph.equivFocal35mm)
+            sb.appendLine(
+                listOf(
+                    ph.photoNumber,
+                    ph.photoCode,
+                    "\"${ph.fileName.replace("\"", "\"\"")}\"",
+                    ph.pointId ?: "",
+                    iso,
+                    fmt(ph.latitude, 8),
+                    fmt(ph.longitude, 8),
+                    fmt(ph.eastM, 3),
+                    fmt(ph.northM, 3),
+                    fmt(ph.fusedAltM, 3),
+                    fmt(ph.rawGnssAltM, 3),
+                    fmt(ph.ellipsoidAltM, 3),
+                    fmt(ph.azimuthDeg, 2),
+                    "\"${ph.directionLabel.replace("\"", "\"\"")}\"",
+                    fmt(ph.pitchDeg, 2),
+                    fmt(ph.rollDeg, 2),
+                    ph.focalLengthMm?.let { fmt(it, 2) } ?: "",
+                    ph.equivFocal35mm?.let { fmt(it, 1) } ?: "",
+                    fmt(fovDeg, 1),
+                    fmt(ph.hAccuracyM.toDouble(), 2),
+                    fmt(ph.vAccuracyM.toDouble(), 2)
+                ).joinToString(",")
+            )
+        }
+        return sb.toString()
+    }
+
+    private fun buildGeoJson(
+        session: SurveySession,
+        points: List<SurveyPoint>,
+        photos: List<SurveyPhoto>
+    ): String {
         val root = JSONObject()
         root.put("type", "FeatureCollection")
         root.put("name", session.name)
@@ -149,6 +199,40 @@ object SurveyExporter {
                         put(p.longitude)
                         put(p.latitude)
                         put(round3(p.fusedAltM))
+                    })
+                })
+            })
+        }
+
+        // 3. 3D Point features for every geotagged oriented survey photo
+        for (ph in photos) {
+            features.put(JSONObject().apply {
+                put("type", "Feature")
+                put("properties", JSONObject().apply {
+                    put("featureType", "survey_photo")
+                    put("id", ph.id)
+                    put("pointId", ph.pointId)
+                    put("photoNumber", ph.photoNumber)
+                    put("photoCode", ph.photoCode)
+                    put("fileName", ph.fileName)
+                    put("timestampMs", ph.timestampMs)
+                    put("eastM", round3(ph.eastM))
+                    put("northM", round3(ph.northM))
+                    put("fusedAltM", round3(ph.fusedAltM))
+                    put("azimuthDeg", Math.round(ph.azimuthDeg * 100.0) / 100.0)
+                    put("directionLabel", ph.directionLabel)
+                    put("pitchDeg", Math.round(ph.pitchDeg * 100.0) / 100.0)
+                    put("rollDeg", Math.round(ph.rollDeg * 100.0) / 100.0)
+                    ph.focalLengthMm?.let { put("focalLengthMm", Math.round(it * 100.0) / 100.0) }
+                    ph.equivFocal35mm?.let { put("equivFocal35mm", Math.round(it * 10.0) / 10.0) }
+                    put("hFovDeg", Math.round(OrientationMath.horizontalFovDeg(ph.equivFocal35mm) * 10.0) / 10.0)
+                })
+                put("geometry", JSONObject().apply {
+                    put("type", "Point")
+                    put("coordinates", JSONArray().apply {
+                        put(ph.longitude)
+                        put(ph.latitude)
+                        put(round3(ph.fusedAltM))
                     })
                 })
             })

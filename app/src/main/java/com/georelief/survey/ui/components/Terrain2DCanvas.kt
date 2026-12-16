@@ -49,20 +49,24 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.georelief.survey.domain.fusion.OrientationMath
 import com.georelief.survey.domain.geo.GeoProjection
 import com.georelief.survey.domain.model.LiveTelemetry
 import com.georelief.survey.domain.model.SurfacePatch
 import com.georelief.survey.domain.model.SurfacePatchType
 import com.georelief.survey.domain.model.SurfaceVertex2D
+import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.terrain.SurfacePatchEngine
 import com.georelief.survey.domain.terrain.TerrainEngine
 import com.georelief.survey.domain.terrain.TerrainModel
 import java.util.Locale
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 /**
  * Interactive offline 2D Topographic Contour & Hypsometric Heatmap Canvas
@@ -83,6 +87,8 @@ fun Terrain2DCanvas(
     selectedPointIds: Set<Long> = emptySet(),
     draftSurfacePoints: List<SurveyPoint> = emptyList(),
     onPointTapped: ((SurveyPoint) -> Unit)? = null,
+    photos: List<SurveyPhoto> = emptyList(),
+    showPhotos: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val cs = MaterialTheme.colorScheme
@@ -130,6 +136,15 @@ fun Terrain2DCanvas(
             color = android.graphics.Color.argb(165, 190, 205, 215)
             textSize = 22f
             typeface = Typeface.MONOSPACE
+        }
+    }
+    val photoLabelPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            color = android.graphics.Color.argb(245, 130, 247, 255)
+            textSize = 22f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
         }
     }
 
@@ -404,8 +419,16 @@ fun Terrain2DCanvas(
                     val p0 = toScreen(points.first().eastM, points.first().northM)
                     trackPath.moveTo(p0.x, p0.y)
                     for (i in 1 until points.size) {
-                        val p = toScreen(points[i].eastM, points[i].northM)
-                        trackPath.lineTo(p.x, p.y)
+                        val prev = points[i - 1]
+                        val cur = points[i]
+                        val p = toScreen(cur.eastM, cur.northM)
+                        val jumpM = kotlin.math.hypot(cur.eastM - prev.eastM, cur.northM - prev.northM)
+                        val dtMs = kotlin.math.abs(cur.timestampMs - prev.timestampMs)
+                        if (jumpM > 45.0 || dtMs > 60_000L) {
+                            trackPath.moveTo(p.x, p.y)
+                        } else {
+                            trackPath.lineTo(p.x, p.y)
+                        }
                     }
                     drawPath(
                         path = trackPath,
@@ -438,6 +461,64 @@ fun Terrain2DCanvas(
                             drawCircle(color = Color.White.copy(alpha = 0.82f), radius = r, center = pos)
                         }
                     }
+                }
+            }
+
+            // 4.5 Photo Locations, Field-of-View Cones & Shooting Direction Badges
+            if (showPhotos && photos.isNotEmpty()) {
+                val photoColor = Color(0xFF40E8FF)
+                for (ph in photos) {
+                    val pos = toScreen(ph.eastM, ph.northM)
+                    val azRad = Math.toRadians(ph.azimuthDeg)
+                    val halfFovRad = Math.toRadians(OrientationMath.horizontalFovDeg(ph.equivFocal35mm) * 0.5)
+                    val coneRadius = (38f + userZoom * 6f).coerceIn(36f, 74f)
+
+                    // On screen: East = +X, North = -Y -> direction vector = (sin(az), -cos(az))
+                    val dirX = sin(azRad).toFloat()
+                    val dirY = -cos(azRad).toFloat()
+                    val leftRad = azRad - halfFovRad
+                    val rightRad = azRad + halfFovRad
+
+                    val fovPath = Path().apply {
+                        moveTo(pos.x, pos.y)
+                        lineTo(
+                            pos.x + (sin(leftRad) * coneRadius).toFloat(),
+                            pos.y - (cos(leftRad) * coneRadius).toFloat()
+                        )
+                        lineTo(
+                            pos.x + dirX * coneRadius * 1.05f,
+                            pos.y + dirY * coneRadius * 1.05f
+                        )
+                        lineTo(
+                            pos.x + (sin(rightRad) * coneRadius).toFloat(),
+                            pos.y - (cos(rightRad) * coneRadius).toFloat()
+                        )
+                        close()
+                    }
+                    drawPath(fovPath, color = photoColor.copy(alpha = 0.24f), style = Fill)
+                    drawLine(
+                        color = photoColor.copy(alpha = 0.92f),
+                        start = pos,
+                        end = Offset(pos.x + dirX * coneRadius, pos.y + dirY * coneRadius),
+                        strokeWidth = 2.6f,
+                        cap = StrokeCap.Round
+                    )
+                    drawCircle(color = Color.Black, radius = 9.5f, center = pos)
+                    drawCircle(color = photoColor, radius = 6.8f, center = pos)
+
+                    val pitchTag = String.format(Locale.US, "%+.0f°", ph.pitchDeg)
+                    val badgeText = "${ph.photoCode} $pitchTag"
+                    val tw = photoLabelPaint.measureText(badgeText)
+                    drawContext.canvas.nativeCanvas.drawRoundRect(
+                        pos.x - tw * 0.5f - 7f,
+                        pos.y - 36f,
+                        pos.x + tw * 0.5f + 7f,
+                        pos.y - 11f,
+                        8f,
+                        8f,
+                        labelBgPaint
+                    )
+                    drawContext.canvas.nativeCanvas.drawText(badgeText, pos.x, pos.y - 17f, photoLabelPaint)
                 }
             }
 

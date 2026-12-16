@@ -13,6 +13,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.terrain.TerrainEngine
 import com.georelief.survey.domain.terrain.TerrainModel
@@ -37,6 +38,7 @@ import kotlin.math.sqrt
 fun Terrain3DGLView(
     terrain: TerrainModel?,
     points: List<SurveyPoint>,
+    photos: List<SurveyPhoto> = emptyList(),
     verticalExaggeration: Float,
     showWireframe: Boolean,
     showTrack3D: Boolean,
@@ -60,6 +62,7 @@ fun Terrain3DGLView(
             view.updateScene(
                 terrain = terrain,
                 points = points,
+                photos = photos,
                 verticalExaggeration = verticalExaggeration,
                 showWireframe = showWireframe,
                 showTrack3D = showTrack3D,
@@ -98,6 +101,7 @@ private class TerrainGLSurfaceView(context: Context) : GLSurfaceView(context) {
     fun updateScene(
         terrain: TerrainModel?,
         points: List<SurveyPoint>,
+        photos: List<SurveyPhoto>,
         verticalExaggeration: Float,
         showWireframe: Boolean,
         showTrack3D: Boolean,
@@ -108,7 +112,7 @@ private class TerrainGLSurfaceView(context: Context) : GLSurfaceView(context) {
             renderer.resetCamera()
         }
         queueEvent {
-            renderer.setSceneData(terrain, points, verticalExaggeration, showWireframe, showTrack3D)
+            renderer.setSceneData(terrain, points, photos, verticalExaggeration, showWireframe, showTrack3D)
         }
         requestRender()
     }
@@ -181,11 +185,15 @@ private class TerrainGLSurfaceView(context: Context) : GLSurfaceView(context) {
         private var axesVertexBuf: FloatBuffer? = null
         private var axesVertexCount = 0
 
+        private var photoRaysVertexBuf: FloatBuffer? = null
+        private var photoRaysVertexCount = 0
+
         private var showWireframe = true
         private var showTrack = true
 
         private var cachedTerrain: TerrainModel? = null
         private var cachedPointCount = -1
+        private var cachedPhotoCount = -1
         private var cachedExag = -1f
 
         fun resetCamera() {
@@ -206,6 +214,7 @@ private class TerrainGLSurfaceView(context: Context) : GLSurfaceView(context) {
         fun setSceneData(
             terrain: TerrainModel?,
             points: List<SurveyPoint>,
+            photos: List<SurveyPhoto>,
             exaggeration: Float,
             wireframe: Boolean,
             track: Boolean
@@ -216,21 +225,26 @@ private class TerrainGLSurfaceView(context: Context) : GLSurfaceView(context) {
                 meshIndexCount = 0
                 wireIndexCount = 0
                 trackVertexCount = 0
+                photoRaysVertexCount = 0
                 cachedTerrain = null
                 return
             }
-            if (cachedTerrain === terrain && cachedPointCount == points.size && cachedExag == exaggeration) {
+            if (cachedTerrain === terrain && cachedPointCount == points.size &&
+                cachedPhotoCount == photos.size && cachedExag == exaggeration
+            ) {
                 return
             }
             cachedTerrain = terrain
             cachedPointCount = points.size
+            cachedPhotoCount = photos.size
             cachedExag = exaggeration
-            rebuildBuffers(terrain, points, exaggeration)
+            rebuildBuffers(terrain, points, photos, exaggeration)
         }
 
         private fun rebuildBuffers(
             terrain: TerrainModel,
             points: List<SurveyPoint>,
+            photos: List<SurveyPhoto>,
             exaggeration: Float
         ) {
             val rows = terrain.rows
@@ -322,29 +336,39 @@ private class TerrainGLSurfaceView(context: Context) : GLSurfaceView(context) {
             wireIndexCount = wireList.size
             wireIndexBuf = shortBufferOf(wireList.toShortArray())
 
-            // 3D Track ribbon slightly above surface
+            // 3D Track segments slightly above surface (using GL_LINES to skip long jumps & altitude spikes)
             if (points.size >= 2) {
-                val trackFloats = FloatArray(points.size * 9)
-                for (i in points.indices) {
-                    val p = points[i]
-                    val x = ((p.eastM - centerE) * scaleXY).toFloat()
-                    val y = ((p.fusedAltM - baseZ) * zScale).toFloat() + 0.015f
-                    val z = -((p.northM - centerN) * scaleXY).toFloat()
-                    val o = i * 9
-                    trackFloats[o] = x
-                    trackFloats[o + 1] = y
-                    trackFloats[o + 2] = z
-                    trackFloats[o + 3] = 0f
-                    trackFloats[o + 4] = 1f
-                    trackFloats[o + 5] = 0f
-                    trackFloats[o + 6] = if (p.isControlPoint) 1.0f else 0.1f
-                    trackFloats[o + 7] = if (p.isControlPoint) 0.72f else 0.95f
-                    trackFloats[o + 8] = if (p.isControlPoint) 0.15f else 0.85f
+                val minValidZ = terrain.minElevM - 12.0
+                val maxValidZ = terrain.maxElevM + 12.0
+                val segList = ArrayList<Float>(points.size * 18)
+                for (i in 1 until points.size) {
+                    val a = points[i - 1]
+                    val b = points[i]
+                    val jumpM = kotlin.math.hypot(b.eastM - a.eastM, b.northM - a.northM)
+                    val dtMs = kotlin.math.abs(b.timestampMs - a.timestampMs)
+                    if (jumpM > 45.0 || dtMs > 60_000L) continue
+                    if (a.fusedAltM !in minValidZ..maxValidZ || b.fusedAltM !in minValidZ..maxValidZ) continue
+
+                    fun appendPt(p: SurveyPoint) {
+                        val clampedZ = p.fusedAltM.coerceIn(terrain.minElevM - 2.0, terrain.maxElevM + 2.0)
+                        segList.add(((p.eastM - centerE) * scaleXY).toFloat())
+                        segList.add(((clampedZ - baseZ) * zScale).toFloat() + 0.015f)
+                        segList.add(-((p.northM - centerN) * scaleXY).toFloat())
+                        segList.add(0f)
+                        segList.add(1f)
+                        segList.add(0f)
+                        segList.add(if (p.isControlPoint) 1.0f else 0.1f)
+                        segList.add(if (p.isControlPoint) 0.72f else 0.95f)
+                        segList.add(if (p.isControlPoint) 0.15f else 0.85f)
+                    }
+                    appendPt(a)
+                    appendPt(b)
                 }
-                trackVertexCount = points.size
-                trackVertexBuf = floatBufferOf(trackFloats)
+                trackVertexCount = segList.size / 9
+                trackVertexBuf = if (trackVertexCount >= 2) floatBufferOf(segList.toFloatArray()) else null
             } else {
                 trackVertexCount = 0
+                trackVertexBuf = null
             }
 
             // Reference base frame axes
@@ -370,6 +394,51 @@ private class TerrainGLSurfaceView(context: Context) : GLSurfaceView(context) {
             )
             axesVertexCount = 12
             axesVertexBuf = floatBufferOf(axesData)
+
+            // 3D Photo Sight Rays (azimuth + pitch vector from camera position on terrain)
+            if (photos.isNotEmpty()) {
+                // 2 segments per photo (vertical stem + 3D viewing ray) = 4 vertices * 9 floats
+                val photoFloats = FloatArray(photos.size * 4 * 9)
+                val stemH = 0.085f
+                val rayLen = 0.24f
+                for (i in photos.indices) {
+                    val ph = photos[i]
+                    val px = ((ph.eastM - centerE) * scaleXY).toFloat()
+                    val pz = -((ph.northM - centerN) * scaleXY).toFloat()
+                    val pyGround = ((ph.fusedAltM - baseZ) * zScale).toFloat()
+                    val pyCam = pyGround + stemH
+
+                    val azRad = Math.toRadians(ph.azimuthDeg)
+                    val pitchRad = Math.toRadians(ph.pitchDeg)
+                    val dx = (cos(pitchRad) * sin(azRad)).toFloat() * rayLen
+                    val dz = -(cos(pitchRad) * cos(azRad)).toFloat() * rayLen
+                    val dy = sin(pitchRad).toFloat() * rayLen
+
+                    val baseIdx = i * 36
+                    fun putVert(offset: Int, x: Float, y: Float, z: Float, r: Float, g: Float, b: Float) {
+                        photoFloats[offset] = x
+                        photoFloats[offset + 1] = y
+                        photoFloats[offset + 2] = z
+                        photoFloats[offset + 3] = 0f
+                        photoFloats[offset + 4] = 1f
+                        photoFloats[offset + 5] = 0f
+                        photoFloats[offset + 6] = r
+                        photoFloats[offset + 7] = g
+                        photoFloats[offset + 8] = b
+                    }
+                    // Stem (gold/amber)
+                    putVert(baseIdx, px, pyGround, pz, 1.0f, 0.85f, 0.2f)
+                    putVert(baseIdx + 9, px, pyCam, pz, 1.0f, 0.85f, 0.2f)
+                    // 3D Optical Sight Ray (bright cyan)
+                    putVert(baseIdx + 18, px, pyCam, pz, 0.25f, 0.92f, 1.0f)
+                    putVert(baseIdx + 27, px + dx, pyCam + dy, pz + dz, 0.25f, 0.92f, 1.0f)
+                }
+                photoRaysVertexCount = photos.size * 4
+                photoRaysVertexBuf = floatBufferOf(photoFloats)
+            } else {
+                photoRaysVertexCount = 0
+                photoRaysVertexBuf = null
+            }
         }
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -484,7 +553,17 @@ private class TerrainGLSurfaceView(context: Context) : GLSurfaceView(context) {
                 GLES20.glUniform1f(unlitFlagHandle, 1f)
                 bindVertexAttributes(tBuf)
                 GLES20.glLineWidth(4.5f)
-                GLES20.glDrawArrays(GLES20.GL_LINE_STRIP, 0, trackVertexCount)
+                GLES20.glDrawArrays(GLES20.GL_LINES, 0, trackVertexCount)
+            }
+
+            // 5. 3D Photo Sight Rays
+            val pBuf = photoRaysVertexBuf
+            if (pBuf != null && photoRaysVertexCount >= 2) {
+                GLES20.glUniform4f(colorOverrideHandle, 0f, 0f, 0f, 0f)
+                GLES20.glUniform1f(unlitFlagHandle, 1f)
+                bindVertexAttributes(pBuf)
+                GLES20.glLineWidth(4.0f)
+                GLES20.glDrawArrays(GLES20.GL_LINES, 0, photoRaysVertexCount)
             }
 
             GLES20.glDisableVertexAttribArray(posHandle)

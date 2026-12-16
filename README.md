@@ -1,41 +1,39 @@
 # 智绘地形 GeoRelief
 
-基于 **Kotlin + Jetpack Compose (Material 3 Expressive) + OpenGL ES 2.0 + SQLite** 的高精度手机卫星定位地形测绘 Android 应用。通过融合手机多星座 GNSS 定位、NMEA/EGM2008 大地水准面高程改正、手机气压计高频相对高差与惯性/步态（ZUPT + 有界 PDR）传感器数据，在移动走测或定点采样过程中实时重建区域 DEM 数字高程模型、等高线地形图与交互式三维地形模型。
+基于 **Kotlin + Jetpack Compose (Material 3 Expressive) + OpenGL ES 2.0 + Camera2 + SQLite** 的高精度手机卫星定位地形测绘 Android 应用。通过融合手机多星座 GNSS 定位、NMEA/EGM2008 大地水准面高程改正、气压计锚定解耦滤波、静止抗漂移检测与应用内 Camera2 测绘相机，在移动走测或定点采样过程中实时重建区域 DEM 数字高程模型、等高线地形图、平面/坡面拟合模型与交互式三维地形模型。
 
-> 安装包下载：[Releases v1.1.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.1.0)
+> 安装包下载：[Releases v1.3.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.3.0)
 
 ---
 
 ## 核心技术亮点
 
-### 1. 三维惯性-气压-GNSS 高精度融合与水准面改正
-- **垂向无漂移解耦卡尔曼高程滤波（`ElevationKalmanFilter`）**：
-  - 结合 `TYPE_LINEAR_ACCELERATION` 与 `TYPE_ROTATION_VECTOR` 投影地球垂向加速度 $a_{\text{up}}$ 并经高通去直流滤波消除稳态零偏；快环 `[h, v_z]` 与慢环气压偏置 `b` 完全解耦，保证反复上下移动不产生累积高度漂移。
-  - 引入基于 `verticalAccuracyMeters`、HDOP、参与解算卫星数、平均载噪比 $C/N_0$ 与解算状态（单点 / DGPS / RTK）的自适应观测方差，并通过 $3.5\sigma$ 马氏距离门控过滤多径跳变野值。
-- **ZUPT 静止零速锁定 + 有界水平 PDR 步态推算（`HorizontalPositionFilter`）**：
-  - 通过滑动窗线性加速度 RMS 自动识别静止状态（ZUPT），在静止打点时锁死垂向速度并阻尼水平抖动。
-  - 结合 `TYPE_STEP_DETECTOR` 步态探测与无万向节锁双轴世界航向角 $\psi$ 进行 2D ENU 航位推算（仅在实时 GNSS 有效且确认步行节律时生效，相邻 GNSS 间最大推算偏移封顶 `2.5 m`），在线校准步长并用马氏距离门控过滤水平多径跳变。
+### 1. 无漂移多传感器高精度定位与高程融合
+- **气压锚定解耦卡尔曼高程滤波（`ElevationKalmanFilter`）**：
+  - 测前及测中支持 **卫星 + 气压 5 秒抗差联合校准**（MAD 离群剔除 + 逆方差加权），锁定真实绝对海拔与气压偏置 `b`。
+  - 以短中期重复性极高的气压高度作为实时主锚点（`h = baroAltM - b`），垂向移动过程绝不向气压偏置泄漏误差，消除反复上下移动后的累积漂移；GNSS 仅在静止/低动态时通过慢环解耦跟踪真实天气气压变化。
+  - 引入基于 `verticalAccuracyMeters`、HDOP、参与解算卫星数、平均载噪比 $C/N_0$、双频信号（L1+L5 / B1+B2a / E1+E5a）与解算状态（单点 / DGPS / RTK）的自适应观测方差，配合 3 帧中值防风噪预滤波（`BarometerManager`）。
+- **纯 GNSS + 静止锁定水平卡尔曼滤波（`HorizontalKalmanFilter`）**：
+  - 加速度传感器（`AccelerometerDriftGuard`）仅用于判断设备是否静止以锁定静止期位置/高程，**绝不积分加速度或步态计步**，彻底避免水平/垂向累积漂移；同时拦截单帧多径跳变野值。
 - **椭球高 → 海拔正高（Orthometric Height）转换**：
-  - 优先解析 NMEA `$G*GGA` 报文中的正高与大地水准面差距 $N$（兼容外置差分 / RTK 接收机，并解析 `$G*GST` 精度报文）。
-  - 在 Android 14+ 设备上自动调用系统 `android.location.altitude.AltitudeConverter`（本地 EGM2008 模型，无需联网）。
-- **多星座诊断与防误入**：实时统计北斗（BDS）、GPS、Galileo、GLONASS、QZSS 卫星数、平均 $C/N_0$、双频（L1+L5 / B1+B2a）与原始观测量支持，过滤未收敛 3D 定位前的无效 `0.0 m` 高程。
+  - 优先解析 NMEA `$G*GGA` 正高与大地水准面差距 $N$（兼容差分/RTK 与 `$G*GST`）；Android 14+ 设备自动调用本地 EGM2008 `AltitudeConverter`。
 
-### 2. 测绘作业模式
-- **全屏实时移动测绘**：待机界面突出大号海拔读数与极简控制（仅「开始移动测绘」与「设置」）；开始测绘后自动切换全屏实时地形等高线预览，左上角提供「结束测绘」快捷按钮，并启动前台定位服务（`SurveyForegroundService`）保障息屏连续采集。
-- **自适应加密采样**：支持按水平步长（`1.0m / 1.5m / 3.0m / 5.0m`）或高差变化（$\Delta h \ge 0.15\text{–}1.0\text{m}$）自动加密打点，避免陡坡漏点。
-- **定点高精度平差（8 秒）**：在关键控制点静止采样，按逆方差 $1/\sigma^2$ 加权平差并输出水平/垂直 $\sigma$ 评估。
-- **已知高程水准点标定**：输入已知海拔即可立即校准基准高程并锁定气压偏置。
+### 2. 应用内 Camera2 定向测绘相机（v1.3.0 新增）
+- **持续前台不中断定位**：应用内直接集成原生 **Camera2** 取景器（`SurveyCameraScreen`），不跳转第三方相机，保持 GNSS、气压计与旋转矢量姿态实时在线。
+- **三维姿态与等效焦距解算（`OrientationMath` / `CameraOrientationTracker`）**：
+  - 基于后置镜头光轴与地磁偏角真北修正的无万向节锁姿态解算，实时记录 **水平方位角（0°~360° 真北 / 八方位）**、**上下俯仰角（-90°~+90°，+仰拍/-俯拍）** 与横滚角。
+  - 自动读取当前镜头物理焦距与传感器物理尺寸，按 35mm 全画幅对角线换算实时 **等效焦距**（支持超广角/主摄/长焦倍率切换与捏合缩放）及水平视场角（FOV）。
+- **软件高精度坐标覆盖写入 & 经纬度文件命名（`PhotoMetadataHelper`）**：
+  - 拍照后直接使用 GeoRelief 软件融合出的高精度经纬度和海拔覆盖写入照片 EXIF，并按 `纬度_经度.jpg` 命名保存（同步镜像至系统 `Pictures/GeoRelief/`）。
+  - 拍照时自动编号（`P001`…）并记录对应的 `SurveyPoint` 测点，在二维等高线图上绘制视场角扇形、在三维地形上绘制带俯仰倾角的视线标柱。
 
-### 3. 地形重建、三维模型与标准导出
-- **DEM 与等高线引擎（`TerrainEngine`）**：局部 WGS84 ENU 米制投影 $\rightarrow$ 精度加权 IDW 规则格网插值 $\rightarrow$ Horn $3\times3$ 坡度分析 $\rightarrow$ Marching Squares 主/次等高线提取与自动避让标注。
-- **二维等高线与沿程纵断面**：支持缩放平移、可调等高距（`0.2m ~ 5.0m`）、分层设色、比例尺及「融合高精 vs 原始 GNSS」纵断面对比。
-- **OpenGL ES 2.0 交互式三维地形**：支持山体阴影光照、单指旋转（向右滑动逆时针旋转）、双指缩放、高程夸张倍数调节（`0.8× ~ 5.0×`）、格网线框与三维航迹开关。
-- **5 种标准 GIS / 3D 导出**：支持导出或分享 **CSV**、**GeoJSON (3D)**、**ESRI ASCII DEM (`.asc`)**、**Wavefront 3D Mesh (`.obj`)** 与 **ENU 点云 (`.xyz`)**。
-- **室内模拟演练**：内置山地丘陵仿真数据集生成，便于室内无 GNSS 信号时直观体验等高线、三维模型与导出流程。
+### 3. 测绘作业、几何建模与标准导出
+- **待机大数字 + 全屏实时地形预览**：待机界面突出大号等宽数字（`tnum`）海拔与极简控制；开始测绘后切换全屏实时等高线，支持息屏连续采集（`SurveyForegroundService`）及弹簧物理页签动效（`GeoMotion`）与预测性返回。
+- **平地 / 坡面几何建模（`SurfacePatchEngine`）**：支持现场采点或从二维图/列表选取 ≥3 点拟合生成平地或坡面（含坡度、坡向与拟合 RMSE），并直接约束 DEM 栅格与三维渲染。
+- **6 种标准 GIS / 3D / 照片索引导出**：支持 **CSV 测点表**、**照片位置方位表（`.photos.csv`）**、**GeoJSON (含 3D 轨迹与定位照片)**、**ESRI ASCII DEM (`.asc`)**、**Wavefront 3D Mesh (`.obj`)** 与 **ENU 点云 (`.xyz`)**。
 
 ### 4. Material 3 Expressive 视觉与个性化
-- 采用 `MaterialExpressiveTheme` + `MotionScheme.expressive()` 表达性动效与大圆角容器设计。
-- 支持在「设置」面板自由切换 **明暗模式**（跟随系统 / 浅色 / 深色）与 **5 套配色方案**（莫奈动态壁纸取色 / 森野青 / 松石蓝 / 落日赭 / 暮山紫），设置实时生效并持久化保存。
+- 采用 `MaterialExpressiveTheme` + `MotionScheme.expressive()`，支持在「设置」中切换 **明暗模式**（跟随系统 / 浅色 / 深色）与 **5 套配色方案**（莫奈动态 / 森野青 / 松石蓝 / 落日赭 / 暮山紫）。
 
 ---
 
@@ -43,57 +41,57 @@
 
 ```text
 app/src/main/java/com/georelief/survey/
-├── MainActivity.kt                     # 权限管理、沉浸式主题与四页签导航
+├── MainActivity.kt                     # 权限管理、弹簧页签转场、预测性返回与相机浮层
 ├── domain/
-│   ├── model/SurveyModels.kt           # 遥测、测区、测点、主题配色与采样参数模型
-│   ├── geo/GeoProjection.kt            # WGS84 局部 ENU 米制正反投影与测地距离
+│   ├── model/SurveyModels.kt           # 遥测、测区、测点、面片、照片与设置模型
+│   ├── geo/GeoProjection.kt            # WGS84 局部 ENU 米制投影与测地距离
 │   ├── fusion/
-│   │   ├── ElevationKalmanFilter.kt    # 惯性+气压+GNSS 解耦无漂移高程滤波器
-│   │   ├── HorizontalPositionFilter.kt # ZUPT 静止锁定 + 有界 PDR 水平卡尔曼滤波器
+│   │   ├── ElevationKalmanFilter.kt    # 气压锚定解耦无漂移高程滤波器
+│   │   ├── HorizontalKalmanFilter.kt   # 纯 GNSS + 静止锁定水平卡尔曼滤波器
+│   │   ├── AltitudeCalibrator.kt       # 卫星+气压联合海拔及水平坐标校准器
+│   │   ├── OrientationMath.kt          # 无万向节锁相机光轴方位/俯仰与等效焦距计算
 │   │   ├── StaticAverager.kt           # 定点逆方差加权平差器
 │   │   └── NmeaParser.kt               # NMEA GGA / GST 校验与解析
-│   └── terrain/TerrainEngine.kt        # IDW DEM 栅格、Horn 坡度、Marching Squares 等高线
+│   └── terrain/
+│       ├── TerrainEngine.kt            # IDW DEM 栅格、Horn 坡度、Marching Squares 等高线
+│       └── SurfacePatchEngine.kt       # 最小二乘平地/坡面拟合与凸包计算
 ├── sensor/
-│   ├── BarometerManager.kt             # 气压传感器采集与风噪阻尼平滑
-│   ├── InertialVerticalManager.kt      # 高通垂向线性加速度、双轴航向、ZUPT 与步态管理
-│   └── GnssSurveyManager.kt            # GNSS 位置、星历、NMEA 与 EGM2008 协调器
+│   ├── BarometerManager.kt             # 三帧中值抗风噪 + 平滑气压采集
+│   ├── AccelerometerDriftGuard.kt      # 加速度静止检测防漂移守卫
+│   ├── CameraOrientationTracker.kt     # 旋转矢量真北修正与实时俯仰/方位跟踪
+│   └── GnssSurveyManager.kt            # GNSS 位置、星历、NMEA、EGM2008 与融合协调器
 ├── service/SurveyForegroundService.kt  # 后台持续测绘前台服务与唤醒锁
 ├── data/
-│   ├── SurveyDatabase.kt               # SQLite 测区与三维测点持久化
-│   ├── SurveyExporter.kt               # CSV / GeoJSON / ASC / OBJ / XYZ 导出
+│   ├── SurveyDatabase.kt               # SQLite v3 测区、测点、面片与定向照片持久化
+│   ├── PhotoMetadataHelper.kt          # 经纬度命名、软件坐标/高程覆盖 EXIF 与相册同步
+│   ├── SurveyExporter.kt               # CSV / PHOTOS_CSV / GeoJSON / ASC / OBJ / XYZ 导出
 │   └── DemoSurveyGenerator.kt          # 模拟山地丘陵演练数据生成器
 └── ui/
-    ├── SurveyViewModel.kt              # 采集状态机、地形异步重建与设置持久化
-    ├── theme/Theme.kt                  # M3E 表达性主题与莫奈/多色板配色
+    ├── SurveyViewModel.kt              # 采集/校准/拍照/面片状态机与地形重建
+    ├── theme/
+    │   ├── Theme.kt                    # M3E 表达性主题与莫奈/多色板配色
+    │   └── GeoMotion.kt                # 弹簧物理运动与预测性返回令牌
     ├── components/
-    │   ├── Terrain2DCanvas.kt          # 二维等高线与分层设色渲染画布
-    │   ├── Terrain3DGLView.kt          # OpenGL ES 2.0 三维地形网格视图
+    │   ├── Terrain2DCanvas.kt          # 二维等高线、面片、照片视场角与测点选区画布
+    │   ├── Terrain3DGLView.kt          # OpenGL ES 2.0 三维地形网格与三维拍照视线渲染
+    │   ├── PhotoDetailDialog.kt        # 定位定向照片预览、参数核查与分享弹窗
     │   └── ElevationProfileChart.kt    # 融合高程 vs 原始 GNSS 纵断面对比图
     └── screens/
         ├── SurveyScreen.kt             # 待机大号海拔页、全屏测绘态与设置弹窗
-        ├── Topo2DScreen.kt             # 二维等高线地形分析页
+        ├── SurveyCameraScreen.kt       # 应用内原生 Camera2 高精定位拍照界面
+        ├── Topo2DScreen.kt             # 二维等高线与照片视场角分析页
         ├── Terrain3DScreen.kt          # 三维地形模型交互页
-        └── RecordsScreen.kt            # 测区管理、模拟演练与多格式导出页
+        └── RecordsScreen.kt            # 测区管理、照片画廊与多格式导出页
 ```
 
 ---
 
-## 构建与运行
-
-### 环境要求
-- JDK 17
-- Android SDK（`compileSdk = 37.2`，`minSdk = 26`，`targetSdk = 35`）
-- Gradle 9.6.0（项目已包含 Gradle Wrapper）
-
-### 常用命令
+## 构建与单元测试
 
 ```bash
-# 调试版 APK 构建
-./gradlew assembleDebug
-
-# 运行核心算法单元测试（地理投影、卡尔曼滤波、NMEA 解析、DEM/导出）
+# 运行全部 18 项核心算法单元测试
 ./gradlew testDebugUnitTest
-```
 
-> [!NOTE]
-> 外业实测时，建议在室外开阔地带等待数秒进入 3D 定位（建议参与解算卫星 $\ge 10$ 颗）后再开启「开始移动测绘」，并在关键地形拐点配合「设置 → 定点平差(8s)」或已知水准点标定，以获得最佳高程与等高线精度。
+# 构建 Release APK
+./gradlew assembleRelease
+```

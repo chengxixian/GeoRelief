@@ -7,11 +7,12 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -40,12 +41,14 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.core.content.ContextCompat
 import com.georelief.survey.ui.SurveyViewModel
 import com.georelief.survey.ui.screens.RecordsScreen
+import com.georelief.survey.ui.screens.SurveyCameraScreen
 import com.georelief.survey.ui.screens.SurveyScreen
 import com.georelief.survey.ui.screens.Terrain3DScreen
 import com.georelief.survey.ui.screens.Topo2DScreen
@@ -101,6 +104,7 @@ class MainActivity : ComponentActivity() {
                 val sessions by viewModel.sessions.collectAsState()
                 val activeSession by viewModel.activeSession.collectAsState()
                 val activePoints by viewModel.activePoints.collectAsState()
+                val activePhotos by viewModel.activePhotos.collectAsState()
                 val surfacePatches by viewModel.surfacePatches.collectAsState()
                 val terrainModel by viewModel.terrainModel.collectAsState()
                 val isRecording by viewModel.isRecording.collectAsState()
@@ -109,13 +113,46 @@ class MainActivity : ComponentActivity() {
                 val surfaceMeasureState by viewModel.surfaceMeasureState.collectAsState()
                 val toastMessage by viewModel.toastMessage.collectAsState()
 
+                var showCameraOverlay by rememberSaveable { mutableStateOf(false) }
+                val cameraPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    if (granted) {
+                        showCameraOverlay = true
+                    } else {
+                        Toast.makeText(this@MainActivity, "需要相机权限以拍摄带定位方向的照片", Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                val launchCameraCapture = {
+                    val hasCam = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasCam) {
+                        showCameraOverlay = true
+                    } else {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                }
+
                 var selectedTab by remember { mutableIntStateOf(0) }
 
                 // 手势返回的实时进度，驱动当前页的缩放/淡出预览。
                 var backPreview by remember { mutableFloatStateOf(0f) }
 
+                // 相机开启时优先接管返回手势关闭取景器
+                PredictiveBackHandler(enabled = showCameraOverlay) { progress ->
+                    try {
+                        progress.collect { _ -> }
+                        showCameraOverlay = false
+                    } catch (e: CancellationException) {
+                        throw e
+                    }
+                }
+
                 // 非首个 tab 时接管返回手势：手指左滑→页面缩小暗化，松手才回「采集」。
-                PredictiveBackHandler(enabled = selectedTab != 0) { progress ->
+                PredictiveBackHandler(enabled = !showCameraOverlay && selectedTab != 0) { progress ->
                     try {
                         progress.collect { event ->
                             backPreview = event.progress.coerceIn(0f, 1f)
@@ -198,6 +235,7 @@ class MainActivity : ComponentActivity() {
                                 telemetry = telemetry,
                                 activeSession = activeSession,
                                 points = activePoints,
+                                photos = activePhotos,
                                 surfacePatches = surfacePatches,
                                 terrain = terrainModel,
                                 isRecording = isRecording,
@@ -216,6 +254,7 @@ class MainActivity : ComponentActivity() {
                                 onFinishSurfaceMeasure = { viewModel.finishSurfaceMeasureMode() },
                                 onCancelSurfaceMeasure = { viewModel.cancelSurfaceMeasureMode() },
                                 onManualControlPoint = { viewModel.recordManualPoint() },
+                                onCapturePhoto = launchCameraCapture,
                                 onStartStaticAverage = { viewModel.startStaticControlPoint() },
                                 onCancelStaticAverage = { viewModel.cancelStaticControlPoint() },
                                 onCalibrateBenchmark = { viewModel.calibrateKnownElevation(it) },
@@ -224,6 +263,7 @@ class MainActivity : ComponentActivity() {
                             1 -> Topo2DScreen(
                                 session = activeSession,
                                 points = activePoints,
+                                photos = activePhotos,
                                 surfacePatches = surfacePatches,
                                 terrain = terrainModel,
                                 telemetry = telemetry,
@@ -232,17 +272,21 @@ class MainActivity : ComponentActivity() {
                                 onCreateSurfaceFromSelected = { type, ids, onSuccess ->
                                     viewModel.createSurfaceFromSelectedPoints(type, ids, onSuccess)
                                 },
-                                onDeleteSurfacePatch = { viewModel.deleteSurfacePatch(it) }
+                                onDeleteSurfacePatch = { viewModel.deleteSurfacePatch(it) },
+                                onSharePhoto = { viewModel.buildPhotoShareIntent(it) },
+                                onDeletePhoto = { viewModel.deletePhoto(it) }
                             )
                             2 -> Terrain3DScreen(
                                 session = activeSession,
                                 points = activePoints,
+                                photos = activePhotos,
                                 terrain = terrainModel
                             )
                             3 -> RecordsScreen(
                                 sessions = sessions,
                                 activeSession = activeSession,
                                 activePoints = activePoints,
+                                activePhotos = activePhotos,
                                 onSelectSession = { viewModel.selectSession(it) },
                                 onDeleteSession = { viewModel.deleteSession(it) },
                                 onNewSession = {
@@ -255,6 +299,8 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onShareExport = { viewModel.buildExportIntent(it) },
                                 onGetExportContent = { viewModel.exportContentString(it) },
+                                onSharePhoto = { viewModel.buildPhotoShareIntent(it) },
+                                onDeletePhoto = { viewModel.deletePhoto(it) },
                                 onMessage = { msg ->
                                     Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                                 }
@@ -262,6 +308,23 @@ class MainActivity : ComponentActivity() {
                         }
                         }
                     }
+                }
+
+                if (showCameraOverlay) {
+                    SurveyCameraScreen(
+                        telemetry = telemetry,
+                        photoCount = activePhotos.size,
+                        onClose = { showCameraOverlay = false },
+                        onPhotoCaptured = { bytes, snap, phyFocal, eq35, ts ->
+                            viewModel.saveInAppCapturedPhoto(
+                                jpegBytes = bytes,
+                                snapshot = snap,
+                                physicalFocalMm = phyFocal,
+                                equivFocal35mm = eq35,
+                                timestampMs = ts
+                            )
+                        }
+                    )
                 }
             }
         }

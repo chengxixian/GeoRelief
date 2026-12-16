@@ -6,11 +6,14 @@ import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.core.content.FileProvider
 import com.georelief.survey.data.DemoSurveyGenerator
 import com.georelief.survey.data.ExportFormat
+import com.georelief.survey.data.PhotoMetadataHelper
 import com.georelief.survey.data.SurveyDatabase
 import com.georelief.survey.data.SurveyExporter
 import com.georelief.survey.domain.fusion.AltitudeCalibrator
+import com.georelief.survey.domain.fusion.OrientationMath
 import com.georelief.survey.domain.fusion.StaticAverager
 import com.georelief.survey.domain.geo.GeoProjection
 import com.georelief.survey.domain.model.AltitudeCalibrationState
@@ -20,16 +23,18 @@ import com.georelief.survey.domain.model.StaticAverageProgress
 import com.georelief.survey.domain.model.SurfaceMeasureState
 import com.georelief.survey.domain.model.SurfacePatch
 import com.georelief.survey.domain.model.SurfacePatchType
+import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
 import com.georelief.survey.domain.model.SurveySettings
 import com.georelief.survey.domain.model.ThemeMode
-import com.georelief.survey.domain.terrain.SurfaceBuildResult
-import com.georelief.survey.domain.terrain.SurfacePatchEngine
 import com.georelief.survey.domain.terrain.TerrainEngine
 import com.georelief.survey.domain.terrain.TerrainModel
 import com.georelief.survey.sensor.GnssSurveyManager
 import com.georelief.survey.service.SurveyForegroundService
+import java.io.File
+import com.georelief.survey.domain.terrain.SurfaceBuildResult
+import com.georelief.survey.domain.terrain.SurfacePatchEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -66,6 +71,9 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _activePoints = MutableStateFlow<List<SurveyPoint>>(emptyList())
     val activePoints: StateFlow<List<SurveyPoint>> = _activePoints.asStateFlow()
+
+    private val _activePhotos = MutableStateFlow<List<SurveyPhoto>>(emptyList())
+    val activePhotos: StateFlow<List<SurveyPhoto>> = _activePhotos.asStateFlow()
 
     private val _surfacePatches = MutableStateFlow<List<SurfacePatch>>(emptyList())
     val surfacePatches: StateFlow<List<SurfacePatch>> = _surfacePatches.asStateFlow()
@@ -180,11 +188,16 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         _surfaceMeasureState.value = SurfaceMeasureState()
         _activeSession.value = session
         viewModelScope.launch {
-            val (pts, patches) = withContext(Dispatchers.IO) {
-                db.getPointsForSession(session.id) to db.getSurfacePatchesForSession(session.id)
+            val (pts, patches, photos) = withContext(Dispatchers.IO) {
+                Triple(
+                    db.getPointsForSession(session.id),
+                    db.getSurfacePatchesForSession(session.id),
+                    db.getPhotosForSession(session.id)
+                )
             }
             _activePoints.value = pts
             _surfacePatches.value = patches
+            _activePhotos.value = photos
             rebuildTerrainNow(pts, patches, session)
         }
     }
@@ -218,6 +231,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             if (session != null) {
                 _activeSession.value = session
                 _activePoints.value = emptyList()
+                _activePhotos.value = emptyList()
                 _surfacePatches.value = emptyList()
                 _terrainModel.value = null
                 startRecordingOnSession(session)
@@ -337,7 +351,11 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
                         hdop = cur.hdop,
                         satellitesUsed = cur.constellations.usedInFix,
                         avgCn0DbHz = cur.constellations.avgCn0DbHz,
-                        fixQuality = cur.fixQuality
+                        fixQuality = cur.fixQuality,
+                        hasDualFrequency = cur.constellations.hasDualFrequency,
+                        lat = cur.latitude,
+                        lon = cur.longitude,
+                        hAccuracyM = cur.hAccuracyM
                     )
                 }
                 val baroAlt = cur.baroAltM
@@ -378,7 +396,10 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             gnssManager.calibrateWithSatelliteAndBarometer(
                 calibratedElevationM = result.calibratedAltM,
                 elevationSigmaM = result.sigmaVerticalM,
-                meanBaroAltM = result.meanBaroAltM
+                meanBaroAltM = result.meanBaroAltM,
+                calibratedLat = result.calibratedLat,
+                calibratedLon = result.calibratedLon,
+                sigmaHorizontalM = result.sigmaHorizontalM
             )
 
             val now = System.currentTimeMillis()
@@ -488,6 +509,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         if (session != null) {
             _activeSession.value = session
             _activePoints.value = emptyList()
+            _activePhotos.value = emptyList()
             _surfacePatches.value = emptyList()
             _terrainModel.value = null
         }
@@ -870,6 +892,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
                     session = _sessions.value.firstOrNull { it.id == id }
                     _activeSession.value = session
                     _activePoints.value = emptyList()
+                    _activePhotos.value = emptyList()
                     _surfacePatches.value = emptyList()
                 }
                 if (session != null) {
@@ -1040,6 +1063,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             if (_activeSession.value?.id == session.id) {
                 _activeSession.value = null
                 _activePoints.value = emptyList()
+                _activePhotos.value = emptyList()
                 _surfacePatches.value = emptyList()
                 _terrainModel.value = null
             }
@@ -1047,11 +1071,205 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ==================== Geotagged Oriented In-App Camera Capture ====================
+
+    /**
+     * Saves JPEG bytes directly from in-app Camera2 capture using the exact foreground software
+     * telemetry frozen at shutter press, writes fused GPS/altitude/direction/focal metadata into EXIF,
+     * names the file by latitude & longitude, and records a paired terrain survey point.
+     */
+    fun saveInAppCapturedPhoto(
+        jpegBytes: ByteArray,
+        snapshot: LiveTelemetry,
+        physicalFocalMm: Double?,
+        equivFocal35mm: Double,
+        timestampMs: Long
+    ) {
+        if (jpegBytes.isEmpty()) {
+            showToast("拍照保存失败：图像为空")
+            return
+        }
+
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val hasPos = snapshot.hasGnssFix
+            val useLat = if (hasPos) snapshot.latitude else 0.0
+            val useLon = if (hasPos) snapshot.longitude else 0.0
+            val useFusedAlt = when {
+                snapshot.hasValidAltitude -> snapshot.fusedAltM
+                snapshot.baroAltM != null -> snapshot.fusedAltM
+                else -> 0.0
+            }
+            val useRawGnssAlt = if (hasPos) snapshot.rawGnssMslM else 0.0
+            val useEllipsoidAlt = if (hasPos) snapshot.ellipsoidAltM else 0.0
+            val useHAcc = if (hasPos) snapshot.hAccuracyM else 999f
+            val useVAcc = if (hasPos) snapshot.fusedVUncertaintyM.toFloat() else 999f
+
+            val azDeg = if (snapshot.cameraOrientationValid) snapshot.cameraAzimuthDeg else 0.0
+            val pitchDeg = if (snapshot.cameraOrientationValid) snapshot.cameraPitchDeg else 0.0
+            val rollDeg = if (snapshot.cameraOrientationValid) snapshot.cameraRollDeg else 0.0
+            val dirLabel = if (snapshot.cameraOrientationValid) {
+                snapshot.cameraDirectionLabel
+            } else {
+                OrientationMath.formatDirectionLabel(0.0)
+            }
+
+            // Ensure writable session
+            var session = _activeSession.value
+            if (session == null || session.isSimulated) {
+                session = withContext(Dispatchers.IO) {
+                    val timeTag = SimpleDateFormat("MMdd_HHmm", Locale.CHINA).format(Date())
+                    val newId = db.createSession("测区_$timeTag", useLat, useLon)
+                    db.getAllSessions().firstOrNull { it.id == newId }
+                }
+                if (session != null) {
+                    _activeSession.value = session
+                    _activePoints.value = emptyList()
+                    _activePhotos.value = emptyList()
+                    _surfacePatches.value = emptyList()
+                }
+            } else if (session.originLat == 0.0 && session.originLon == 0.0 && hasPos) {
+                val targetId = session.id
+                withContext(Dispatchers.IO) {
+                    db.updateSessionOrigin(targetId, useLat, useLon)
+                }
+                session = session.copy(originLat = useLat, originLon = useLon)
+                _activeSession.value = session
+            }
+            if (session == null) return@launch
+
+            val nextNumber = (_activePhotos.value.maxOfOrNull { it.photoNumber } ?: 0) + 1
+            val photoCode = String.format(Locale.US, "P%03d", nextNumber)
+            val (eastM, northM) = if (hasPos && (session.originLat != 0.0 || session.originLon != 0.0)) {
+                GeoProjection.toLocalEnuMeters(useLat, useLon, session.originLat, session.originLon)
+            } else {
+                0.0 to 0.0
+            }
+
+            val (fileName, savedFile) = withContext(Dispatchers.IO) {
+                PhotoMetadataHelper.saveCapturedJpegBytes(
+                    context = app,
+                    jpegBytes = jpegBytes,
+                    sessionId = session.id,
+                    sessionName = session.name,
+                    photoCode = photoCode,
+                    timestampMs = timestampMs,
+                    latitude = useLat,
+                    longitude = useLon,
+                    fusedAltM = useFusedAlt,
+                    azimuthDeg = azDeg,
+                    directionLabel = dirLabel,
+                    pitchDeg = pitchDeg,
+                    rollDeg = rollDeg,
+                    focalLengthMm = physicalFocalMm,
+                    equivFocal35mm = equivFocal35mm,
+                    hAccuracyM = useHAcc,
+                    vAccuracyM = useVAcc
+                )
+            }
+
+            val eqFocalTag = " · ${String.format(Locale.US, "%.0f", equivFocal35mm)}mm"
+            val pitchTag = OrientationMath.formatPitchSummary(pitchDeg)
+
+            // Record paired terrain survey point so every photo maps 1-to-1 onto the terrain
+            val pointId: Long? = if (hasPos) {
+                val pt = SurveyPoint(
+                    sessionId = session.id,
+                    timestampMs = timestampMs,
+                    latitude = useLat,
+                    longitude = useLon,
+                    eastM = eastM,
+                    northM = northM,
+                    fusedAltM = useFusedAlt,
+                    rawGnssAltM = useRawGnssAlt,
+                    ellipsoidAltM = useEllipsoidAlt,
+                    geoidOffsetM = snapshot.geoidOffsetM,
+                    baroAltM = snapshot.baroAltM,
+                    pressureHpa = snapshot.pressureHpa,
+                    hAccuracyM = useHAcc,
+                    vAccuracyM = useVAcc,
+                    hdop = snapshot.hdop,
+                    satellitesUsed = snapshot.constellations.usedInFix,
+                    avgCn0 = snapshot.constellations.avgCn0DbHz,
+                    fixQuality = snapshot.fixQuality,
+                    isControlPoint = true,
+                    note = "[$photoCode] $dirLabel · $pitchTag$eqFocalTag"
+                )
+                persistPoint(pt, session).id
+            } else {
+                null
+            }
+
+            val photo = SurveyPhoto(
+                sessionId = session.id,
+                pointId = pointId,
+                photoNumber = nextNumber,
+                photoCode = photoCode,
+                fileName = fileName,
+                filePath = savedFile.absolutePath,
+                timestampMs = timestampMs,
+                latitude = useLat,
+                longitude = useLon,
+                eastM = eastM,
+                northM = northM,
+                fusedAltM = useFusedAlt,
+                rawGnssAltM = useRawGnssAlt,
+                ellipsoidAltM = useEllipsoidAlt,
+                azimuthDeg = azDeg,
+                directionLabel = dirLabel,
+                pitchDeg = pitchDeg,
+                rollDeg = rollDeg,
+                focalLengthMm = physicalFocalMm,
+                equivFocal35mm = equivFocal35mm,
+                hAccuracyM = useHAcc,
+                vAccuracyM = useVAcc
+            )
+
+            val insertedPhotoId = withContext(Dispatchers.IO) { db.insertPhoto(photo) }
+            val savedPhoto = photo.copy(id = insertedPhotoId)
+            _activePhotos.value = _activePhotos.value + savedPhoto
+            refreshSessions()
+
+            val posMsg = if (hasPos) fileName else "待定位_$fileName"
+            showToast("已保存 $photoCode ($posMsg) · $dirLabel · $pitchTag$eqFocalTag")
+        }
+    }
+
+    fun deletePhoto(photo: SurveyPhoto) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { db.deletePhoto(photo) }
+            _activePhotos.value = _activePhotos.value.filterNot { it.id == photo.id }
+            refreshSessions()
+            showToast("已删除照片 ${photo.photoCode}")
+        }
+    }
+
+    fun buildPhotoShareIntent(photo: SurveyPhoto): Intent? {
+        val file = File(photo.filePath)
+        if (!file.exists()) {
+            showToast("找不到照片文件")
+            return null
+        }
+        val app = getApplication<Application>()
+        val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+        return Intent(Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "${photo.photoCode} - ${photo.fileName}")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
     fun buildExportIntent(format: ExportFormat): Intent? {
         val session = _activeSession.value ?: return null
         val pts = _activePoints.value
-        if (pts.isEmpty()) {
+        val photos = _activePhotos.value
+        if (pts.isEmpty() && photos.isEmpty()) {
             showToast("当前测区没有数据可导出")
+            return null
+        }
+        if (format == ExportFormat.PHOTOS_CSV && photos.isEmpty()) {
+            showToast("当前测区暂无拍摄照片")
             return null
         }
         val uri: Uri = SurveyExporter.writeToCacheUri(
@@ -1059,7 +1277,8 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             format = format,
             session = session,
             points = pts,
-            terrain = _terrainModel.value
+            terrain = _terrainModel.value,
+            photos = photos
         )
         return Intent(Intent.ACTION_SEND).apply {
             type = format.mimeType
@@ -1072,8 +1291,10 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
     fun exportContentString(format: ExportFormat): String? {
         val session = _activeSession.value ?: return null
         val pts = _activePoints.value
-        if (pts.isEmpty()) return null
-        return SurveyExporter.exportContent(format, session, pts, _terrainModel.value)
+        val photos = _activePhotos.value
+        if (pts.isEmpty() && photos.isEmpty()) return null
+        if (format == ExportFormat.PHOTOS_CSV && photos.isEmpty()) return null
+        return SurveyExporter.exportContent(format, session, pts, _terrainModel.value, photos)
     }
 
     override fun onCleared() {

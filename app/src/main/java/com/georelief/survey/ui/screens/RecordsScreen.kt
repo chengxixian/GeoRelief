@@ -3,19 +3,24 @@ package com.georelief.survey.ui.screens
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,6 +29,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Terrain
 import androidx.compose.material3.Button
@@ -42,14 +48,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.georelief.survey.data.ExportFormat
+import com.georelief.survey.domain.fusion.OrientationMath
+import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
+import com.georelief.survey.ui.components.PhotoDetailDialog
+import com.georelief.survey.ui.components.rememberPhotoThumbnail
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -60,12 +73,15 @@ fun RecordsScreen(
     sessions: List<SurveySession>,
     activeSession: SurveySession?,
     activePoints: List<SurveyPoint>,
+    activePhotos: List<SurveyPhoto> = emptyList(),
     onSelectSession: (SurveySession) -> Unit,
     onDeleteSession: (SurveySession) -> Unit,
     onNewSession: () -> Unit,
     onGenerateDemo: () -> Unit,
     onShareExport: (ExportFormat) -> Intent?,
     onGetExportContent: (ExportFormat) -> String?,
+    onSharePhoto: (SurveyPhoto) -> Intent? = { null },
+    onDeletePhoto: (SurveyPhoto) -> Unit = {},
     onMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -74,6 +90,7 @@ fun RecordsScreen(
     val dateFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.CHINA) }
     var pendingSaveFormat by remember { mutableStateOf<ExportFormat?>(null) }
     var showExportSheet by remember { mutableStateOf(false) }
+    var inspectingPhoto by remember { mutableStateOf<SurveyPhoto?>(null) }
 
     val saveFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
@@ -130,7 +147,7 @@ fun RecordsScreen(
         }
 
         // Active Session Export Trigger Pill
-        if (activeSession != null && activePoints.isNotEmpty()) {
+        if (activeSession != null && (activePoints.isNotEmpty() || activePhotos.isNotEmpty())) {
             item {
                 Surface(
                     color = cs.primaryContainer,
@@ -152,9 +169,11 @@ fun RecordsScreen(
                                 fontSize = 14.sp
                             )
                             Text(
-                                text = "${activePoints.size} 测点 · CSV / GeoJSON / DEM / OBJ",
-                                color = cs.onPrimaryContainer.copy(alpha = 0.8f),
-                                fontSize = 11.sp
+                                text = "${activePoints.size} 测点 · ${activePhotos.size} 照片 · 6 种格式可导出",
+                                color = cs.onPrimaryContainer.copy(alpha = 0.85f),
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         FilledTonalButton(
@@ -202,8 +221,9 @@ fun RecordsScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 14.sp
                             )
+                            val photoTag = if (s.photoCount > 0) " · ${s.photoCount} 图" else ""
                             Text(
-                                text = "${s.pointCount} 点 · ${dateFmt.format(Date(s.updatedAtMs))}",
+                                text = "${s.pointCount} 点$photoTag · ${dateFmt.format(Date(s.updatedAtMs))}",
                                 color = cs.onSurfaceVariant,
                                 fontSize = 11.sp
                             )
@@ -215,6 +235,96 @@ fun RecordsScreen(
                                 tint = cs.error.copy(alpha = 0.8f),
                                 modifier = Modifier.size(19.dp)
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active Session Photos Gallery
+        if (activePhotos.isNotEmpty()) {
+            item {
+                Text(
+                    text = "测区定位照片 (${activePhotos.size})",
+                    color = cs.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+            }
+            item {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(activePhotos, key = { "photo-${it.id}" }) { ph ->
+                        val thumb = rememberPhotoThumbnail(ph.filePath, maxDimPx = 420)
+                        Surface(
+                            color = cs.surfaceContainerLow,
+                            shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier
+                                .width(196.dp)
+                                .clickable { inspectingPhoto = ph }
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(104.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(cs.surfaceContainerHighest),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (thumb != null) {
+                                        Image(
+                                            bitmap = thumb,
+                                            contentDescription = ph.photoCode,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.matchParentSize()
+                                        )
+                                    } else {
+                                        Icon(Icons.Default.PhotoCamera, contentDescription = null, tint = cs.onSurfaceVariant)
+                                    }
+                                    Surface(
+                                        color = cs.primaryContainer.copy(alpha = 0.92f),
+                                        shape = CircleShape,
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(6.dp)
+                                    ) {
+                                        Text(
+                                            text = ph.photoCode,
+                                            color = cs.onPrimaryContainer,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = ph.fileName,
+                                    color = cs.onSurface,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val focalTag = ph.equivFocal35mm?.let { " · ${String.format(Locale.US, "%.0f", it)}mm" } ?: ""
+                                Text(
+                                    text = "${ph.directionLabel} · ${OrientationMath.formatPitchSummary(ph.pitchDeg)}$focalTag",
+                                    color = cs.primary,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "高程 ${String.format(Locale.US, "%.2f", ph.fusedAltM)}m",
+                                    color = cs.onSurfaceVariant,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp
+                                )
+                            }
                         }
                     }
                 }
@@ -314,5 +424,14 @@ fun RecordsScreen(
                 }
             }
         }
+    }
+
+    inspectingPhoto?.let { ph ->
+        PhotoDetailDialog(
+            photo = ph,
+            onDismiss = { inspectingPhoto = null },
+            onSharePhoto = onSharePhoto,
+            onDeletePhoto = onDeletePhoto
+        )
     }
 }

@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.georelief.survey.domain.fusion.ElevationKalmanFilter
+import com.georelief.survey.domain.fusion.HorizontalKalmanFilter
 import com.georelief.survey.domain.fusion.NmeaGgaData
 import com.georelief.survey.domain.fusion.NmeaGstData
 import com.georelief.survey.domain.fusion.NmeaParser
@@ -27,6 +28,24 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+data class PoseSnapshot(
+    val timestampMs: Long,
+    val azimuthDeg: Double,
+    val pitchDeg: Double,
+    val rollDeg: Double,
+    val directionLabel: String,
+    val orientationValid: Boolean,
+    val latitude: Double,
+    val longitude: Double,
+    val fusedAltM: Double,
+    val rawGnssMslM: Double,
+    val ellipsoidAltM: Double,
+    val hAccuracyM: Float,
+    val vAccuracyM: Float,
+    val hasGnssFix: Boolean
+)
 
 /**
  * Coordinates Android GNSS Location, GnssStatus, NMEA (GGA/GST), Raw Measurements capability,
@@ -40,14 +59,54 @@ class GnssSurveyManager(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val kalmanFilter = ElevationKalmanFilter()
+    private val horizontalFilter = HorizontalKalmanFilter()
     private val altitudeConverter: AltitudeConverter? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) AltitudeConverter() else null
 
     private val _telemetry = MutableStateFlow(LiveTelemetry())
     val telemetry: StateFlow<LiveTelemetry> = _telemetry.asStateFlow()
 
+    // Rolling 90-second pose & location ring buffer (~15-18 Hz) for exact shutter-time lookup
+    private val poseHistoryLock = Any()
+    private val poseHistory = ArrayDeque<PoseSnapshot>(1800)
+
+    private val orientationTracker = CameraOrientationTracker(context) { attitude, ts ->
+        _telemetry.update { cur ->
+            val snap = PoseSnapshot(
+                timestampMs = ts,
+                azimuthDeg = attitude.azimuthDeg,
+                pitchDeg = attitude.pitchDeg,
+                rollDeg = attitude.rollDeg,
+                directionLabel = attitude.directionLabel,
+                orientationValid = true,
+                latitude = cur.latitude,
+                longitude = cur.longitude,
+                fusedAltM = cur.fusedAltM,
+                rawGnssMslM = cur.rawGnssMslM,
+                ellipsoidAltM = cur.ellipsoidAltM,
+                hAccuracyM = cur.hAccuracyM,
+                vAccuracyM = cur.vAccuracyM,
+                hasGnssFix = cur.hasGnssFix
+            )
+            synchronized(poseHistoryLock) {
+                while (poseHistory.size >= 1800) {
+                    poseHistory.removeFirst()
+                }
+                poseHistory.addLast(snap)
+            }
+            cur.copy(
+                cameraAzimuthDeg = attitude.azimuthDeg,
+                cameraPitchDeg = attitude.pitchDeg,
+                cameraRollDeg = attitude.rollDeg,
+                cameraDirectionLabel = attitude.directionLabel,
+                cameraOrientationValid = true
+            )
+        }
+    }
+
     private val driftGuard = AccelerometerDriftGuard(context) { isStationary ->
         kalmanFilter.setStationary(isStationary)
+        horizontalFilter.setStationary(isStationary)
         _telemetry.update { it.copy(isStationary = isStationary) }
     }
 
@@ -164,12 +223,13 @@ class GnssSurveyManager(private val context: Context) {
         _telemetry.update { it.copy(baroAvailable = barometerManager.isAvailable) }
         barometerManager.start()
         driftGuard.start()
+        orientationTracker.start()
 
         try {
             if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 locationManager.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
-                    1000L,
+                    500L,
                     0f,
                     locationListener,
                     Looper.getMainLooper()
@@ -208,6 +268,7 @@ class GnssSurveyManager(private val context: Context) {
         started = false
         barometerManager.stop()
         driftGuard.stop()
+        orientationTracker.stop()
         try {
             locationManager.removeUpdates(locationListener)
         } catch (_: Exception) {
@@ -240,7 +301,10 @@ class GnssSurveyManager(private val context: Context) {
     fun calibrateWithSatelliteAndBarometer(
         calibratedElevationM: Double,
         elevationSigmaM: Double,
-        meanBaroAltM: Double?
+        meanBaroAltM: Double?,
+        calibratedLat: Double? = null,
+        calibratedLon: Double? = null,
+        sigmaHorizontalM: Double? = null
     ) {
         kalmanFilter.calibrateWithSatelliteAndBarometer(
             calibratedElevationM = calibratedElevationM,
@@ -248,8 +312,14 @@ class GnssSurveyManager(private val context: Context) {
             meanBaroAltM = meanBaroAltM,
             timestampMs = System.currentTimeMillis()
         )
+        if (calibratedLat != null && calibratedLon != null && sigmaHorizontalM != null) {
+            horizontalFilter.anchorStaticFix(calibratedLat, calibratedLon, sigmaHorizontalM)
+        }
         _telemetry.update {
             it.copy(
+                latitude = calibratedLat ?: it.latitude,
+                longitude = calibratedLon ?: it.longitude,
+                hAccuracyM = sigmaHorizontalM?.toFloat() ?: it.hAccuracyM,
                 fusedAltM = kalmanFilter.elevationM,
                 baroBiasM = kalmanFilter.baroBiasM,
                 fusedVUncertaintyM = kalmanFilter.elevationStdM
@@ -259,6 +329,25 @@ class GnssSurveyManager(private val context: Context) {
 
     fun resetFilter() {
         kalmanFilter.reset()
+        horizontalFilter.reset()
+    }
+
+    /**
+     * Finds the pose & software location snapshot closest to [targetTimeMs] within [maxWindowMs].
+     */
+    fun findClosestPoseSnapshot(targetTimeMs: Long, maxWindowMs: Long = 20_000L): PoseSnapshot? {
+        synchronized(poseHistoryLock) {
+            var best: PoseSnapshot? = null
+            var bestDiff = Long.MAX_VALUE
+            for (snap in poseHistory) {
+                val diff = abs(snap.timestampMs - targetTimeMs)
+                if (diff < bestDiff) {
+                    bestDiff = diff
+                    best = snap
+                }
+            }
+            return if (best != null && bestDiff <= maxWindowMs) best else null
+        }
     }
 
     private suspend fun handleLocation(location: Location) {
@@ -324,25 +413,45 @@ class GnssSurveyManager(private val context: Context) {
                 satellitesUsed = satsUsed,
                 avgCn0DbHz = constStats.avgCn0DbHz,
                 fixQuality = fixQuality,
-                timestampMs = now
+                timestampMs = now,
+                hasDualFrequency = constStats.hasDualFrequency
             )
         }
 
+        val speedMps = if (location.hasSpeed()) location.speed else 0f
+        val horizFix = horizontalFilter.updateGnss(
+            lat = location.latitude,
+            lon = location.longitude,
+            hAccuracyM = hAcc,
+            speedMps = speedMps,
+            hdop = gga?.hdop,
+            satellitesUsed = satsUsed,
+            avgCn0DbHz = constStats.avgCn0DbHz,
+            hasDualFrequency = constStats.hasDualFrequency,
+            fixQuality = fixQuality,
+            timestampMs = now
+        )
+        orientationTracker.updateLocationForDeclination(
+            lat = horizFix.latitude,
+            lon = horizFix.longitude,
+            altM = if (kalmanFilter.isInitialized) kalmanFilter.elevationM else mslAlt
+        )
+
         _telemetry.update { cur ->
             cur.copy(
-                latitude = location.latitude,
-                longitude = location.longitude,
+                latitude = horizFix.latitude,
+                longitude = horizFix.longitude,
                 fusedAltM = if (kalmanFilter.isInitialized) kalmanFilter.elevationM else cur.fusedAltM,
                 rawGnssMslM = if (altObserved) mslAlt else cur.rawGnssMslM,
                 ellipsoidAltM = ellipsoidAlt,
                 geoidOffsetM = geoidOffset,
                 geoidSource = geoidSource,
                 baroBiasM = kalmanFilter.baroBiasM,
-                hAccuracyM = hAcc,
+                hAccuracyM = minOf(hAcc, horizFix.uncertaintyM.toFloat()),
                 vAccuracyM = vAcc,
                 fusedVUncertaintyM = if (kalmanFilter.isInitialized) kalmanFilter.elevationStdM else cur.fusedVUncertaintyM,
                 hdop = gga?.hdop,
-                speedMps = if (location.hasSpeed()) location.speed else 0f,
+                speedMps = speedMps,
                 bearingDeg = if (location.hasBearing()) location.bearing else 0f,
                 fixQuality = fixQuality,
                 hasGnssFix = true,

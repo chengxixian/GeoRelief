@@ -8,13 +8,17 @@ import com.georelief.survey.domain.model.FixQuality
 import com.georelief.survey.domain.model.SurfacePatch
 import com.georelief.survey.domain.model.SurfacePatchType
 import com.georelief.survey.domain.model.SurfaceVertex2D
+import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 class SurveyDatabase(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
+
+    private val appContext = context.applicationContext
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -65,11 +69,15 @@ class SurveyDatabase(context: Context) :
         )
         db.execSQL("CREATE INDEX idx_points_session ON survey_points(session_id, timestamp_ms)")
         createSurfacePatchesTable(db)
+        createSurveyPhotosTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createSurfacePatchesTable(db)
+        }
+        if (oldVersion < 3) {
+            createSurveyPhotosTable(db)
         }
     }
 
@@ -95,6 +103,39 @@ class SurveyDatabase(context: Context) :
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_patches_session ON surface_patches(session_id, created_at_ms)")
+    }
+
+    private fun createSurveyPhotosTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS survey_photos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL REFERENCES survey_sessions(id) ON DELETE CASCADE,
+                point_id INTEGER REFERENCES survey_points(id) ON DELETE SET NULL,
+                photo_number INTEGER NOT NULL,
+                photo_code TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                latitude REAL NOT NULL,
+                longitude REAL NOT NULL,
+                east_m REAL NOT NULL,
+                north_m REAL NOT NULL,
+                fused_alt_m REAL NOT NULL,
+                raw_gnss_alt_m REAL NOT NULL,
+                ellipsoid_alt_m REAL NOT NULL,
+                azimuth_deg REAL NOT NULL,
+                direction_label TEXT NOT NULL,
+                pitch_deg REAL NOT NULL,
+                roll_deg REAL NOT NULL,
+                focal_length_mm REAL,
+                equiv_focal_35mm REAL,
+                h_accuracy_m REAL NOT NULL,
+                v_accuracy_m REAL NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_photos_session ON survey_photos(session_id, photo_number)")
     }
 
     fun createSession(
@@ -136,6 +177,9 @@ class SurveyDatabase(context: Context) :
 
     fun deleteSession(sessionId: Long) {
         writableDatabase.delete("survey_sessions", "id = ?", arrayOf(sessionId.toString()))
+        runCatching {
+            File(appContext.filesDir, "survey_photos/session_$sessionId").deleteRecursively()
+        }
     }
 
     fun insertPoint(point: SurveyPoint): Long {
@@ -248,14 +292,96 @@ class SurveyDatabase(context: Context) :
         writableDatabase.delete("surface_patches", "id = ?", arrayOf(patchId.toString()))
     }
 
+    fun insertPhoto(photo: SurveyPhoto): Long {
+        val cv = ContentValues().apply {
+            put("session_id", photo.sessionId)
+            if (photo.pointId != null) put("point_id", photo.pointId) else putNull("point_id")
+            put("photo_number", photo.photoNumber)
+            put("photo_code", photo.photoCode)
+            put("file_name", photo.fileName)
+            put("file_path", photo.filePath)
+            put("timestamp_ms", photo.timestampMs)
+            put("latitude", photo.latitude)
+            put("longitude", photo.longitude)
+            put("east_m", photo.eastM)
+            put("north_m", photo.northM)
+            put("fused_alt_m", photo.fusedAltM)
+            put("raw_gnss_alt_m", photo.rawGnssAltM)
+            put("ellipsoid_alt_m", photo.ellipsoidAltM)
+            put("azimuth_deg", photo.azimuthDeg)
+            put("direction_label", photo.directionLabel)
+            put("pitch_deg", photo.pitchDeg)
+            put("roll_deg", photo.rollDeg)
+            if (photo.focalLengthMm != null) put("focal_length_mm", photo.focalLengthMm) else putNull("focal_length_mm")
+            if (photo.equivFocal35mm != null) put("equiv_focal_35mm", photo.equivFocal35mm) else putNull("equiv_focal_35mm")
+            put("h_accuracy_m", photo.hAccuracyM)
+            put("v_accuracy_m", photo.vAccuracyM)
+        }
+        val db = writableDatabase
+        val id = db.insertOrThrow("survey_photos", null, cv)
+        val sesCv = ContentValues().apply { put("updated_at_ms", photo.timestampMs) }
+        db.update("survey_sessions", sesCv, "id = ?", arrayOf(photo.sessionId.toString()))
+        return id
+    }
+
+    fun getPhotosForSession(sessionId: Long): List<SurveyPhoto> {
+        val list = mutableListOf<SurveyPhoto>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, session_id, point_id, photo_number, photo_code, file_name, file_path,
+                   timestamp_ms, latitude, longitude, east_m, north_m, fused_alt_m,
+                   raw_gnss_alt_m, ellipsoid_alt_m, azimuth_deg, direction_label,
+                   pitch_deg, roll_deg, focal_length_mm, equiv_focal_35mm, h_accuracy_m, v_accuracy_m
+            FROM survey_photos
+            WHERE session_id = ?
+            ORDER BY photo_number ASC, id ASC
+            """.trimIndent(),
+            arrayOf(sessionId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list += SurveyPhoto(
+                    id = c.getLong(0),
+                    sessionId = c.getLong(1),
+                    pointId = if (c.isNull(2)) null else c.getLong(2),
+                    photoNumber = c.getInt(3),
+                    photoCode = c.getString(4),
+                    fileName = c.getString(5),
+                    filePath = c.getString(6),
+                    timestampMs = c.getLong(7),
+                    latitude = c.getDouble(8),
+                    longitude = c.getDouble(9),
+                    eastM = c.getDouble(10),
+                    northM = c.getDouble(11),
+                    fusedAltM = c.getDouble(12),
+                    rawGnssAltM = c.getDouble(13),
+                    ellipsoidAltM = c.getDouble(14),
+                    azimuthDeg = c.getDouble(15),
+                    directionLabel = c.getString(16),
+                    pitchDeg = c.getDouble(17),
+                    rollDeg = c.getDouble(18),
+                    focalLengthMm = if (c.isNull(19)) null else c.getDouble(19),
+                    equivFocal35mm = if (c.isNull(20)) null else c.getDouble(20),
+                    hAccuracyM = c.getFloat(21),
+                    vAccuracyM = c.getFloat(22)
+                )
+            }
+        }
+        return list
+    }
+
+    fun deletePhoto(photo: SurveyPhoto) {
+        writableDatabase.delete("survey_photos", "id = ?", arrayOf(photo.id.toString()))
+        runCatching { File(photo.filePath).delete() }
+    }
+
     fun getAllSessions(): List<SurveySession> {
         val list = mutableListOf<SurveySession>()
         val sql = """
             SELECT s.id, s.name, s.created_at_ms, s.updated_at_ms, s.origin_lat, s.origin_lon,
-                   s.is_simulated, s.notes, COUNT(p.id) AS pt_count
+                   s.is_simulated, s.notes,
+                   (SELECT COUNT(*) FROM survey_points p WHERE p.session_id = s.id) AS pt_count,
+                   (SELECT COUNT(*) FROM survey_photos ph WHERE ph.session_id = s.id) AS ph_count
             FROM survey_sessions s
-            LEFT JOIN survey_points p ON p.session_id = s.id
-            GROUP BY s.id
             ORDER BY s.updated_at_ms DESC
         """.trimIndent()
         readableDatabase.rawQuery(sql, null).use { c ->
@@ -269,7 +395,8 @@ class SurveyDatabase(context: Context) :
                     originLon = c.getDouble(5),
                     isSimulated = c.getInt(6) != 0,
                     notes = c.getString(7) ?: "",
-                    pointCount = c.getInt(8)
+                    pointCount = c.getInt(8),
+                    photoCount = c.getInt(9)
                 )
             }
         }
@@ -344,6 +471,6 @@ class SurveyDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "georelief_survey.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
     }
 }

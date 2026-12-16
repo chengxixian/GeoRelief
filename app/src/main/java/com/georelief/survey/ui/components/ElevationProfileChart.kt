@@ -69,20 +69,32 @@ fun ElevationProfileChart(
                 return@Column
             }
 
-            val distances = DoubleArray(points.size)
+            // Filter extreme elevation glitches so one bad epoch does not flatten the entire profile
+            val sortedFused = points.map { it.fusedAltM }.sorted()
+            val medianAlt = sortedFused[sortedFused.size / 2]
+            val p02 = sortedFused[(sortedFused.size * 0.02).toInt().coerceIn(0, sortedFused.lastIndex)]
+            val p98 = sortedFused[(sortedFused.size * 0.98).toInt().coerceIn(0, sortedFused.lastIndex)]
+            val robustPad = max(6.0, (p98 - p02) * 0.35)
+            val validLow = min(p02, medianAlt) - robustPad
+            val validHigh = max(p98, medianAlt) + robustPad
+            val cleanPoints = points.filter { it.fusedAltM in validLow..validHigh }.ifEmpty { points }
+
+            val distances = DoubleArray(cleanPoints.size)
             var minZ = Double.POSITIVE_INFINITY
             var maxZ = Double.NEGATIVE_INFINITY
 
-            for (i in points.indices) {
+            for (i in cleanPoints.indices) {
                 if (i > 0) {
                     val d = hypot(
-                        points[i].eastM - points[i - 1].eastM,
-                        points[i].northM - points[i - 1].northM
-                    )
+                        cleanPoints[i].eastM - cleanPoints[i - 1].eastM,
+                        cleanPoints[i].northM - cleanPoints[i - 1].northM
+                    ).coerceAtMost(45.0)
                     distances[i] = distances[i - 1] + d
                 }
-                minZ = min(minZ, min(points[i].fusedAltM, points[i].rawGnssAltM))
-                maxZ = max(maxZ, max(points[i].fusedAltM, points[i].rawGnssAltM))
+                val fAlt = cleanPoints[i].fusedAltM
+                val rAlt = cleanPoints[i].rawGnssAltM.coerceIn(validLow, validHigh)
+                minZ = min(minZ, min(fAlt, rAlt))
+                maxZ = max(maxZ, max(fAlt, rAlt))
             }
             val totalDist = max(1.0, distances.last())
             val zSpan = max(0.5, maxZ - minZ)
@@ -108,11 +120,11 @@ fun ElevationProfileChart(
                 }
 
                 fun xFor(idx: Int): Float = ((distances[idx] / totalDist) * w).toFloat()
-                fun yFor(z: Double): Float = padTop + usableH * (1f - ((z - minZ) / zSpan).toFloat())
+                fun yFor(z: Double): Float = padTop + usableH * (1f - ((z.coerceIn(minZ, maxZ) - minZ) / zSpan).toFloat())
 
                 val rawPath = Path().apply {
-                    moveTo(xFor(0), yFor(points[0].rawGnssAltM))
-                    for (i in 1 until points.size) lineTo(xFor(i), yFor(points[i].rawGnssAltM))
+                    moveTo(xFor(0), yFor(cleanPoints[0].rawGnssAltM))
+                    for (i in 1 until cleanPoints.size) lineTo(xFor(i), yFor(cleanPoints[i].rawGnssAltM))
                 }
                 drawPath(
                     path = rawPath,
@@ -121,8 +133,8 @@ fun ElevationProfileChart(
                 )
 
                 val fusedPath = Path().apply {
-                    moveTo(xFor(0), yFor(points[0].fusedAltM))
-                    for (i in 1 until points.size) lineTo(xFor(i), yFor(points[i].fusedAltM))
+                    moveTo(xFor(0), yFor(cleanPoints[0].fusedAltM))
+                    for (i in 1 until cleanPoints.size) lineTo(xFor(i), yFor(cleanPoints[i].fusedAltM))
                 }
                 drawPath(
                     path = fusedPath,
