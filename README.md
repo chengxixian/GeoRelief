@@ -2,9 +2,19 @@
 
 基于 **Kotlin + Jetpack Compose (Material 3 Expressive) + OpenGL ES 2.0 + Camera2 + SQLite** 的高精度手机卫星定位地形测绘 Android 应用。通过融合手机多星座 GNSS 定位、NMEA/EGM2008 大地水准面高程改正、气压计锚定解耦滤波、静止抗漂移检测与应用内 Camera2 测绘相机，在移动走测或定点采样过程中实时重建区域 DEM 数字高程模型、等高线地形图、平面/坡面拟合模型与交互式三维地形模型。
 
-> 安装包下载：[Releases v1.3.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.3.0)
+> 安装包下载：[Releases v1.4.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.4.0)
 
 ---
+
+## v1.4.0 测区打包
+
+进入「记录」，选中测区后点击「保存 ZIP」或「分享 ZIP」。单项导出保留在「按格式单独导出」中。压缩包包含定位信息与原图，请先确认分享范围。
+
+- `photos/` 保存原始 JPEG。通过 `survey.photos.csv` 中的文件名和测点 ID 关联 `survey.csv`。未定位照片可能没有对应测点。
+- `survey.geojson` 包含测点与照片信息。有测点时提供 `survey.xyz`，有地形模型时提供 `survey.asc` 和 `survey.obj`。
+- 若原图缺失，导出会提示失败。请删除未完成的目标文件。
+
+静态控制点积累至少 5 次观测后，按水平与高程偏差的中位数筛除突跳，再按观测方差加权。该方法针对孤立异常，无法消除持续的定位偏差。
 
 ## 核心技术亮点
 

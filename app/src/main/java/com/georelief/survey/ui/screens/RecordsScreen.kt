@@ -1,6 +1,9 @@
 package com.georelief.survey.ui.screens
 
 import android.content.Intent
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -78,6 +81,8 @@ fun RecordsScreen(
     onDeleteSession: (SurveySession) -> Unit,
     onNewSession: () -> Unit,
     onGenerateDemo: () -> Unit,
+    packing: Boolean,
+    onBundle: (Long, android.net.Uri?) -> Unit,
     onShareExport: (ExportFormat) -> Intent?,
     onGetExportContent: (ExportFormat) -> String?,
     onSharePhoto: (SurveyPhoto) -> Intent? = { null },
@@ -91,6 +96,15 @@ fun RecordsScreen(
     var pendingSaveFormat by remember { mutableStateOf<ExportFormat?>(null) }
     var showExportSheet by remember { mutableStateOf(false) }
     var inspectingPhoto by remember { mutableStateOf<SurveyPhoto?>(null) }
+
+    var pendingId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val saveZip = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val id = pendingId
+        pendingId = null
+        if (uri != null && id != null) onBundle(id, uri)
+    }
 
     val saveFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
@@ -149,47 +163,31 @@ fun RecordsScreen(
         // Active Session Export Trigger Pill
         if (activeSession != null && (activePoints.isNotEmpty() || activePhotos.isNotEmpty())) {
             item {
-                Surface(
-                    color = cs.primaryContainer,
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showExportSheet = true }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = activeSession.name,
-                                color = cs.onPrimaryContainer,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp
-                            )
-                            Text(
-                                text = "${activePoints.size} 测点 · ${activePhotos.size} 照片 · 6 种格式可导出",
-                                color = cs.onPrimaryContainer.copy(alpha = 0.85f),
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                Surface(color = cs.primaryContainer, shape = RoundedCornerShape(24.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("当前测区  /  ${activePoints.size} 测点 · ${activePhotos.size} 照片",
+                            style = MaterialTheme.typography.labelLarge)
+                        Text(activeSession.name, style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("ZIP 包含原图和定位数据，请谨慎分享。地形生成后附带 DEM 和 OBJ。",
+                            style = MaterialTheme.typography.bodySmall)
+                        if (packing) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(enabled = !packing, modifier = Modifier.weight(1f), onClick = {
+                                pendingId = activeSession.id
+                                saveZip.launch(activeSession.name.replace('/', '_') + ".zip")
+                            }) { Text(if (packing) "打包中…" else "保存 ZIP") }
+                            FilledTonalButton(enabled = !packing, modifier = Modifier.weight(1f),
+                                onClick = { onBundle(activeSession.id, null) }) { Text("分享 ZIP") }
                         }
-                        FilledTonalButton(
-                            onClick = { showExportSheet = true },
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                        ) {
-                            Icon(Icons.Default.IosShare, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("导出", fontSize = 12.sp)
-                        }
+                        androidx.compose.material3.TextButton(modifier = Modifier.fillMaxWidth(),
+                            onClick = { showExportSheet = true }) { Text("按格式单独导出", color = cs.onPrimaryContainer) }
                     }
                 }
             }
         }
 
+        item { Text("全部测区 · ${sessions.size}", style = MaterialTheme.typography.titleMedium) }
         // Sessions List
         if (sessions.isEmpty()) {
             item {
@@ -382,7 +380,7 @@ fun RecordsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
+                    .verticalScroll(rememberScrollState()).padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text("导出 ${activeSession.name}", style = MaterialTheme.typography.titleMedium)
@@ -397,7 +395,7 @@ fun RecordsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(fmt.label, color = cs.onSurface, fontSize = 13.sp)
+                            Text(fmt.label, modifier = Modifier.weight(1f), color = cs.onSurface, fontSize = 13.sp)
                             Row {
                                 IconButton(
                                     onClick = {

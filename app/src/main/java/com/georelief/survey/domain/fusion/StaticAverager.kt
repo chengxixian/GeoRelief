@@ -68,6 +68,23 @@ class StaticAverager {
     fun computeResult(): AveragedControlPoint? {
         if (samples.isEmpty()) return null
 
+        // Median absolute deviation limits the influence of a false high-confidence fix.
+        val accepted = if (samples.size < 5) samples else {
+            fun median(values: List<Double>): Double {
+                val sorted = values.sorted()
+                return (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) / 2
+            }
+            val lat = median(samples.map { it.lat })
+            val lon = median(samples.map { it.lon })
+            val alt = median(samples.map { it.fusedAltM })
+            fun horizontal(s: Sample) = GeoProjection.distanceMeters(lat, lon, s.lat, s.lon)
+            fun vertical(s: Sample) = kotlin.math.abs(s.fusedAltM - alt)
+            val hLimit = max(0.25, 5 * median(samples.map(::horizontal)))
+            val vLimit = max(0.25, 5 * median(samples.map(::vertical)))
+            samples.filter { horizontal(it) <= hLimit && vertical(it) <= vLimit }
+                .takeIf { it.size > samples.size / 2 } ?: samples
+        }
+
         var wHSum = 0.0
         var latWeighted = 0.0
         var lonWeighted = 0.0
@@ -78,7 +95,7 @@ class StaticAverager {
         var ellipWeighted = 0.0
         var geoidWeighted = 0.0
 
-        for (s in samples) {
+        for (s in accepted) {
             val wH = 1.0 / (s.hSigmaM * s.hSigmaM)
             val wV = 1.0 / (s.vSigmaM * s.vSigmaM)
             wHSum += wH
@@ -103,16 +120,16 @@ class StaticAverager {
         val formalSigmaH = sqrt(1.0 / wHSum)
         val formalSigmaV = sqrt(1.0 / wVSum)
 
-        val (empSigmaH, empSigmaV) = if (samples.size >= 2) {
+        val (empSigmaH, empSigmaV) = if (accepted.size >= 2) {
             var sumSqH = 0.0
             var sumSqV = 0.0
-            for (s in samples) {
+            for (s in accepted) {
                 val dH = GeoProjection.distanceMeters(meanLat, meanLon, s.lat, s.lon)
                 val dV = s.fusedAltM - meanFusedAlt
                 sumSqH += dH * dH
                 sumSqV += dV * dV
             }
-            val n = samples.size.toDouble()
+            val n = accepted.size.toDouble()
             sqrt(sumSqH / (n * (n - 1))) to sqrt(sumSqV / (n * (n - 1)))
         } else {
             0.0 to 0.0
@@ -127,7 +144,7 @@ class StaticAverager {
             geoidOffsetM = meanGeoid,
             sigmaHorizontalM = max(formalSigmaH, empSigmaH),
             sigmaVerticalM = max(formalSigmaV, empSigmaV),
-            sampleCount = samples.size
+            sampleCount = accepted.size
         )
     }
 }

@@ -1260,6 +1260,55 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private val _packing = MutableStateFlow(false)
+    val packing = _packing.asStateFlow()
+
+    fun exportBundle(id: Long, destination: Uri?) {
+        if (_packing.value) return
+        _packing.value = true
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            var cache: File? = null
+            try {
+                val uri = withContext(Dispatchers.IO) {
+                    val session = db.getAllSessions().firstOrNull { it.id == id } ?: error("测区不存在")
+                    val photos = db.getPhotosForSession(id)
+                    val points = db.getPointsForSession(id)
+                    check(points.isNotEmpty() || photos.isNotEmpty()) { "测区为空" }
+                    val cfg = _settings.value
+                    val terrain = TerrainEngine.buildTerrainModel(
+                        points = points, originLat = session.originLat, originLon = session.originLon,
+                        requestedCellSizeM = cfg.gridCellSizeM, requestedContourIntervalM = cfg.contourIntervalM,
+                        surfacePatches = db.getSurfacePatchesForSession(id)
+                    )
+                    val target = destination ?: run {
+                        val dir = File(app.cacheDir, "exports").apply { mkdirs() }
+                        val file = File.createTempFile("GeoRelief_${id}_", ".zip", dir)
+                        cache = file
+                        FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+                    }
+                    val stream = app.contentResolver.openOutputStream(target) ?: error("无法写入文件")
+                    stream.use {
+                        SurveyExporter.writeBundle(it, File(app.filesDir, "survey_photos/session_$id"),
+                            session, points, terrain, photos)
+                    }
+                    target
+                }
+                if (destination != null) showToast("测区 ZIP 已保存")
+                else app.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }, "分享测区 ZIP").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) {
+                cache?.delete()
+                showToast("打包失败，未完成的文件请勿使用 · ${e.message}")
+            } finally {
+                _packing.value = false
+            }
+        }
+    }
+
     fun buildExportIntent(format: ExportFormat): Intent? {
         val session = _activeSession.value ?: return null
         val pts = _activePoints.value

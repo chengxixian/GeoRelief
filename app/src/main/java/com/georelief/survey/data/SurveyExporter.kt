@@ -27,7 +27,7 @@ enum class ExportFormat(val ext: String, val mimeType: String, val label: String
 
 object SurveyExporter {
 
-    private val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US)
+    private val isoFormat get() = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US)
 
     fun exportContent(
         format: ExportFormat,
@@ -42,6 +42,44 @@ object SurveyExporter {
         ExportFormat.ESRI_ASC -> buildEsriAsciiGrid(terrain, points, session)
         ExportFormat.OBJ_3D -> buildWavefrontObj(terrain)
         ExportFormat.XYZ -> buildXyzPointCloud(points)
+    }
+
+    fun writeBundle(
+        output: java.io.OutputStream, directory: File, session: SurveySession,
+        points: List<SurveyPoint>, terrain: TerrainModel?, photos: List<SurveyPhoto>
+    ) {
+        require(points.all { it.sessionId == session.id } && photos.all { it.sessionId == session.id })
+        val files = photos.map { photo ->
+            val file = File(directory, photo.fileName)
+            require(file.canonicalFile.parentFile == directory.canonicalFile &&
+                photo.fileName == file.name && !photo.fileName.contains('\\') &&
+                file.isFile && file.length() > 0) { "照片缺失或无效 ${photo.photoCode}" }
+            file
+        }
+        val formats = ExportFormat.entries.filterNot {
+            (terrain == null && it in listOf(ExportFormat.ESRI_ASC, ExportFormat.OBJ_3D)) ||
+                (points.isEmpty() && it == ExportFormat.XYZ)
+        }
+        writeArchive(output, files, formats) { exportContent(it, session, points, terrain, photos) }
+    }
+
+    internal fun writeArchive(
+        output: java.io.OutputStream, files: List<File>, formats: List<ExportFormat>,
+        content: (ExportFormat) -> String
+    ) {
+        java.util.zip.ZipOutputStream(output.buffered()).use { zip ->
+            for (format in formats) {
+                zip.putNextEntry(java.util.zip.ZipEntry("survey.${format.ext}"))
+                zip.write(content(format).toByteArray())
+                zip.closeEntry()
+            }
+            zip.setLevel(0)
+            for (file in files) {
+                zip.putNextEntry(java.util.zip.ZipEntry("photos/${file.name}"))
+                file.inputStream().use { it.copyTo(zip) }
+                zip.closeEntry()
+            }
+        }
     }
 
     fun writeToCacheUri(

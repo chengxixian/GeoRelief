@@ -297,6 +297,8 @@ class MainActivity : ComponentActivity() {
                                     viewModel.generateSimulatedDemoSurvey()
                                     selectedTab = 1
                                 },
+                                packing = viewModel.packing.collectAsState().value,
+                                onBundle = viewModel::exportBundle,
                                 onShareExport = { viewModel.buildExportIntent(it) },
                                 onGetExportContent = { viewModel.exportContentString(it) },
                                 onSharePhoto = { viewModel.buildPhotoShareIntent(it) },
