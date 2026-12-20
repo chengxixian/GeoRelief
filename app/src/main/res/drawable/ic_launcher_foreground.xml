@@ -4,24 +4,30 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Topographic contour rings -->
+    <!-- GeoRelief Monochrome Chiaroscuro Relief Prism (Swiss Isometric Geometry) -->
+    <!-- Sunlit left mountain ridge facet -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54.00,25.00 L25.50,63.50 L54.00,77.00 Z" />
+    <!-- Shaded right facet: 4 mathematically parallel isometric elevation contour strata -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56.80,28.78 L67.21,42.84 L56.80,47.77 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56.80,51.67 L69.35,45.73 L72.31,49.73 L56.80,57.07 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56.80,60.97 L74.44,52.62 L77.40,56.61 L56.80,66.37 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56.80,70.27 L79.54,59.50 L82.50,63.50 L56.80,75.67 Z" />
+    <!-- Precision isometric datum plinth -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#00A88A"
-        android:strokeWidth="2.4"
-        android:pathData="M24,68 C26,45 40,28 58,28 C76,28 86,44 84,65 C82,80 68,84 50,82 C34,80 23,78 24,68 Z" />
-    <path
-        android:fillColor="#00000000"
-        android:strokeColor="#00D4AA"
-        android:strokeWidth="2.6"
-        android:pathData="M34,64 C35,48 45,38 57,38 C70,38 76,49 74,62 C72,72 62,74 50,73 C40,72 33,71 34,64 Z" />
-    <path
-        android:fillColor="#1A00D4AA"
-        android:strokeColor="#FFB020"
-        android:strokeWidth="2.8"
-        android:pathData="M44,59 C45,51 50,47 57,47 C64,47 67,53 65,60 C63,65 57,66 51,65 C46,64 43,63 44,59 Z" />
-    <!-- Summit crosshair -->
-    <path
-        android:fillColor="#FFB020"
-        android:pathData="M55,56m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0" />
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.6"
+        android:pathData="M26.70,69.30 L54.00,82.80 L81.30,69.30" />
 </vector>
