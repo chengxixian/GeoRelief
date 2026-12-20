@@ -2,9 +2,16 @@
 
 基于 **Kotlin + Jetpack Compose (Material 3 Expressive) + OpenGL ES 2.0 + Camera2 + SQLite** 的高精度手机卫星定位地形测绘 Android 应用。通过融合手机多星座 GNSS 定位、NMEA/EGM2008 大地水准面高程改正、气压计锚定解耦滤波、静止抗漂移检测与应用内 Camera2 测绘相机，在移动走测或定点采样过程中实时重建区域 DEM 数字高程模型、等高线地形图、平面/坡面拟合模型与交互式三维地形模型。
 
-> 安装包下载：[Releases v1.4.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.4.0)
+> 安装包下载：[Releases v1.5.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.5.0)
 
 ---
+
+## v1.5.0 丝滑性能优化、排版打磨与物理动效
+- **全应用重组风暴与切页卡顿根治**：将高频旋转矢量姿态流（`orientation`）与 GNSS/气压遥测流解耦，移除 `MainActivity` 根部高频订阅；主界面改用 **Keep-Alive 保活页签容器**（纯 `graphicsLayer` 绘制层弹簧转场，非当前页签自动暂停传感器与呼吸动效，切页不销毁不重建、告别反复切页卡顿）。
+- **二维地形图与纵断面后台预计算 + 批量绘制**：高程热力图预烘焙为单张 `Bitmap` GPU 纹理、等高线/轨迹/照片视场/纵断面全量移至 `Dispatchers.Default` 异步构建，数百至数千测点合并为单次 `drawPoints` 批量绘制，切入二维页零主线程阻塞。
+- **三维地形 `TextureView` GPU 引擎与惯性交互**：改用 `TextureView` + 独立 EGL14 线程，保留着色器与缓冲跨页签秒开并完美融入 Compose 弹簧动画；高程夸张倍率移至顶点着色器 Uniform（`uExag`），滑块拖动零重建；新增轻滑惯性、平滑复位与自动环绕，隐藏或静止自动休眠省电。
+- **照片缓存与异步导出**：为缩略图与详情预览接入 `LruCache` 内存缓存与平滑淡入，单独格式文件导出移至 IO 协程执行，大测区选点弹窗升级为 `LazyColumn`。
+- **界面排版与 M3E 弹簧动效**：重构待机海拔主卡（同心等高线水印、三栏精度指标条、交互式校准状态、实时旋转指南针）、设置页双列快捷工具网格、二维三栏指标卡与记录页层次结构；全局引入 `GeoMotion` 弹簧按压反馈、呼吸信标、数字滚动、卡片交错入场、底部栏顺滑显隐、相机水平锁绿与快门弹压反馈。
 
 ## v1.4.0 测区打包
 

@@ -22,6 +22,7 @@ import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -33,12 +34,10 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -63,9 +62,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -76,16 +75,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.georelief.survey.domain.fusion.OrientationMath
+import com.georelief.survey.domain.model.CameraAttitudeState
 import com.georelief.survey.domain.model.LiveTelemetry
+import com.georelief.survey.ui.components.RollingCountText
+import com.georelief.survey.ui.components.pressScale
+import com.georelief.survey.ui.theme.GeoMotion
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -118,10 +124,13 @@ private data class CameraHardwareInfo(
 /**
  * Full-screen in-app Camera2 viewfinder that keeps GeoRelief in the foreground so GNSS,
  * Barometer, and RotationVector telemetry stay uninterrupted and bind directly to each photo.
+ * Telemetry & orientation reads are isolated in tiny HUD composables so preview & controls never recompose on ticks.
  */
 @Composable
 fun SurveyCameraScreen(
-    telemetry: LiveTelemetry,
+    telemetryFlow: StateFlow<LiveTelemetry>,
+    orientationFlow: StateFlow<CameraAttitudeState>,
+    onSnapshotTelemetry: () -> LiveTelemetry,
     photoCount: Int,
     onClose: () -> Unit,
     onPhotoCaptured: (
@@ -135,8 +144,8 @@ fun SurveyCameraScreen(
 ) {
     val context = LocalContext.current
     val cs = MaterialTheme.colorScheme
-    val latestTelemetry by rememberUpdatedState(telemetry)
     val latestOnPhotoCaptured by rememberUpdatedState(onPhotoCaptured)
+    val latestOnSnapshot by rememberUpdatedState(onSnapshotTelemetry)
 
     val hwInfo = remember { queryBackCameraHardware(context) }
     var zoomRatio by remember { mutableFloatStateOf(1.0f) }
@@ -150,6 +159,17 @@ fun SurveyCameraScreen(
         animationSpec = tween(durationMillis = 120),
         label = "shutterFlash"
     )
+    val shutterInnerScale by animateFloatAsState(
+        targetValue = if (isCapturing) 0.80f else 1f,
+        animationSpec = GeoMotion.press(),
+        label = "shutterScale"
+    )
+    val shutterInnerColor by animateColorAsState(
+        targetValue = if (isCapturing) Color(0xFF7AD7C0) else Color.White,
+        animationSpec = GeoMotion.fade(),
+        label = "shutterColor"
+    )
+
     LaunchedEffect(flashPulse) {
         if (flashPulse) {
             delay(130L)
@@ -181,7 +201,7 @@ fun SurveyCameraScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Camera2 Preview TextureView + pinch zoom
+        // Camera2 Preview TextureView + pinch zoom (completely isolated from sensor recompositions!)
         AndroidView(
             factory = { ctx ->
                 TextureView(ctx).also { tv ->
@@ -210,37 +230,13 @@ fun SurveyCameraScreen(
             )
         }
 
-        // Optical crosshair + live roll-stabilized artificial horizon HUD
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val cx = size.width * 0.5f
-            val cy = size.height * 0.46f
-            val reticleColor = Color.White.copy(alpha = 0.72f)
-            val rollRad = Math.toRadians(-telemetry.cameraRollDeg)
-            val levelHalf = 54f
-            val dx = (cos(rollRad) * levelHalf).toFloat()
-            val dy = (sin(rollRad) * levelHalf).toFloat()
+        // Isolated artificial horizon HUD with emerald level-lock indicator
+        CameraHorizonHud(
+            orientationFlow = orientationFlow,
+            modifier = Modifier.fillMaxSize()
+        )
 
-            // Horizon tilt wing bars (with center gap for reticle)
-            drawLine(
-                color = Color(0xFF40E8FF).copy(alpha = 0.85f),
-                start = Offset(cx - dx, cy - dy),
-                end = Offset(cx - dx * 0.36f, cy - dy * 0.36f),
-                strokeWidth = 3f,
-                cap = StrokeCap.Round
-            )
-            drawLine(
-                color = Color(0xFF40E8FF).copy(alpha = 0.85f),
-                start = Offset(cx + dx * 0.36f, cy + dy * 0.36f),
-                end = Offset(cx + dx, cy + dy),
-                strokeWidth = 3f,
-                cap = StrokeCap.Round
-            )
-            // Center crosshair
-            drawLine(reticleColor, Offset(cx - 12f, cy), Offset(cx + 12f, cy), strokeWidth = 2f)
-            drawLine(reticleColor, Offset(cx, cy - 12f), Offset(cx, cy + 12f), strokeWidth = 2f)
-        }
-
-        // Top Bar: Close + Live Software Position/Altitude Pill + Flash
+        // Top Bar: Close + Isolated Live Position/Altitude Pill + Flash
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -261,61 +257,14 @@ fun SurveyCameraScreen(
                         containerColor = Color.Black.copy(alpha = 0.56f),
                         contentColor = Color.White
                     ),
-                    modifier = Modifier.size(42.dp)
+                    modifier = Modifier
+                        .size(42.dp)
+                        .pressScale()
                 ) {
                     Icon(Icons.Default.Close, contentDescription = "关闭相机", modifier = Modifier.size(20.dp))
                 }
 
-                // Live Foreground GeoRelief Coordinates & Elevation Pill
-                Surface(
-                    color = Color.Black.copy(alpha = 0.62f),
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.LocationOn,
-                            contentDescription = null,
-                            tint = if (telemetry.hasGnssFix) Color(0xFF7AD7C0) else Color(0xFFFFB74D),
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Column {
-                            val coordStr = if (telemetry.hasGnssFix) {
-                                String.format(Locale.US, "%.6f°, %.6f°", telemetry.latitude, telemetry.longitude)
-                            } else {
-                                "等待卫星定位 (${telemetry.constellations.usedInFix}/${telemetry.constellations.totalVisible}星)"
-                            }
-                            val altStr = if (telemetry.hasValidAltitude) {
-                                String.format(
-                                    Locale.US,
-                                    "海拔 %.2fm (±H%.1fm ±V%.2fm)",
-                                    telemetry.fusedAltM,
-                                    telemetry.hAccuracyM,
-                                    telemetry.fusedVUncertaintyM
-                                )
-                            } else {
-                                "等待海拔校准"
-                            }
-                            Text(
-                                text = coordStr,
-                                color = Color.White,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 11.sp
-                            )
-                            Text(
-                                text = altStr,
-                                color = Color(0xFFB2EBE0),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp
-                            )
-                        }
-                    }
-                }
+                CameraTopTelemetryPill(telemetryFlow = telemetryFlow)
 
                 FilledTonalIconButton(
                     onClick = {
@@ -330,7 +279,9 @@ fun SurveyCameraScreen(
                         containerColor = Color.Black.copy(alpha = 0.56f),
                         contentColor = Color.White
                     ),
-                    modifier = Modifier.size(42.dp)
+                    modifier = Modifier
+                        .size(42.dp)
+                        .pressScale()
                 ) {
                     val flashIcon = when (flashMode) {
                         CameraFlashMode.AUTO -> Icons.Default.FlashAuto
@@ -341,33 +292,14 @@ fun SurveyCameraScreen(
                 }
             }
 
-            // Live 3D Shooting Orientation Pill (Azimuth + Pitch + Eq Focal)
+            // Isolated Live 3D Shooting Orientation Pill
             val baseEq = hwInfo?.baseEq35Mm ?: 24.0
             val liveEq35 = baseEq * zoomRatio.toDouble()
-            Surface(
-                color = Color.Black.copy(alpha = 0.56f),
-                shape = CircleShape,
+            CameraOrientationPill(
+                orientationFlow = orientationFlow,
+                liveEq35 = liveEq35,
                 modifier = Modifier.align(Alignment.CenterHorizontally)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(Icons.Default.Explore, contentDescription = null, tint = Color(0xFF40E8FF), modifier = Modifier.size(14.dp))
-                    val dirText = if (telemetry.cameraOrientationValid) {
-                        "${telemetry.cameraDirectionLabel} · ${OrientationMath.formatPitchSummary(telemetry.cameraPitchDeg)}"
-                    } else {
-                        "姿态初始化中…"
-                    }
-                    Text(
-                        text = "$dirText · 等效 ${String.format(Locale.US, "%.0f", liveEq35)}mm",
-                        color = Color.White,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp
-                    )
-                }
-            }
+            )
         }
 
         cameraError?.let { err ->
@@ -387,18 +319,17 @@ fun SurveyCameraScreen(
             }
         }
 
-        // Bottom Controls: Zoom/Focal Presets + Shutter + Saved Photo Counter
+        // Bottom Controls: Zoom/Focal Presets + Animated Shutter + Saved Photo Counter
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.45f))
+                .background(Color.Black.copy(alpha = 0.48f))
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Zoom & 35mm Equivalent Focal Length Selector Pills
             val presets = hwInfo?.zoomPresets ?: listOf(1.0f, 2.0f)
             val baseEq = hwInfo?.baseEq35Mm ?: 24.0
             Surface(
@@ -412,6 +343,16 @@ fun SurveyCameraScreen(
                 ) {
                     presets.forEach { preset ->
                         val active = abs(zoomRatio - preset) < 0.12f
+                        val pillBg by animateColorAsState(
+                            targetValue = if (active) Color(0xFFFFD54F) else Color.Transparent,
+                            animationSpec = GeoMotion.fade(),
+                            label = "zoomPillBg_$preset"
+                        )
+                        val pillScale by animateFloatAsState(
+                            targetValue = if (active) 1.04f else 1f,
+                            animationSpec = GeoMotion.pop(),
+                            label = "zoomPillScale_$preset"
+                        )
                         val eqMm = (baseEq * preset).roundToInt()
                         val zLabel = if (abs(preset - preset.roundToInt()) < 0.05f) {
                             "${preset.roundToInt()}×"
@@ -419,9 +360,13 @@ fun SurveyCameraScreen(
                             String.format(Locale.US, "%.1f×", preset)
                         }
                         Surface(
-                            color = if (active) Color(0xFFFFD54F) else Color.Transparent,
+                            color = pillBg,
                             shape = CircleShape,
                             modifier = Modifier
+                                .graphicsLayer {
+                                    scaleX = pillScale
+                                    scaleY = pillScale
+                                }
                                 .clip(CircleShape)
                                 .clickable { zoomRatio = preset }
                         ) {
@@ -454,7 +399,6 @@ fun SurveyCameraScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Left: Photo Counter Pill
                 Surface(
                     color = Color.White.copy(alpha = 0.16f),
                     shape = CircleShape,
@@ -467,29 +411,34 @@ fun SurveyCameraScreen(
                     ) {
                         Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = "${photoCount}图",
+                        RollingCountText(
+                            count = photoCount,
+                            suffix = "图",
                             color = Color.White,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
 
-                // Center: Expressive Camera Shutter Button
+                // Expressive Spring Camera Shutter Button
                 Box(
                     modifier = Modifier
                         .size(76.dp)
                         .clip(CircleShape)
                         .border(3.5.dp, Color.White, CircleShape)
                         .padding(6.dp)
+                        .pressScale(enabled = !isCapturing, pressedScale = 0.88f)
+                        .graphicsLayer {
+                            scaleX = shutterInnerScale
+                            scaleY = shutterInnerScale
+                        }
                         .clip(CircleShape)
-                        .background(if (isCapturing) Color(0xFF7AD7C0) else Color.White)
+                        .background(shutterInnerColor)
                         .clickable(enabled = !isCapturing) {
                             isCapturing = true
                             flashPulse = true
-                            val shutterTelemetry = latestTelemetry
+                            val shutterTelemetry = latestOnSnapshot()
                             val shutterZoom = zoomRatio
                             val shutterTimeMs = System.currentTimeMillis()
                             val estEq35 = (hwInfo?.baseEq35Mm ?: 24.0) * shutterZoom.toDouble()
@@ -511,26 +460,167 @@ fun SurveyCameraScreen(
                         }
                 )
 
-                // Right: Live Coordinate Filename Preview Hint
-                Surface(
-                    color = Color.White.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.width(88.dp)
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
-                    ) {
-                        Text("经纬命名", color = Color.White.copy(alpha = 0.72f), fontSize = 9.sp)
-                        Text(
-                            text = if (telemetry.hasGnssFix) "已锁定" else "待定位",
-                            color = if (telemetry.hasGnssFix) Color(0xFF7AD7C0) else Color(0xFFFFB74D),
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
+                CameraLockStatusPill(telemetryFlow = telemetryFlow)
             }
+        }
+    }
+}
+
+@Composable
+private fun CameraHorizonHud(
+    orientationFlow: StateFlow<CameraAttitudeState>,
+    modifier: Modifier = Modifier
+) {
+    val orientation by orientationFlow.collectAsState()
+    val smoothRoll by animateFloatAsState(
+        targetValue = orientation.rollDeg.toFloat(),
+        animationSpec = GeoMotion.snappy(),
+        label = "horizonRoll"
+    )
+    val isLevel = orientation.isValid && abs(smoothRoll) <= 1.5f
+    val horizonColor by animateColorAsState(
+        targetValue = if (isLevel) Color(0xFF52F29D) else Color(0xFF40E8FF),
+        animationSpec = GeoMotion.fade(),
+        label = "horizonLevelColor"
+    )
+
+    Canvas(modifier = modifier) {
+        val cx = size.width * 0.5f
+        val cy = size.height * 0.46f
+        val reticleColor = if (isLevel) Color(0xFF52F29D).copy(alpha = 0.90f) else Color.White.copy(alpha = 0.72f)
+        val rollRad = Math.toRadians(-smoothRoll.toDouble())
+        val levelHalf = 56f
+        val dx = (cos(rollRad) * levelHalf).toFloat()
+        val dy = (sin(rollRad) * levelHalf).toFloat()
+
+        drawLine(
+            color = horizonColor.copy(alpha = 0.88f),
+            start = Offset(cx - dx, cy - dy),
+            end = Offset(cx - dx * 0.36f, cy - dy * 0.36f),
+            strokeWidth = if (isLevel) 3.6f else 3f,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = horizonColor.copy(alpha = 0.88f),
+            start = Offset(cx + dx * 0.36f, cy + dy * 0.36f),
+            end = Offset(cx + dx, cy + dy),
+            strokeWidth = if (isLevel) 3.6f else 3f,
+            cap = StrokeCap.Round
+        )
+        drawLine(reticleColor, Offset(cx - 12f, cy), Offset(cx + 12f, cy), strokeWidth = 2f)
+        drawLine(reticleColor, Offset(cx, cy - 12f), Offset(cx, cy + 12f), strokeWidth = 2f)
+    }
+}
+
+@Composable
+private fun CameraTopTelemetryPill(telemetryFlow: StateFlow<LiveTelemetry>) {
+    val telemetry by telemetryFlow.collectAsState()
+    Surface(
+        color = Color.Black.copy(alpha = 0.62f),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                Icons.Default.LocationOn,
+                contentDescription = null,
+                tint = if (telemetry.hasGnssFix) Color(0xFF7AD7C0) else Color(0xFFFFB74D),
+                modifier = Modifier.size(15.dp)
+            )
+            Column {
+                val coordStr = if (telemetry.hasGnssFix) {
+                    String.format(Locale.US, "%.6f°, %.6f°", telemetry.latitude, telemetry.longitude)
+                } else {
+                    "等待卫星定位 (${telemetry.constellations.usedInFix}/${telemetry.constellations.totalVisible}星)"
+                }
+                val altStr = if (telemetry.hasValidAltitude) {
+                    String.format(
+                        Locale.US,
+                        "海拔 %.2fm (±H%.1fm ±V%.2fm)",
+                        telemetry.fusedAltM,
+                        telemetry.hAccuracyM,
+                        telemetry.fusedVUncertaintyM
+                    )
+                } else {
+                    "等待海拔校准"
+                }
+                Text(
+                    text = coordStr,
+                    color = Color.White,
+                    fontFamily = FontFamily.Monospace,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.sp
+                )
+                Text(
+                    text = altStr,
+                    color = Color(0xFFB2EBE0),
+                    fontFamily = FontFamily.Monospace,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    fontSize = 10.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraOrientationPill(
+    orientationFlow: StateFlow<CameraAttitudeState>,
+    liveEq35: Double,
+    modifier: Modifier = Modifier
+) {
+    val orientation by orientationFlow.collectAsState()
+    Surface(
+        color = Color.Black.copy(alpha = 0.56f),
+        shape = CircleShape,
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(Icons.Default.Explore, contentDescription = null, tint = Color(0xFF40E8FF), modifier = Modifier.size(14.dp))
+            val dirText = if (orientation.isValid) {
+                "${orientation.directionLabel} · ${OrientationMath.formatPitchSummary(orientation.pitchDeg)}"
+            } else {
+                "姿态初始化中…"
+            }
+            Text(
+                text = "$dirText · 等效 ${String.format(Locale.US, "%.0f", liveEq35)}mm",
+                color = Color.White,
+                fontFamily = FontFamily.Monospace,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                fontSize = 11.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun CameraLockStatusPill(telemetryFlow: StateFlow<LiveTelemetry>) {
+    val telemetry by telemetryFlow.collectAsState()
+    Surface(
+        color = Color.White.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.width(88.dp)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+        ) {
+            Text("经纬命名", color = Color.White.copy(alpha = 0.72f), fontSize = 9.sp)
+            Text(
+                text = if (telemetry.hasGnssFix) "已锁定" else "待定位",
+                color = if (telemetry.hasGnssFix) Color(0xFF7AD7C0) else Color(0xFFFFB74D),
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 11.sp
+            )
         }
     }
 }

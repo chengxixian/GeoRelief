@@ -17,6 +17,7 @@ import com.georelief.survey.domain.fusion.OrientationMath
 import com.georelief.survey.domain.fusion.StaticAverager
 import com.georelief.survey.domain.geo.GeoProjection
 import com.georelief.survey.domain.model.AltitudeCalibrationState
+import com.georelief.survey.domain.model.CameraAttitudeState
 import com.georelief.survey.domain.model.ColorPalette
 import com.georelief.survey.domain.model.LiveTelemetry
 import com.georelief.survey.domain.model.StaticAverageProgress
@@ -62,6 +63,9 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
     private val altitudeCalibrator = AltitudeCalibrator()
 
     val telemetry: StateFlow<LiveTelemetry> = gnssManager.telemetry
+    val orientation: StateFlow<CameraAttitudeState> = gnssManager.orientation
+
+    fun snapshotTelemetry(): LiveTelemetry = gnssManager.snapshotTelemetry()
 
     private val _sessions = MutableStateFlow<List<SurveySession>>(emptyList())
     val sessions: StateFlow<List<SurveySession>> = _sessions.asStateFlow()
@@ -137,10 +141,16 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateSettings(transform: (SurveySettings) -> SurveySettings) {
-        val updated = transform(_settings.value)
+        val prev = _settings.value
+        val updated = transform(prev)
+        if (updated == prev) return
         _settings.value = updated
         saveSettings(updated)
-        rebuildTerrainDebounced()
+        if (prev.gridCellSizeM != updated.gridCellSizeM ||
+            prev.contourIntervalM != updated.contourIntervalM
+        ) {
+            rebuildTerrainDebounced()
+        }
     }
 
     private fun loadSettings(): SurveySettings {

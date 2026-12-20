@@ -13,27 +13,37 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.togetherWith
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.ViewInAr
+import androidx.compose.material.icons.outlined.FolderCopy
+import androidx.compose.material.icons.outlined.GpsFixed
+import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.ViewInAr
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -44,7 +54,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import com.georelief.survey.ui.SurveyViewModel
 import com.georelief.survey.ui.screens.RecordsScreen
@@ -56,6 +72,20 @@ import com.georelief.survey.ui.theme.GeoMotion
 import com.georelief.survey.ui.theme.GeoReliefTheme
 import com.georelief.survey.ui.theme.isThemeDark
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+
+private data class NavTabSpec(
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector
+)
+
+private val GeoNavTabs = listOf(
+    NavTabSpec("采集", Icons.Filled.GpsFixed, Icons.Outlined.GpsFixed),
+    NavTabSpec("二维", Icons.Filled.Map, Icons.Outlined.Map),
+    NavTabSpec("三维", Icons.Filled.ViewInAr, Icons.Outlined.ViewInAr),
+    NavTabSpec("记录", Icons.Filled.FolderCopy, Icons.Outlined.FolderCopy)
+)
 
 class MainActivity : ComponentActivity() {
 
@@ -99,21 +129,12 @@ class MainActivity : ComponentActivity() {
                 themeMode = settings.themeMode,
                 colorPalette = settings.colorPalette
             ) {
-                val cs = MaterialTheme.colorScheme
-                val telemetry by viewModel.telemetry.collectAsState()
-                val sessions by viewModel.sessions.collectAsState()
-                val activeSession by viewModel.activeSession.collectAsState()
-                val activePoints by viewModel.activePoints.collectAsState()
-                val activePhotos by viewModel.activePhotos.collectAsState()
-                val surfacePatches by viewModel.surfacePatches.collectAsState()
-                val terrainModel by viewModel.terrainModel.collectAsState()
-                val isRecording by viewModel.isRecording.collectAsState()
-                val staticProgress by viewModel.staticProgress.collectAsState()
-                val calibrationState by viewModel.calibrationState.collectAsState()
-                val surfaceMeasureState by viewModel.surfaceMeasureState.collectAsState()
-                val toastMessage by viewModel.toastMessage.collectAsState()
+                ToastObserver(viewModel = viewModel)
 
+                val cs = MaterialTheme.colorScheme
+                val isRecording by viewModel.isRecording.collectAsState()
                 var showCameraOverlay by rememberSaveable { mutableStateOf(false) }
+
                 val cameraPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
                 ) { granted ->
@@ -124,24 +145,41 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val launchCameraCapture = {
-                    val hasCam = ContextCompat.checkSelfPermission(
-                        this@MainActivity,
-                        Manifest.permission.CAMERA
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (hasCam) {
-                        showCameraOverlay = true
-                    } else {
-                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                val launchCameraCapture = remember {
+                    {
+                        val hasCam = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.CAMERA
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasCam) {
+                            showCameraOverlay = true
+                        } else {
+                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
                     }
                 }
 
-                var selectedTab by remember { mutableIntStateOf(0) }
-
-                // 手势返回的实时进度，驱动当前页的缩放/淡出预览。
+                var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+                var enterDirection by remember { mutableFloatStateOf(1f) }
+                var visitedTabsMask by rememberSaveable { mutableIntStateOf(1 shl 0) }
                 var backPreview by remember { mutableFloatStateOf(0f) }
 
-                // 相机开启时优先接管返回手势关闭取景器
+                val switchToTab = remember {
+                    { target: Int ->
+                        if (target != selectedTab) {
+                            enterDirection = if (target > selectedTab) 1f else -1f
+                            visitedTabsMask = visitedTabsMask or (1 shl target)
+                            selectedTab = target
+                        }
+                    }
+                }
+
+                // Quietly pre-warm 2D map cache in background shortly after cold launch so even the very first tap to 二维 is 120 FPS!
+                LaunchedEffect(Unit) {
+                    delay(450L)
+                    visitedTabsMask = visitedTabsMask or (1 shl 1)
+                }
+
                 PredictiveBackHandler(enabled = showCameraOverlay) { progress ->
                     try {
                         progress.collect { _ -> }
@@ -151,182 +189,155 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // 非首个 tab 时接管返回手势：手指左滑→页面缩小暗化，松手才回「采集」。
                 PredictiveBackHandler(enabled = !showCameraOverlay && selectedTab != 0) { progress ->
                     try {
                         progress.collect { event ->
                             backPreview = event.progress.coerceIn(0f, 1f)
                         }
                         backPreview = 0f
-                        selectedTab = 0
+                        switchToTab(0)
                     } catch (e: CancellationException) {
                         backPreview = 0f
                         throw e
                     }
                 }
 
-                LaunchedEffect(toastMessage) {
-                    toastMessage?.let { msg ->
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-                        viewModel.clearToast()
-                    }
-                }
-
                 val isFullscreenSurvey = isRecording && selectedTab == 0
 
-                Scaffold(
-                    containerColor = cs.surface,
-                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                    bottomBar = {
-                        if (!isFullscreenSurvey) {
-                            NavigationBar(containerColor = cs.surfaceContainer) {
-                                NavigationBarItem(
-                                    selected = selectedTab == 0,
-                                    onClick = { selectedTab = 0 },
-                                    icon = { Icon(Icons.Default.GpsFixed, contentDescription = null) },
-                                    label = { Text("采集") }
-                                )
-                                NavigationBarItem(
-                                    selected = selectedTab == 1,
-                                    onClick = { selectedTab = 1 },
-                                    icon = { Icon(Icons.Default.Map, contentDescription = null) },
-                                    label = { Text("二维") }
-                                )
-                                NavigationBarItem(
-                                    selected = selectedTab == 2,
-                                    onClick = { selectedTab = 2 },
-                                    icon = { Icon(Icons.Default.ViewInAr, contentDescription = null) },
-                                    label = { Text("三维") }
-                                )
-                                NavigationBarItem(
-                                    selected = selectedTab == 3,
-                                    onClick = { selectedTab = 3 },
-                                    icon = { Icon(Icons.Default.FolderCopy, contentDescription = null) },
-                                    label = { Text("记录") }
-                                )
-                            }
-                        }
-                    }
-                ) { innerPadding ->
-                    Box(
-                        modifier = Modifier
-                            .padding(innerPadding)
-                            .graphicsLayer {
-                                scaleX = 1f - GeoMotion.BACK_PREVIEW_SCALE * backPreview
-                                scaleY = 1f - GeoMotion.BACK_PREVIEW_SCALE * backPreview
-                                alpha = 1f - GeoMotion.BACK_PREVIEW_FADE * backPreview
-                            }
-                    ) {
-                        AnimatedContent(
-                            targetState = selectedTab,
-                            transitionSpec = {
-                                val forward = targetState >= initialState
-                                val enter = fadeIn(GeoMotion.fade()) +
-                                    scaleIn(initialScale = 0.96f, animationSpec = GeoMotion.page()) +
-                                    slideInHorizontally(GeoMotion.page()) { w -> if (forward) w / 14 else -w / 14 }
-                                val exit = fadeOut(GeoMotion.fade()) +
-                                    scaleOut(targetScale = 0.985f, animationSpec = GeoMotion.page())
-                                enter togetherWith exit
-                            },
-                            label = "tab"
-                        ) { tab ->
-                        when (tab) {
-                            0 -> SurveyScreen(
-                                telemetry = telemetry,
-                                activeSession = activeSession,
-                                points = activePoints,
-                                photos = activePhotos,
-                                surfacePatches = surfacePatches,
-                                terrain = terrainModel,
-                                isRecording = isRecording,
-                                staticProgress = staticProgress,
-                                calibrationState = calibrationState,
-                                surfaceMeasureState = surfaceMeasureState,
-                                settings = settings,
-                                hasLocationPermission = hasFineLocationState,
-                                onRequestPermissions = { requestSurveyPermissions() },
-                                onToggleRecording = { viewModel.toggleRecording() },
-                                onNewSessionAndRecord = { viewModel.createNewSessionAndStartRecording(it) },
-                                onCalibrateCurrentAltitude = { viewModel.calibrateCurrentAltitudeMidSurvey() },
-                                onCancelCalibration = { viewModel.cancelAltitudeCalibration() },
-                                onStartSurfaceMeasure = { viewModel.startSurfaceMeasureMode(it) },
-                                onCaptureSurfacePoint = { viewModel.captureSurfaceMeasurePoint() },
-                                onFinishSurfaceMeasure = { viewModel.finishSurfaceMeasureMode() },
-                                onCancelSurfaceMeasure = { viewModel.cancelSurfaceMeasureMode() },
-                                onManualControlPoint = { viewModel.recordManualPoint() },
-                                onCapturePhoto = launchCameraCapture,
-                                onStartStaticAverage = { viewModel.startStaticControlPoint() },
-                                onCancelStaticAverage = { viewModel.cancelStaticControlPoint() },
-                                onCalibrateBenchmark = { viewModel.calibrateKnownElevation(it) },
-                                onUpdateSettings = { viewModel.updateSettings(it) }
-                            )
-                            1 -> Topo2DScreen(
-                                session = activeSession,
-                                points = activePoints,
-                                photos = activePhotos,
-                                surfacePatches = surfacePatches,
-                                terrain = terrainModel,
-                                telemetry = telemetry,
-                                settings = settings,
-                                onUpdateSettings = { viewModel.updateSettings(it) },
-                                onCreateSurfaceFromSelected = { type, ids, onSuccess ->
-                                    viewModel.createSurfaceFromSelectedPoints(type, ids, onSuccess)
-                                },
-                                onDeleteSurfacePatch = { viewModel.deleteSurfacePatch(it) },
-                                onSharePhoto = { viewModel.buildPhotoShareIntent(it) },
-                                onDeletePhoto = { viewModel.deletePhoto(it) }
-                            )
-                            2 -> Terrain3DScreen(
-                                session = activeSession,
-                                points = activePoints,
-                                photos = activePhotos,
-                                terrain = terrainModel
-                            )
-                            3 -> RecordsScreen(
-                                sessions = sessions,
-                                activeSession = activeSession,
-                                activePoints = activePoints,
-                                activePhotos = activePhotos,
-                                onSelectSession = { viewModel.selectSession(it) },
-                                onDeleteSession = { viewModel.deleteSession(it) },
-                                onNewSession = {
-                                    viewModel.createNewSessionAndStartRecording(null)
-                                    selectedTab = 0
-                                },
-                                onGenerateDemo = {
-                                    viewModel.generateSimulatedDemoSurvey()
-                                    selectedTab = 1
-                                },
-                                packing = viewModel.packing.collectAsState().value,
-                                onBundle = viewModel::exportBundle,
-                                onShareExport = { viewModel.buildExportIntent(it) },
-                                onGetExportContent = { viewModel.exportContentString(it) },
-                                onSharePhoto = { viewModel.buildPhotoShareIntent(it) },
-                                onDeletePhoto = { viewModel.deletePhoto(it) },
-                                onMessage = { msg ->
-                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Scaffold(
+                        containerColor = cs.surface,
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        bottomBar = {
+                            AnimatedVisibility(
+                                visible = !isFullscreenSurvey,
+                                enter = slideInVertically(GeoMotion.page()) { it } + fadeIn(GeoMotion.fade()),
+                                exit = slideOutVertically(GeoMotion.page()) { it } + fadeOut(GeoMotion.fade())
+                            ) {
+                                Column {
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = cs.outlineVariant.copy(alpha = 0.28f)
+                                    )
+                                    NavigationBar(
+                                        containerColor = cs.surfaceContainer,
+                                        tonalElevation = 0.dp
+                                    ) {
+                                        GeoNavTabs.forEachIndexed { idx, spec ->
+                                            val isSelected = selectedTab == idx
+                                            val iconScale = animateFloatAsState(
+                                                targetValue = if (isSelected) 1.12f else 1f,
+                                                animationSpec = GeoMotion.pop(),
+                                                label = "navIconScale_$idx"
+                                            )
+                                            NavigationBarItem(
+                                                selected = isSelected,
+                                                onClick = { switchToTab(idx) },
+                                                icon = {
+                                                    Icon(
+                                                        imageVector = if (isSelected) spec.selectedIcon else spec.unselectedIcon,
+                                                        contentDescription = spec.label,
+                                                        modifier = Modifier.graphicsLayer {
+                                                            val sc = iconScale.value
+                                                            scaleX = sc
+                                                            scaleY = sc
+                                                        }
+                                                    )
+                                                },
+                                                label = {
+                                                    Text(
+                                                        text = spec.label,
+                                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                                    )
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
-                            )
+                            }
                         }
+                    ) { innerPadding ->
+                        // Keep-Alive 120 FPS Tab Container:
+                        // Visited tabs stay mounted (preserving 2D bitmap/path cache, 3D TextureView EGL context,
+                        // and LazyColumn scroll positions) while hidden tabs pause sensors/animations & skip GPU draw!
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                                .graphicsLayer {
+                                    scaleX = 1f - GeoMotion.BACK_PREVIEW_SCALE * backPreview
+                                    scaleY = 1f - GeoMotion.BACK_PREVIEW_SCALE * backPreview
+                                    alpha = 1f - GeoMotion.BACK_PREVIEW_FADE * backPreview
+                                }
+                        ) {
+                            if ((visitedTabsMask and (1 shl 0)) != 0) {
+                                KeepAliveTabLayer(
+                                    isSelected = selectedTab == 0,
+                                    enterDirection = enterDirection,
+                                    surfaceColor = cs.surface
+                                ) {
+                                    SurveyTabRoute(
+                                        viewModel = viewModel,
+                                        isActive = selectedTab == 0 && !showCameraOverlay,
+                                        hasLocationPermission = hasFineLocationState,
+                                        onRequestPermissions = ::requestSurveyPermissions,
+                                        onCapturePhoto = launchCameraCapture
+                                    )
+                                }
+                            }
+
+                            if ((visitedTabsMask and (1 shl 1)) != 0) {
+                                KeepAliveTabLayer(
+                                    isSelected = selectedTab == 1,
+                                    enterDirection = enterDirection,
+                                    surfaceColor = cs.surface
+                                ) {
+                                    Topo2DTabRoute(
+                                        viewModel = viewModel,
+                                        isActive = selectedTab == 1 && !showCameraOverlay
+                                    )
+                                }
+                            }
+
+                            if ((visitedTabsMask and (1 shl 2)) != 0) {
+                                KeepAliveTabLayer(
+                                    isSelected = selectedTab == 2,
+                                    enterDirection = enterDirection,
+                                    surfaceColor = cs.surface
+                                ) {
+                                    Terrain3DTabRoute(
+                                        viewModel = viewModel,
+                                        isActive = selectedTab == 2 && !showCameraOverlay
+                                    )
+                                }
+                            }
+
+                            if ((visitedTabsMask and (1 shl 3)) != 0) {
+                                KeepAliveTabLayer(
+                                    isSelected = selectedTab == 3,
+                                    enterDirection = enterDirection,
+                                    surfaceColor = cs.surface
+                                ) {
+                                    RecordsTabRoute(
+                                        viewModel = viewModel,
+                                        isActive = selectedTab == 3 && !showCameraOverlay,
+                                        onSwitchTab = switchToTab
+                                    )
+                                }
+                            }
                         }
                     }
-                }
 
-                if (showCameraOverlay) {
-                    SurveyCameraScreen(
-                        telemetry = telemetry,
-                        photoCount = activePhotos.size,
-                        onClose = { showCameraOverlay = false },
-                        onPhotoCaptured = { bytes, snap, phyFocal, eq35, ts ->
-                            viewModel.saveInAppCapturedPhoto(
-                                jpegBytes = bytes,
-                                snapshot = snap,
-                                physicalFocalMm = phyFocal,
-                                equivFocal35mm = eq35,
-                                timestampMs = ts
-                            )
-                        }
-                    )
+                    AnimatedVisibility(
+                        visible = showCameraOverlay,
+                        enter = fadeIn(GeoMotion.fade()) + scaleIn(initialScale = 0.96f, animationSpec = GeoMotion.page()),
+                        exit = fadeOut(GeoMotion.fade()) + scaleOut(targetScale = 0.96f, animationSpec = GeoMotion.snappy())
+                    ) {
+                        CameraOverlayRoute(
+                            viewModel = viewModel,
+                            onClose = { showCameraOverlay = false }
+                        )
+                    }
                 }
             }
         }
@@ -361,4 +372,227 @@ class MainActivity : ComponentActivity() {
         }.toTypedArray()
         permissionLauncher.launch(perms)
     }
+}
+
+/**
+ * Draw-phase-only Keep-Alive tab layer: reads animation states strictly inside `graphicsLayer`
+ * so tab transitions trigger ZERO recomposition and ZERO layout passes across all frames!
+ */
+@Composable
+private fun KeepAliveTabLayer(
+    isSelected: Boolean,
+    enterDirection: Float,
+    surfaceColor: Color,
+    content: @Composable () -> Unit
+) {
+    val animProgress = animateFloatAsState(
+        targetValue = if (isSelected) 1f else 0f,
+        animationSpec = GeoMotion.page(),
+        label = "tabProgress"
+    )
+    val animAlpha = animateFloatAsState(
+        targetValue = if (isSelected) 1f else 0f,
+        animationSpec = GeoMotion.fade(),
+        label = "tabAlpha"
+    )
+    val slideDir = remember(isSelected) { enterDirection }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(if (isSelected) 1f else 0f)
+            .graphicsLayer {
+                val p = animProgress.value
+                val a = animAlpha.value
+                val visible = isSelected || a > 0.004f
+                alpha = if (visible) a.coerceIn(0f, 1f) else 0f
+                val s = if (isSelected) 0.975f + 0.025f * p else 0.985f + 0.015f * p
+                scaleX = s
+                scaleY = s
+                translationX = when {
+                    !visible -> 100_000f
+                    isSelected -> (1f - p) * size.width * 0.045f * slideDir
+                    else -> 0f
+                }
+            }
+            .background(surfaceColor)
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun ToastObserver(viewModel: SurveyViewModel) {
+    val context = LocalContext.current
+    val toastMessage by viewModel.toastMessage.collectAsState()
+    LaunchedEffect(toastMessage) {
+        toastMessage?.let { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            viewModel.clearToast()
+        }
+    }
+}
+
+@Composable
+private fun SurveyTabRoute(
+    viewModel: SurveyViewModel,
+    isActive: Boolean,
+    hasLocationPermission: Boolean,
+    onRequestPermissions: () -> Unit,
+    onCapturePhoto: () -> Unit
+) {
+    val activeSession by viewModel.activeSession.collectAsState()
+    val activePoints by viewModel.activePoints.collectAsState()
+    val activePhotos by viewModel.activePhotos.collectAsState()
+    val surfacePatches by viewModel.surfacePatches.collectAsState()
+    val terrainModel by viewModel.terrainModel.collectAsState()
+    val isRecording by viewModel.isRecording.collectAsState()
+    val staticProgress by viewModel.staticProgress.collectAsState()
+    val calibrationState by viewModel.calibrationState.collectAsState()
+    val surfaceMeasureState by viewModel.surfaceMeasureState.collectAsState()
+    val settings by viewModel.settings.collectAsState()
+
+    SurveyScreen(
+        telemetryFlow = viewModel.telemetry,
+        orientationFlow = viewModel.orientation,
+        activeSession = activeSession,
+        points = activePoints,
+        photos = activePhotos,
+        surfacePatches = surfacePatches,
+        terrain = terrainModel,
+        isRecording = isRecording,
+        isActive = isActive,
+        staticProgress = staticProgress,
+        calibrationState = calibrationState,
+        surfaceMeasureState = surfaceMeasureState,
+        settings = settings,
+        hasLocationPermission = hasLocationPermission,
+        onRequestPermissions = onRequestPermissions,
+        onToggleRecording = viewModel::toggleRecording,
+        onNewSessionAndRecord = viewModel::createNewSessionAndStartRecording,
+        onCalibrateCurrentAltitude = viewModel::calibrateCurrentAltitudeMidSurvey,
+        onCancelCalibration = viewModel::cancelAltitudeCalibration,
+        onStartSurfaceMeasure = viewModel::startSurfaceMeasureMode,
+        onCaptureSurfacePoint = viewModel::captureSurfaceMeasurePoint,
+        onFinishSurfaceMeasure = viewModel::finishSurfaceMeasureMode,
+        onCancelSurfaceMeasure = viewModel::cancelSurfaceMeasureMode,
+        onManualControlPoint = { viewModel.recordManualPoint() },
+        onCapturePhoto = onCapturePhoto,
+        onStartStaticAverage = { viewModel.startStaticControlPoint() },
+        onCancelStaticAverage = viewModel::cancelStaticControlPoint,
+        onCalibrateBenchmark = viewModel::calibrateKnownElevation,
+        onUpdateSettings = viewModel::updateSettings
+    )
+}
+
+@Composable
+private fun Topo2DTabRoute(
+    viewModel: SurveyViewModel,
+    isActive: Boolean
+) {
+    val activeSession by viewModel.activeSession.collectAsState()
+    val activePoints by viewModel.activePoints.collectAsState()
+    val activePhotos by viewModel.activePhotos.collectAsState()
+    val surfacePatches by viewModel.surfacePatches.collectAsState()
+    val terrainModel by viewModel.terrainModel.collectAsState()
+    val settings by viewModel.settings.collectAsState()
+
+    Topo2DScreen(
+        session = activeSession,
+        points = activePoints,
+        photos = activePhotos,
+        surfacePatches = surfacePatches,
+        terrain = terrainModel,
+        telemetryFlow = viewModel.telemetry,
+        orientationFlow = viewModel.orientation,
+        settings = settings,
+        isActive = isActive,
+        onUpdateSettings = viewModel::updateSettings,
+        onCreateSurfaceFromSelected = viewModel::createSurfaceFromSelectedPoints,
+        onDeleteSurfacePatch = viewModel::deleteSurfacePatch,
+        onSharePhoto = viewModel::buildPhotoShareIntent,
+        onDeletePhoto = viewModel::deletePhoto
+    )
+}
+
+@Composable
+private fun Terrain3DTabRoute(
+    viewModel: SurveyViewModel,
+    isActive: Boolean
+) {
+    val activeSession by viewModel.activeSession.collectAsState()
+    val activePoints by viewModel.activePoints.collectAsState()
+    val activePhotos by viewModel.activePhotos.collectAsState()
+    val terrainModel by viewModel.terrainModel.collectAsState()
+
+    Terrain3DScreen(
+        session = activeSession,
+        points = activePoints,
+        photos = activePhotos,
+        terrain = terrainModel,
+        isActive = isActive
+    )
+}
+
+@Composable
+private fun RecordsTabRoute(
+    viewModel: SurveyViewModel,
+    isActive: Boolean,
+    onSwitchTab: (Int) -> Unit
+) {
+    val context = LocalContext.current
+    val sessions by viewModel.sessions.collectAsState()
+    val activeSession by viewModel.activeSession.collectAsState()
+    val activePoints by viewModel.activePoints.collectAsState()
+    val activePhotos by viewModel.activePhotos.collectAsState()
+    val packing by viewModel.packing.collectAsState()
+
+    RecordsScreen(
+        sessions = sessions,
+        activeSession = activeSession,
+        activePoints = activePoints,
+        activePhotos = activePhotos,
+        isActive = isActive,
+        onSelectSession = viewModel::selectSession,
+        onDeleteSession = viewModel::deleteSession,
+        onNewSession = {
+            viewModel.createNewSessionAndStartRecording(null)
+            onSwitchTab(0)
+        },
+        onGenerateDemo = {
+            viewModel.generateSimulatedDemoSurvey()
+            onSwitchTab(1)
+        },
+        packing = packing,
+        onBundle = viewModel::exportBundle,
+        onShareExport = viewModel::buildExportIntent,
+        onGetExportContent = viewModel::exportContentString,
+        onSharePhoto = viewModel::buildPhotoShareIntent,
+        onDeletePhoto = viewModel::deletePhoto,
+        onMessage = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+    )
+}
+
+@Composable
+private fun CameraOverlayRoute(
+    viewModel: SurveyViewModel,
+    onClose: () -> Unit
+) {
+    val activePhotos by viewModel.activePhotos.collectAsState()
+    SurveyCameraScreen(
+        telemetryFlow = viewModel.telemetry,
+        orientationFlow = viewModel.orientation,
+        onSnapshotTelemetry = viewModel::snapshotTelemetry,
+        photoCount = activePhotos.size,
+        onClose = onClose,
+        onPhotoCaptured = { bytes, snap, phyFocal, eq35, ts ->
+            viewModel.saveInAppCapturedPhoto(
+                jpegBytes = bytes,
+                snapshot = snap,
+                physicalFocalMm = phyFocal,
+                equivFocal35mm = eq35,
+                timestampMs = ts
+            )
+        }
+    )
 }

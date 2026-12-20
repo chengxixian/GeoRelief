@@ -17,6 +17,7 @@ import com.georelief.survey.domain.fusion.HorizontalKalmanFilter
 import com.georelief.survey.domain.fusion.NmeaGgaData
 import com.georelief.survey.domain.fusion.NmeaGstData
 import com.georelief.survey.domain.fusion.NmeaParser
+import com.georelief.survey.domain.model.CameraAttitudeState
 import com.georelief.survey.domain.model.ConstellationStats
 import com.georelief.survey.domain.model.FixQuality
 import com.georelief.survey.domain.model.LiveTelemetry
@@ -66,48 +67,56 @@ class GnssSurveyManager(private val context: Context) {
     private val _telemetry = MutableStateFlow(LiveTelemetry())
     val telemetry: StateFlow<LiveTelemetry> = _telemetry.asStateFlow()
 
+    // Dedicated high-rate orientation flow so ~18 Hz attitude updates only recompose compass/horizon HUDs
+    private val _orientation = MutableStateFlow(CameraAttitudeState())
+    val orientation: StateFlow<CameraAttitudeState> = _orientation.asStateFlow()
+
+    @Volatile
+    private var lastBaroUiEmitMs = 0L
+
     // Rolling 90-second pose & location ring buffer (~15-18 Hz) for exact shutter-time lookup
     private val poseHistoryLock = Any()
     private val poseHistory = ArrayDeque<PoseSnapshot>(1800)
 
     private val orientationTracker = CameraOrientationTracker(context) { attitude, ts ->
-        _telemetry.update { cur ->
-            val snap = PoseSnapshot(
-                timestampMs = ts,
-                azimuthDeg = attitude.azimuthDeg,
-                pitchDeg = attitude.pitchDeg,
-                rollDeg = attitude.rollDeg,
-                directionLabel = attitude.directionLabel,
-                orientationValid = true,
-                latitude = cur.latitude,
-                longitude = cur.longitude,
-                fusedAltM = cur.fusedAltM,
-                rawGnssMslM = cur.rawGnssMslM,
-                ellipsoidAltM = cur.ellipsoidAltM,
-                hAccuracyM = cur.hAccuracyM,
-                vAccuracyM = cur.vAccuracyM,
-                hasGnssFix = cur.hasGnssFix
-            )
-            synchronized(poseHistoryLock) {
-                while (poseHistory.size >= 1800) {
-                    poseHistory.removeFirst()
-                }
-                poseHistory.addLast(snap)
+        val cur = _telemetry.value
+        val snap = PoseSnapshot(
+            timestampMs = ts,
+            azimuthDeg = attitude.azimuthDeg,
+            pitchDeg = attitude.pitchDeg,
+            rollDeg = attitude.rollDeg,
+            directionLabel = attitude.directionLabel,
+            orientationValid = true,
+            latitude = cur.latitude,
+            longitude = cur.longitude,
+            fusedAltM = cur.fusedAltM,
+            rawGnssMslM = cur.rawGnssMslM,
+            ellipsoidAltM = cur.ellipsoidAltM,
+            hAccuracyM = cur.hAccuracyM,
+            vAccuracyM = cur.vAccuracyM,
+            hasGnssFix = cur.hasGnssFix
+        )
+        synchronized(poseHistoryLock) {
+            while (poseHistory.size >= 1800) {
+                poseHistory.removeFirst()
             }
-            cur.copy(
-                cameraAzimuthDeg = attitude.azimuthDeg,
-                cameraPitchDeg = attitude.pitchDeg,
-                cameraRollDeg = attitude.rollDeg,
-                cameraDirectionLabel = attitude.directionLabel,
-                cameraOrientationValid = true
-            )
+            poseHistory.addLast(snap)
         }
+        _orientation.value = CameraAttitudeState(
+            azimuthDeg = attitude.azimuthDeg,
+            pitchDeg = attitude.pitchDeg,
+            rollDeg = attitude.rollDeg,
+            directionLabel = attitude.directionLabel,
+            isValid = true
+        )
     }
 
     private val driftGuard = AccelerometerDriftGuard(context) { isStationary ->
         kalmanFilter.setStationary(isStationary)
         horizontalFilter.setStationary(isStationary)
-        _telemetry.update { it.copy(isStationary = isStationary) }
+        if (_telemetry.value.isStationary != isStationary) {
+            _telemetry.update { it.copy(isStationary = isStationary) }
+        }
     }
 
     private val barometerManager = BarometerManager(context) { pressureHpa, baroAltM, ts ->
@@ -116,16 +125,36 @@ class GnssSurveyManager(private val context: Context) {
         } else {
             _telemetry.value.fusedAltM
         }
-        _telemetry.update { cur ->
-            cur.copy(
-                pressureHpa = pressureHpa,
-                baroAltM = baroAltM,
-                baroAvailable = true,
-                fusedAltM = if (kalmanFilter.isInitialized) fused else cur.fusedAltM,
-                baroBiasM = if (kalmanFilter.isInitialized) kalmanFilter.baroBiasM else 0.0,
-                fusedVUncertaintyM = if (kalmanFilter.isInitialized) kalmanFilter.elevationStdM else cur.fusedVUncertaintyM
-            )
+        val prev = _telemetry.value
+        val altDelta = if (kalmanFilter.isInitialized) abs(fused - prev.fusedAltM) else 0.0
+        val pressDelta = prev.pressureHpa?.let { abs(pressureHpa - it) } ?: 99.0
+        val shouldEmitUi = (ts - lastBaroUiEmitMs >= 120L) || !prev.baroAvailable || altDelta >= 0.015 || pressDelta >= 0.08
+        if (shouldEmitUi) {
+            lastBaroUiEmitMs = ts
+            _telemetry.update { cur ->
+                cur.copy(
+                    pressureHpa = pressureHpa,
+                    baroAltM = baroAltM,
+                    baroAvailable = true,
+                    fusedAltM = if (kalmanFilter.isInitialized) fused else cur.fusedAltM,
+                    baroBiasM = if (kalmanFilter.isInitialized) kalmanFilter.baroBiasM else 0.0,
+                    fusedVUncertaintyM = if (kalmanFilter.isInitialized) kalmanFilter.elevationStdM else cur.fusedVUncertaintyM
+                )
+            }
         }
+    }
+
+    /** Returns an atomic snapshot merging latest GNSS/Baro telemetry with latest 3D camera attitude. */
+    fun snapshotTelemetry(): LiveTelemetry {
+        val t = _telemetry.value
+        val o = _orientation.value
+        return t.copy(
+            cameraAzimuthDeg = o.azimuthDeg,
+            cameraPitchDeg = o.pitchDeg,
+            cameraRollDeg = o.rollDeg,
+            cameraDirectionLabel = o.directionLabel,
+            cameraOrientationValid = o.isValid
+        )
     }
 
     @Volatile

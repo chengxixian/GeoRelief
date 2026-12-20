@@ -1,5 +1,7 @@
 package com.georelief.survey.domain.model
 
+import androidx.compose.runtime.Immutable
+
 enum class FixQuality(val code: Int, val label: String) {
     INVALID(0, "无定位"),
     GNSS_SINGLE(1, "单点 GNSS"),
@@ -19,6 +21,7 @@ enum class FixQuality(val code: Int, val label: String) {
     }
 }
 
+@Immutable
 data class ConstellationStats(
     val totalVisible: Int = 0,
     val usedInFix: Int = 0,
@@ -32,6 +35,20 @@ data class ConstellationStats(
     val hasDualFrequency: Boolean = false
 )
 
+/**
+ * Isolated high-frequency 3D camera attitude state so compass / horizon HUD updates
+ * never trigger recomposition of GNSS, map, 3D, or list screens.
+ */
+@Immutable
+data class CameraAttitudeState(
+    val azimuthDeg: Double = 0.0,
+    val pitchDeg: Double = 0.0,
+    val rollDeg: Double = 0.0,
+    val directionLabel: String = "--",
+    val isValid: Boolean = false
+)
+
+@Immutable
 data class LiveTelemetry(
     val latitude: Double = 0.0,
     val longitude: Double = 0.0,
@@ -64,6 +81,7 @@ data class LiveTelemetry(
     val cameraOrientationValid: Boolean = false
 )
 
+@Immutable
 data class SurveySession(
     val id: Long = 0L,
     val name: String,
@@ -77,6 +95,7 @@ data class SurveySession(
     val photoCount: Int = 0
 )
 
+@Immutable
 data class SurveyPhoto(
     val id: Long = 0L,
     val sessionId: Long,
@@ -103,6 +122,7 @@ data class SurveyPhoto(
     val vAccuracyM: Float = 999f
 )
 
+@Immutable
 data class SurveyPoint(
     val id: Long = 0L,
     val sessionId: Long,
@@ -141,6 +161,7 @@ enum class ColorPalette(val label: String, val seedColorHex: Long) {
     TWILIGHT_VIOLET("暮山紫", 0xFF6B4FA2)
 }
 
+@Immutable
 data class SurveySettings(
     val minDistanceM: Double = 1.5,
     val minElevDeltaM: Double = 0.25,
@@ -153,6 +174,7 @@ data class SurveySettings(
     val colorPalette: ColorPalette = ColorPalette.MONET
 )
 
+@Immutable
 data class StaticAverageProgress(
     val isRunning: Boolean = false,
     val elapsedSec: Int = 0,
@@ -168,6 +190,7 @@ data class StaticAverageProgress(
 /**
  * State of satellite + barometer absolute MSL altitude calibration before and during surveying.
  */
+@Immutable
 data class AltitudeCalibrationState(
     val isCalibrating: Boolean = false,
     val waitingForFix: Boolean = false,
@@ -198,6 +221,7 @@ enum class SurfacePatchType(val label: String) {
     }
 }
 
+@Immutable
 data class SurfaceVertex2D(
     val eastM: Double,
     val northM: Double
@@ -207,6 +231,7 @@ data class SurfaceVertex2D(
  * A user-defined flat plane (z = c) or sloped plane (z = a*E + b*N + c)
  * fitted from 3 or more measured/selected survey points.
  */
+@Immutable
 data class SurfacePatch(
     val id: Long = 0L,
     val sessionId: Long,
@@ -231,6 +256,7 @@ data class SurfacePatch(
  * Interactive state when the user is measuring 3+ points in the field
  * to generate a flat area or a sloped surface.
  */
+@Immutable
 data class SurfaceMeasureState(
     val isActive: Boolean = false,
     val type: SurfacePatchType = SurfacePatchType.FLAT,

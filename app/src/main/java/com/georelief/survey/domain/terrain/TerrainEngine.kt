@@ -1,5 +1,6 @@
 package com.georelief.survey.domain.terrain
 
+import androidx.compose.runtime.Immutable
 import com.georelief.survey.domain.model.SurfacePatch
 import com.georelief.survey.domain.model.SurveyPoint
 import kotlin.math.PI
@@ -13,14 +14,17 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+@Immutable
 data class Point2D(val x: Double, val y: Double)
 
+@Immutable
 data class ContourLine(
     val elevationM: Double,
     val isIndex: Boolean,
     val vertices: List<Point2D>
 )
 
+@Immutable
 data class TerrainStats(
     val pointCount: Int,
     val controlPointCount: Int,
@@ -41,6 +45,7 @@ data class TerrainStats(
  * Regular Digital Elevation Model (DEM) + extracted contours + terrain analytics
  * generated from scattered 3D GNSS + Barometer survey points and optional flat/slope surface patches.
  */
+@Immutable
 data class TerrainModel(
     val originLat: Double,
     val originLon: Double,
