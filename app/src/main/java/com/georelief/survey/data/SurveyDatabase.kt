@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.georelief.survey.domain.model.FixQuality
+import com.georelief.survey.domain.model.SlamCapture
 import com.georelief.survey.domain.model.SurfacePatch
 import com.georelief.survey.domain.model.SurfacePatchType
 import com.georelief.survey.domain.model.SurfaceVertex2D
@@ -70,6 +71,7 @@ class SurveyDatabase(context: Context) :
         db.execSQL("CREATE INDEX idx_points_session ON survey_points(session_id, timestamp_ms)")
         createSurfacePatchesTable(db)
         createSurveyPhotosTable(db)
+        createSlamCapturesTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -79,6 +81,37 @@ class SurveyDatabase(context: Context) :
         if (oldVersion < 3) {
             createSurveyPhotosTable(db)
         }
+        if (oldVersion < 4) {
+            createSlamCapturesTable(db)
+        }
+    }
+
+    private fun createSlamCapturesTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS slam_captures (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL REFERENCES survey_sessions(id) ON DELETE CASCADE,
+                capture_number INTEGER NOT NULL,
+                capture_code TEXT NOT NULL,
+                directory_name TEXT NOT NULL,
+                directory_path TEXT NOT NULL,
+                video_file_name TEXT NOT NULL,
+                telemetry_file_name TEXT NOT NULL,
+                intrinsics_file_name TEXT NOT NULL,
+                started_at_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                fps INTEGER NOT NULL,
+                telemetry_sample_count INTEGER NOT NULL,
+                has_gnss_anchor INTEGER NOT NULL DEFAULT 0,
+                video_size_bytes INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_slam_session ON slam_captures(session_id, capture_number)")
     }
 
     private fun createSurfacePatchesTable(db: SQLiteDatabase) {
@@ -179,6 +212,7 @@ class SurveyDatabase(context: Context) :
         writableDatabase.delete("survey_sessions", "id = ?", arrayOf(sessionId.toString()))
         runCatching {
             File(appContext.filesDir, "survey_photos/session_$sessionId").deleteRecursively()
+            File(appContext.filesDir, "survey_slam/session_$sessionId").deleteRecursively()
         }
     }
 
@@ -374,13 +408,86 @@ class SurveyDatabase(context: Context) :
         runCatching { File(photo.filePath).delete() }
     }
 
+    fun insertSlamCapture(capture: SlamCapture): Long {
+        val cv = ContentValues().apply {
+            put("session_id", capture.sessionId)
+            put("capture_number", capture.captureNumber)
+            put("capture_code", capture.captureCode)
+            put("directory_name", capture.directoryName)
+            put("directory_path", capture.directoryPath)
+            put("video_file_name", capture.videoFileName)
+            put("telemetry_file_name", capture.telemetryFileName)
+            put("intrinsics_file_name", capture.intrinsicsFileName)
+            put("started_at_ms", capture.startedAtMs)
+            put("duration_ms", capture.durationMs)
+            put("width", capture.width)
+            put("height", capture.height)
+            put("fps", capture.fps)
+            put("telemetry_sample_count", capture.telemetrySampleCount)
+            put("has_gnss_anchor", if (capture.hasGnssAnchor) 1 else 0)
+            put("video_size_bytes", capture.videoSizeBytes)
+            put("note", capture.note)
+        }
+        val db = writableDatabase
+        val id = db.insertOrThrow("slam_captures", null, cv)
+        val sesCv = ContentValues().apply { put("updated_at_ms", capture.startedAtMs + capture.durationMs) }
+        db.update("survey_sessions", sesCv, "id = ?", arrayOf(capture.sessionId.toString()))
+        return id
+    }
+
+    fun getSlamCapturesForSession(sessionId: Long): List<SlamCapture> {
+        val list = mutableListOf<SlamCapture>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, session_id, capture_number, capture_code, directory_name, directory_path,
+                   video_file_name, telemetry_file_name, intrinsics_file_name, started_at_ms,
+                   duration_ms, width, height, fps, telemetry_sample_count, has_gnss_anchor,
+                   video_size_bytes, note
+            FROM slam_captures
+            WHERE session_id = ?
+            ORDER BY capture_number ASC, id ASC
+            """.trimIndent(),
+            arrayOf(sessionId.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list += SlamCapture(
+                    id = c.getLong(0),
+                    sessionId = c.getLong(1),
+                    captureNumber = c.getInt(2),
+                    captureCode = c.getString(3),
+                    directoryName = c.getString(4),
+                    directoryPath = c.getString(5),
+                    videoFileName = c.getString(6),
+                    telemetryFileName = c.getString(7),
+                    intrinsicsFileName = c.getString(8),
+                    startedAtMs = c.getLong(9),
+                    durationMs = c.getLong(10),
+                    width = c.getInt(11),
+                    height = c.getInt(12),
+                    fps = c.getInt(13),
+                    telemetrySampleCount = c.getInt(14),
+                    hasGnssAnchor = c.getInt(15) != 0,
+                    videoSizeBytes = c.getLong(16),
+                    note = c.getString(17) ?: ""
+                )
+            }
+        }
+        return list
+    }
+
+    fun deleteSlamCapture(capture: SlamCapture) {
+        writableDatabase.delete("slam_captures", "id = ?", arrayOf(capture.id.toString()))
+        runCatching { File(capture.directoryPath).deleteRecursively() }
+    }
+
     fun getAllSessions(): List<SurveySession> {
         val list = mutableListOf<SurveySession>()
         val sql = """
             SELECT s.id, s.name, s.created_at_ms, s.updated_at_ms, s.origin_lat, s.origin_lon,
                    s.is_simulated, s.notes,
                    (SELECT COUNT(*) FROM survey_points p WHERE p.session_id = s.id) AS pt_count,
-                   (SELECT COUNT(*) FROM survey_photos ph WHERE ph.session_id = s.id) AS ph_count
+                   (SELECT COUNT(*) FROM survey_photos ph WHERE ph.session_id = s.id) AS ph_count,
+                   (SELECT COUNT(*) FROM slam_captures sc WHERE sc.session_id = s.id) AS slam_count
             FROM survey_sessions s
             ORDER BY s.updated_at_ms DESC
         """.trimIndent()
@@ -396,7 +503,8 @@ class SurveyDatabase(context: Context) :
                     isSimulated = c.getInt(6) != 0,
                     notes = c.getString(7) ?: "",
                     pointCount = c.getInt(8),
-                    photoCount = c.getInt(9)
+                    photoCount = c.getInt(9),
+                    slamCount = c.getInt(10)
                 )
             }
         }
@@ -471,6 +579,6 @@ class SurveyDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "georelief_survey.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
     }
 }

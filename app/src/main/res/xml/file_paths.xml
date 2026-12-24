@@ -4,4 +4,5 @@
     <cache-path name="camera_temp" path="camera_temp/" />
     <files-path name="exports_files" path="exports/" />
     <files-path name="survey_photos" path="survey_photos/" />
+    <files-path name="survey_slam" path="survey_slam/" />
 </paths>

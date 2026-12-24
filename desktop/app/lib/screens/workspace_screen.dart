@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import 'package:flutter/material.dart';
+import '../services/windows_native_bridge.dart';
+import '../state/app_controller.dart';
+import '../theme/georelief_theme.dart';
+import '../widgets/point_cloud_viewport.dart';
+
+class WorkspaceScreen extends StatefulWidget {
+  final AppController controller;
+  final VoidCallback onOpen3DTab;
+  final VoidCallback onOpenExportTab;
+
+  const WorkspaceScreen({
+    super.key,
+    required this.controller,
+    required this.onOpen3DTab,
+    required this.onOpenExportTab,
+  });
+
+  @override
+  State<WorkspaceScreen> createState() => _WorkspaceScreenState();
+}
+
+class _WorkspaceScreenState extends State<WorkspaceScreen> {
+  final TextEditingController _pathCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _pathCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickFile() async {
+    final path = await WindowsNativeBridge.pickSurveyOrVideoFile(
+      title: '选择 GeoRelief 测区 ZIP 或手持扫描视频',
+    );
+    if (path != null) {
+      _pathCtrl.text = path;
+      await widget.controller.inspectPath(path);
+    }
+  }
+
+  Future<void> _pickFolder() async {
+    final dir = await WindowsNativeBridge.pickDirectory(
+      title: '选择图像序列文件夹或已解压的 GeoRelief SLAM 目录',
+    );
+    if (dir != null) {
+      _pathCtrl.text = dir;
+      await widget.controller.inspectPath(dir);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final cs = Theme.of(context).colorScheme;
+    final cfg = c.jobConfig;
+    final info = c.inspectedInput;
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Left scrollable control & configuration column
+        SizedBox(
+          width: 440,
+          child: ListView(
+            padding: const EdgeInsets.only(right: 16, bottom: 20),
+            children: [
+              // Hero Import Card
+              Card(
+                color: cs.primaryContainer.withValues(alpha: 0.42),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(28),
+                  side: BorderSide(color: cs.primary.withValues(alpha: 0.25)),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.folder_zip_rounded, color: cs.primary, size: 22),
+                          const SizedBox(width: 8),
+                          Text(
+                            '导入手机端测绘数据包',
+                            style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        '支持 GeoRelief 导出的测区 ZIP（含 SLAM 视频、GNSS/气压遥测、镜头内参）或任意手持 MP4/MOV 视频与图片序列。',
+                        style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12, height: 1.4),
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton.icon(
+                              onPressed: c.isRunning ? null : _pickFile,
+                              icon: const Icon(Icons.upload_file_rounded, size: 18),
+                              label: const Text('选择 ZIP / 视频'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            onPressed: c.isRunning ? null : _pickFolder,
+                            icon: const Icon(Icons.folder_open_rounded, size: 18),
+                            label: const Text('文件夹'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _pathCtrl,
+                              enabled: !c.isRunning,
+                              style: const TextStyle(fontSize: 12),
+                              decoration: const InputDecoration(
+                                hintText: '或直接粘贴本地路径后点击解析...',
+                                isDense: true,
+                              ),
+                              onSubmitted: (v) {
+                                if (v.trim().isNotEmpty) c.inspectPath(v.trim());
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          IconButton.filledTonal(
+                            onPressed: c.isRunning
+                                ? null
+                                : () {
+                                    if (_pathCtrl.text.trim().isNotEmpty) {
+                                      c.inspectPath(_pathCtrl.text.trim());
+                                    }
+                                  },
+                            icon: const Icon(Icons.search_rounded, size: 18),
+                            tooltip: '解析路径',
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+
+              // Parsed Input Metadata Card
+              if (info != null) ...[
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(18),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                info.sessionName,
+                                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            Chip(
+                              label: Text(
+                                info.hasGnssAnchor ? 'GNSS 地理锚定' : '纯视觉模式',
+                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                              ),
+                              backgroundColor: info.hasGnssAnchor ? cs.primaryContainer : cs.secondaryContainer,
+                              visualDensity: VisualDensity.compact,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            if (info.videoWidth > 0)
+                              _pill(cs, '${info.videoWidth}×${info.videoHeight} @ ${info.videoFps.toStringAsFixed(0)}fps'),
+                            if (info.videoFrameCount > 0) _pill(cs, '${info.videoFrameCount} 原始帧'),
+                            if (info.telemetryCount > 0) _pill(cs, '${info.telemetryCount} 条同步遥测'),
+                            if (info.pointCount > 0) _pill(cs, '${info.pointCount} 测绘点'),
+                            if (info.photoCount > 0) _pill(cs, '${info.photoCount} 定向图'),
+                          ],
+                        ),
+                        if (info.slamCaptures.length > 1) ...[
+                          const SizedBox(height: 12),
+                          DropdownButtonFormField<String>(
+                            initialValue: c.selectedSlamCapture,
+                            decoration: const InputDecoration(labelText: '选择测区内的 SLAM 扫描片段', isDense: true),
+                            items: info.slamCaptures
+                                .map((sc) => DropdownMenuItem(
+                                      value: sc.dirName,
+                                      child: Text(
+                                        '${sc.captureCode} (${sc.width}×${sc.height} · ${(sc.durationMs / 1000).toStringAsFixed(1)}s)',
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                    ))
+                                .toList(),
+                            onChanged: c.isRunning
+                                ? null
+                                : (v) {
+                                    if (v != null) c.inspectPath(info.sourcePath, slamCaptureName: v);
+                                  },
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
+
+              // KV-SLAM Parameters Card
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(18),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'KV-SLAM 重建配置',
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(height: 12),
+                      Text('计算设备（可自由切换 GPU / CPU）', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
+                      const SizedBox(height: 6),
+                      SegmentedButton<String>(
+                        segments: [
+                          const ButtonSegment(
+                            value: 'auto',
+                            icon: Icon(Icons.auto_mode_rounded, size: 16),
+                            label: Text('自动'),
+                          ),
+                          ButtonSegment(
+                            value: 'cuda',
+                            icon: const Icon(Icons.memory_rounded, size: 16),
+                            label: const Text('GPU'),
+                            enabled: c.cudaAvailable,
+                          ),
+                          const ButtonSegment(
+                            value: 'cpu',
+                            icon: Icon(Icons.developer_board_rounded, size: 16),
+                            label: Text('CPU'),
+                          ),
+                        ],
+                        selected: {cfg.device},
+                        onSelectionChanged: c.isRunning ? null : (s) => c.setComputeDevice(s.first),
+                      ),
+                      const SizedBox(height: 5),
+                      Text(
+                        c.effectiveDeviceSummary,
+                        style: TextStyle(color: cs.primary, fontSize: 11, fontWeight: FontWeight.w500),
+                      ),
+                      const SizedBox(height: 14),
+                      Text('几何基础模型（默认 Apache-2.0 兼容 GPL v3）', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
+                      const SizedBox(height: 6),
+                      SegmentedButton<String>(
+                        segments: const [
+                          ButtonSegment(value: 'da3-small', label: Text('DA3-Small')),
+                          ButtonSegment(value: 'da3-base', label: Text('DA3-Base')),
+                          ButtonSegment(value: 'pi3x', label: Text('π³X (NC)')),
+                        ],
+                        selected: {cfg.backbone},
+                        onSelectionChanged: c.isRunning
+                            ? null
+                            : (s) {
+                                final chosen = s.first;
+                                if (chosen == 'pi3x' && !cfg.allowNoncommercial) {
+                                  _confirmPi3XNonCommercial(context, c);
+                                } else {
+                                  cfg.backbone = chosen;
+                                  c.notifyConfigChanged();
+                                }
+                              },
+                      ),
+                      const SizedBox(height: 14),
+                      Text('输入像素预算（论文 10.1 节精度-速度档位）', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
+                      const SizedBox(height: 6),
+                      SegmentedButton<int>(
+                        segments: const [
+                          ButtonSegment(value: 224, label: Text('224² 极速')),
+                          ButtonSegment(value: 308, label: Text('308² 推荐')),
+                          ButtonSegment(value: 512, label: Text('512² 高精')),
+                        ],
+                        selected: {cfg.pixelBudget},
+                        onSelectionChanged: c.isRunning
+                            ? null
+                            : (s) {
+                                cfg.pixelBudget = s.first;
+                                c.notifyConfigChanged();
+                              },
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Text('视频抽帧率', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
+                          Expanded(
+                            child: Slider(
+                              value: cfg.targetFps,
+                              min: 2,
+                              max: 30,
+                              divisions: 14,
+                              label: '${cfg.targetFps.toStringAsFixed(0)} FPS',
+                              onChanged: c.isRunning
+                                  ? null
+                                  : (v) {
+                                      cfg.targetFps = v.roundToDouble();
+                                      c.notifyConfigChanged();
+                                    },
+                            ),
+                          ),
+                          Text('${cfg.targetFps.toStringAsFixed(0)} fps',
+                              style: GeoReliefTheme.monoMetric.copyWith(fontSize: 12)),
+                        ],
+                      ),
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('地图复用 (Map Reuse)', style: TextStyle(fontSize: 13)),
+                        subtitle: const Text('重访区域重建 KV Cache 而不增加冗余关键帧', style: TextStyle(fontSize: 11)),
+                        value: cfg.enableMapReuse,
+                        onChanged: c.isRunning
+                            ? null
+                            : (v) {
+                                cfg.enableMapReuse = v;
+                                c.notifyConfigChanged();
+                              },
+                      ),
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('闭环检测与 Sim(3) 全局优化', style: TextStyle(fontSize: 13)),
+                        subtitle: const Text('DINOv2-GeM / SALAD 检索 + 双向几何校验', style: TextStyle(fontSize: 11)),
+                        value: cfg.enableLoopClosure,
+                        onChanged: c.isRunning
+                            ? null
+                            : (v) {
+                                cfg.enableLoopClosure = v;
+                                c.notifyConfigChanged();
+                              },
+                      ),
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('GeoRelief GNSS + 气压地理配准', style: TextStyle(fontSize: 13)),
+                        subtitle: const Text('RANSAC-Umeyama 恢复真实米制 ENU 与海拔正高', style: TextStyle(fontSize: 11)),
+                        value: cfg.enableGeoref,
+                        onChanged: c.isRunning
+                            ? null
+                            : (v) {
+                                cfg.enableGeoref = v;
+                                c.notifyConfigChanged();
+                              },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // Primary CTA
+              SizedBox(
+                height: 54,
+                child: c.isRunning
+                    ? FilledButton.icon(
+                        style: FilledButton.styleFrom(backgroundColor: cs.error, foregroundColor: cs.onError),
+                        onPressed: c.stopReconstruction,
+                        icon: const Icon(Icons.stop_circle_rounded),
+                        label: const Text('停止重建并保存已处理成果'),
+                      )
+                    : FilledButton.icon(
+                        onPressed: info == null ? null : c.startReconstruction,
+                        icon: const Icon(Icons.play_arrow_rounded, size: 22),
+                        label: const Text('一键启动 KV-SLAM 三维重建'),
+                      ),
+              ),
+            ],
+          ),
+        ),
+
+        // Right live telemetry & 3D preview stage
+        Expanded(
+          child: Column(
+            children: [
+              // Live Telemetry Metrics Row
+              Row(
+                children: [
+                  Expanded(child: _kpiCard(cs, '处理帧率', '${c.progress.fps.toStringAsFixed(1)} FPS', Icons.speed_rounded)),
+                  const SizedBox(width: 10),
+                  Expanded(child: _kpiCard(cs, '关键帧 / 缓存', '${c.progress.keyframeCount} / ${c.progress.activeCacheSize}', Icons.layers_rounded)),
+                  const SizedBox(width: 10),
+                  Expanded(child: _kpiCard(cs, '地图复用 / 闭环', '${c.progress.mapReuseCount} / ${c.progress.loopClosureCount}', Icons.loop_rounded)),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _kpiCard(
+                      cs,
+                      (c.progress.computeDevice == 'CPU' || (!c.isRunning && c.effectiveUsesCpu))
+                          ? '计算设备'
+                          : '显存占用',
+                      (c.progress.computeDevice == 'CPU' || (!c.isRunning && c.effectiveUsesCpu))
+                          ? 'CPU 模式'
+                          : '${c.progress.vramMb.toStringAsFixed(0)} MB',
+                      (c.progress.computeDevice == 'CPU' || (!c.isRunning && c.effectiveUsesCpu))
+                          ? Icons.developer_board_rounded
+                          : Icons.memory_rounded,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+
+              // Progress Strip
+              Card(
+                color: cs.surfaceContainerLow,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: c.isRunning ? cs.primaryContainer : cs.secondaryContainer,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              c.progress.trackingStatus,
+                              style: GeoReliefTheme.monoMetric.copyWith(
+                                fontSize: 11,
+                                color: c.isRunning ? cs.onPrimaryContainer : cs.onSecondaryContainer,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              c.progress.message.isEmpty ? '就绪：请选择手机端 GeoRelief ZIP 或手持视频' : c.progress.message,
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (c.lastSummary != null) ...[
+                            TextButton.icon(
+                              onPressed: widget.onOpen3DTab,
+                              icon: const Icon(Icons.open_in_full_rounded, size: 16),
+                              label: const Text('全屏 3D'),
+                            ),
+                            const SizedBox(width: 4),
+                            FilledButton.tonalIcon(
+                              onPressed: widget.onOpenExportTab,
+                              icon: const Icon(Icons.download_rounded, size: 16),
+                              label: const Text('导出成果'),
+                            ),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      LinearProgressIndicator(
+                        value: c.isRunning
+                            ? (c.progress.totalFrames > 0 ? c.progress.fraction : null)
+                            : (c.lastSummary != null ? 1.0 : 0.0),
+                        borderRadius: BorderRadius.circular(8),
+                        minHeight: 6,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // Live 3D Viewport
+              Expanded(
+                child: PointCloudViewport(cloud: c.pointCloud),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _confirmPi3XNonCommercial(BuildContext context, AppController c) async {
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('第三方非商用模型协议确认 (CC BY-NC 4.0)'),
+        content: const Text(
+          'GeoRelief Desktop 本体代码遵循 GNU GPL v3.0 开源协议，默认内置的 Depth Anything 3 (Small/Base) 权重为 Apache-2.0（允许商用）。\n\n'
+          '你选择的 π³X (yyfz233/Pi3X) 为 KV-SLAM 论文原版权重，其上游协议为 CC BY-NC 4.0（严禁商业用途），不随本软件分发。\n\n'
+          '请确认你仅在个人学习、科研或非商业场景下自行从 HuggingFace 下载并使用该权重。',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('我已知晓并仅用于非商用')),
+        ],
+      ),
+    );
+    if (accepted == true) {
+      c.jobConfig.allowNoncommercial = true;
+      c.jobConfig.backbone = 'pi3x';
+      c.notifyConfigChanged();
+    }
+  }
+
+  Widget _pill(ColorScheme cs, String text) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Text(text, style: GeoReliefTheme.monoMetric.copyWith(fontSize: 11, fontWeight: FontWeight.w500)),
+      );
+
+  Widget _kpiCard(ColorScheme cs, String label, String value, IconData icon) => Card(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          child: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: cs.primaryContainer.withValues(alpha: 0.7),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Icon(icon, size: 18, color: cs.onPrimaryContainer),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(label, style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
+                    Text(
+                      value,
+                      style: GeoReliefTheme.monoMetric.copyWith(fontSize: 15, color: cs.onSurface),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+}

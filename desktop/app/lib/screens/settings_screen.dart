@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import 'package:flutter/material.dart';
+import '../state/app_controller.dart';
+import '../theme/georelief_theme.dart';
+
+class SettingsScreen extends StatelessWidget {
+  final AppController controller;
+
+  const SettingsScreen({super.key, required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = controller;
+    final cs = Theme.of(context).colorScheme;
+    final sys = c.systemInfo;
+
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 24),
+      children: [
+        // Appearance & M3E Palette Card (synced with GeoRelief Android Theme.kt)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(22),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '外观与 Material 3 Expressive 配色',
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '与手机端 GeoRelief 共用四套自然地貌主题色板，实时切换零卡顿。',
+                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12),
+                ),
+                const SizedBox(height: 16),
+                SegmentedButton<GeoThemeMode>(
+                  segments: GeoThemeMode.values
+                      .map((m) => ButtonSegment(value: m, label: Text(m.label)))
+                      .toList(),
+                  selected: {c.themeMode},
+                  onSelectionChanged: (s) => c.setThemeMode(s.first),
+                ),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  children: GeoPalette.values.map((pal) {
+                    final active = c.palette == pal;
+                    return InkWell(
+                      borderRadius: BorderRadius.circular(20),
+                      onTap: () => c.setPalette(pal),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 220),
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: active ? cs.primaryContainer : cs.surfaceContainer,
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: active ? cs.primary : cs.outlineVariant.withValues(alpha: 0.3),
+                            width: active ? 2 : 1,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 22,
+                              height: 22,
+                              decoration: BoxDecoration(
+                                color: pal.seedColor,
+                                shape: BoxShape.circle,
+                                border: Border.all(color: Colors.white.withValues(alpha: 0.6), width: 2),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Text(
+                              pal.label,
+                              style: TextStyle(
+                                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                                color: active ? cs.onPrimaryContainer : cs.onSurface,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        // System & GPU Diagnostics Card
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(22),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      '计算引擎与硬件诊断',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    const Spacer(),
+                    OutlinedButton.icon(
+                      onPressed: c.refreshSystemAndModels,
+                      icon: const Icon(Icons.refresh_rounded, size: 16),
+                      label: const Text('刷新诊断'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Text('默认计算设备（与工作台实时同步）', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
+                const SizedBox(height: 8),
+                SegmentedButton<String>(
+                  segments: [
+                    const ButtonSegment(
+                      value: 'auto',
+                      icon: Icon(Icons.auto_mode_rounded, size: 16),
+                      label: Text('自动优选'),
+                    ),
+                    ButtonSegment(
+                      value: 'cuda',
+                      icon: const Icon(Icons.memory_rounded, size: 16),
+                      label: const Text('GPU (CUDA)'),
+                      enabled: c.cudaAvailable,
+                    ),
+                    const ButtonSegment(
+                      value: 'cpu',
+                      icon: Icon(Icons.developer_board_rounded, size: 16),
+                      label: Text('纯 CPU'),
+                    ),
+                  ],
+                  selected: {c.jobConfig.device},
+                  onSelectionChanged: c.isRunning ? null : (s) => c.setComputeDevice(s.first),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  c.effectiveDeviceSummary,
+                  style: TextStyle(color: cs.primary, fontSize: 12, fontWeight: FontWeight.w500),
+                ),
+                const SizedBox(height: 14),
+                _diagRow('当前计算策略', switch (c.jobConfig.device) {
+                  'cuda' => '强制 GPU (CUDA)',
+                  'cpu' => '强制 CPU',
+                  _ => c.cudaAvailable ? '自动（当前使用 GPU CUDA）' : '自动（当前使用 CPU）',
+                }),
+                _diagRow('GPU 设备', sys?.gpuName ?? c.engine.detectedGpuName),
+                _diagRow('CUDA 状态', (sys?.cudaAvailable ?? false) ? '可用 (VRAM ${sys!.vramTotalGb} GB)' : '不可用'),
+                _diagRow('CPU 核心数', sys != null ? '${sys.cpuCores} 核 (${sys.cpuName})' : '-'),
+                _diagRow('PyTorch 版本', sys?.torchVersion.isNotEmpty == true ? sys!.torchVersion : '未检测到'),
+                _diagRow('Depth Anything 3', (sys?.da3Installed ?? false) ? '已就绪 (Apache-2.0)' : '未安装'),
+                _diagRow('Open3D 后处理', (sys?.open3dInstalled ?? false) ? '已就绪' : '未安装'),
+                _diagRow('模型缓存目录', sys?.modelsDir ?? '-'),
+                _diagRow('Python 运行时', c.engine.resolvedPython ?? '-'),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        // GPL v3 Open-Source License & Paper Attribution
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(22),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.gavel_rounded, color: cs.primary, size: 20),
+                    const SizedBox(width: 8),
+                    Text(
+                      '开源协议与学术致谢 (GNU GPL v3.0)',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '• 本软件（GeoRelief Android + GeoRelief Desktop Flutter 客户端 + KV-SLAM 融合引擎）遵循 GNU General Public License v3.0 (GPL-3.0) 开源发布。\n'
+                  '• 核心算法参考论文：Zhang, Cheng, Taher, Davison (Imperial College London), "KV-SLAM: Real-Time SLAM via Flexible KV Caching" (arXiv:2612.00050, 2026)。\n'
+                  '• 默认几何模型权重采用 ByteDance Seed 开源的 Depth Anything 3 (DA3-Small / DA3-Base, Apache-2.0)，与 GPL v3 完全兼容。\n'
+                  '• 可选高精度模型 π³X (yyfz233/Pi3X) 权重遵循 CC BY-NC 4.0 非商用协议，不随本安装包分发，仅在用户确认协议后自行下载使用。',
+                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12.5, height: 1.55),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _diagRow(String k, String v) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5),
+        child: Row(
+          children: [
+            SizedBox(width: 150, child: Text(k, style: const TextStyle(fontSize: 12.5))),
+            Expanded(
+              child: SelectableText(
+                v,
+                style: GeoReliefTheme.monoMetric.copyWith(fontSize: 12, fontWeight: FontWeight.w500),
+              ),
+            ),
+          ],
+        ),
+      );
+}

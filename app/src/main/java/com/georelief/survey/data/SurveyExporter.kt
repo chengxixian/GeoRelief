@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.georelief.survey.domain.fusion.OrientationMath
 import com.georelief.survey.domain.geo.GeoProjection
+import com.georelief.survey.domain.model.SlamCapture
 import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
@@ -46,9 +47,14 @@ object SurveyExporter {
 
     fun writeBundle(
         output: java.io.OutputStream, directory: File, session: SurveySession,
-        points: List<SurveyPoint>, terrain: TerrainModel?, photos: List<SurveyPhoto>
+        points: List<SurveyPoint>, terrain: TerrainModel?, photos: List<SurveyPhoto>,
+        slamCaptures: List<SlamCapture> = emptyList()
     ) {
-        require(points.all { it.sessionId == session.id } && photos.all { it.sessionId == session.id })
+        require(
+            points.all { it.sessionId == session.id } &&
+                photos.all { it.sessionId == session.id } &&
+                slamCaptures.all { it.sessionId == session.id }
+        )
         val files = photos.map { photo ->
             val file = File(directory, photo.fileName)
             require(file.canonicalFile.parentFile == directory.canonicalFile &&
@@ -56,21 +62,58 @@ object SurveyExporter {
                 file.isFile && file.length() > 0) { "照片缺失或无效 ${photo.photoCode}" }
             file
         }
+        val slamEntries = mutableListOf<Pair<String, File>>()
+        for (sc in slamCaptures) {
+            val dir = File(sc.directoryPath)
+            require(dir.isDirectory) { "SLAM 扫描目录缺失 ${sc.captureCode}" }
+            val video = File(dir, sc.videoFileName)
+            require(video.isFile && video.length() > 0) { "SLAM 视频缺失 ${sc.captureCode}" }
+            slamEntries += "slam/${sc.directoryName}/${sc.videoFileName}" to video
+            for (metaName in listOf(sc.telemetryFileName, sc.intrinsicsFileName, SlamCaptureWriter.MANIFEST_FILE_NAME)) {
+                val metaFile = File(dir, metaName)
+                if (metaFile.isFile) {
+                    slamEntries += "slam/${sc.directoryName}/$metaName" to metaFile
+                }
+            }
+        }
         val formats = ExportFormat.entries.filterNot {
             (terrain == null && it in listOf(ExportFormat.ESRI_ASC, ExportFormat.OBJ_3D)) ||
                 (points.isEmpty() && it == ExportFormat.XYZ)
         }
-        writeArchive(output, files, formats) { exportContent(it, session, points, terrain, photos) }
+        val slamSummaryCsv = if (slamCaptures.isNotEmpty()) buildSlamCapturesCsv(slamCaptures) else null
+        writeArchiveWithSlam(
+            output = output,
+            files = files,
+            formats = formats,
+            slamEntries = slamEntries,
+            slamSummaryCsv = slamSummaryCsv
+        ) { exportContent(it, session, points, terrain, photos) }
     }
 
     internal fun writeArchive(
         output: java.io.OutputStream, files: List<File>, formats: List<ExportFormat>,
         content: (ExportFormat) -> String
     ) {
+        writeArchiveWithSlam(output, files, formats, emptyList(), null, content)
+    }
+
+    internal fun writeArchiveWithSlam(
+        output: java.io.OutputStream,
+        files: List<File>,
+        formats: List<ExportFormat>,
+        slamEntries: List<Pair<String, File>>,
+        slamSummaryCsv: String?,
+        content: (ExportFormat) -> String
+    ) {
         java.util.zip.ZipOutputStream(output.buffered()).use { zip ->
             for (format in formats) {
                 zip.putNextEntry(java.util.zip.ZipEntry("survey.${format.ext}"))
-                zip.write(content(format).toByteArray())
+                zip.write(content(format).toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+            }
+            if (slamSummaryCsv != null) {
+                zip.putNextEntry(java.util.zip.ZipEntry("survey.slam.csv"))
+                zip.write(slamSummaryCsv.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
             }
             zip.setLevel(0)
@@ -79,7 +122,41 @@ object SurveyExporter {
                 file.inputStream().use { it.copyTo(zip) }
                 zip.closeEntry()
             }
+            for ((entryPath, file) in slamEntries) {
+                zip.putNextEntry(java.util.zip.ZipEntry(entryPath))
+                file.inputStream().use { it.copyTo(zip) }
+                zip.closeEntry()
+            }
         }
+    }
+
+    private fun buildSlamCapturesCsv(captures: List<SlamCapture>): String {
+        val sb = StringBuilder()
+        sb.append('\uFEFF')
+        sb.appendLine(
+            "capture_number,capture_code,directory_name,started_iso,duration_ms,width,height,fps," +
+                "telemetry_samples,has_gnss_anchor,video_size_bytes,note"
+        )
+        for (sc in captures) {
+            val iso = isoFormat.format(Date(sc.startedAtMs))
+            sb.appendLine(
+                listOf(
+                    sc.captureNumber,
+                    sc.captureCode,
+                    "\"${sc.directoryName.replace("\"", "\"\"")}\"",
+                    iso,
+                    sc.durationMs,
+                    sc.width,
+                    sc.height,
+                    sc.fps,
+                    sc.telemetrySampleCount,
+                    if (sc.hasGnssAnchor) 1 else 0,
+                    sc.videoSizeBytes,
+                    "\"${sc.note.replace("\"", "\"\"")}\""
+                ).joinToString(",")
+            )
+        }
+        return sb.toString()
     }
 
     fun writeToCacheUri(

@@ -92,7 +92,30 @@ data class SurveySession(
     val isSimulated: Boolean = false,
     val notes: String = "",
     val pointCount: Int = 0,
-    val photoCount: Int = 0
+    val photoCount: Int = 0,
+    val slamCount: Int = 0
+)
+
+@Immutable
+data class SlamCapture(
+    val id: Long = 0L,
+    val sessionId: Long,
+    val captureNumber: Int,
+    val captureCode: String,
+    val directoryName: String,
+    val directoryPath: String,
+    val videoFileName: String = "video.mp4",
+    val telemetryFileName: String = "telemetry.jsonl",
+    val intrinsicsFileName: String = "camera_intrinsics.json",
+    val startedAtMs: Long,
+    val durationMs: Long,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val telemetrySampleCount: Int,
+    val hasGnssAnchor: Boolean,
+    val videoSizeBytes: Long = 0L,
+    val note: String = ""
 )
 
 @Immutable

@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Model catalog, GPL-3.0 license compliance guards, and HuggingFace download manager."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, asdict
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+import torch
+
+from .base import GeometryBackbone
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    id: str
+    display_name: str
+    repo_id: str
+    license: str
+    commercial_ok: bool
+    gpl_bundle_allowed: bool
+    size_mb: int
+    recommended_vram_gb: float
+    speed_tier: str
+    accuracy_tier: str
+    description: str
+
+
+MODEL_CATALOG: Dict[str, ModelSpec] = {
+    "da3-small": ModelSpec(
+        id="da3-small",
+        display_name="Depth Anything 3 Small (极速 / Apache-2.0)",
+        repo_id="depth-anything/DA3-SMALL",
+        license="Apache-2.0",
+        commercial_ok=True,
+        gpl_bundle_allowed=True,
+        size_mb=131,
+        recommended_vram_gb=4.0,
+        speed_tier="极速 (40-85 FPS)",
+        accuracy_tier="良好",
+        description="轻量级 Apache-2.0 几何基础模型，100% 兼容 GPL v3，适合 4-8GB 显存或超大视频快速预览。",
+    ),
+    "da3-base": ModelSpec(
+        id="da3-base",
+        display_name="Depth Anything 3 Base (默认均衡 / Apache-2.0)",
+        repo_id="depth-anything/DA3-BASE",
+        license="Apache-2.0",
+        commercial_ok=True,
+        gpl_bundle_allowed=True,
+        size_mb=516,
+        recommended_vram_gb=6.0,
+        speed_tier="流畅 (25-55 FPS)",
+        accuracy_tier="高",
+        description="默认推荐模型：Apache-2.0 协议与 GPL v3 完全兼容，在 8GB 显存上兼顾高精度与实时重建。",
+    ),
+    "pi3x": ModelSpec(
+        id="pi3x",
+        display_name="π³X (论文原版高精度 / 仅限非商用 CC BY-NC 4.0)",
+        repo_id="yyfz233/Pi3X",
+        license="CC-BY-NC-4.0",
+        commercial_ok=False,
+        gpl_bundle_allowed=False,
+        size_mb=5188,
+        recommended_vram_gb=8.0,
+        speed_tier="标准 (10-35 FPS)",
+        accuracy_tier="极高 (论文 SOTA)",
+        description="KV-SLAM 论文默认模型。权重为 CC BY-NC 4.0（严禁商用），不随安装包分发，需用户确认非商用协议后自行从 HuggingFace 下载。",
+    ),
+}
+
+
+def get_hf_cache_dir() -> Path:
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        return Path(hf_home)
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        return Path(local_app) / "GeoReliefDesktop" / "models"
+    return Path.home() / ".cache" / "georelief_models"
+
+
+def get_local_model_dir(model_id: str) -> Path:
+    return get_hf_cache_dir() / "weights" / model_id
+
+
+def is_model_downloaded(model_id: str) -> bool:
+    d = get_local_model_dir(model_id)
+    return (d / "model.safetensors").is_file() and (d / "config.json").is_file()
+
+
+def get_model_status(model_id: str) -> dict:
+    spec = MODEL_CATALOG[model_id]
+    local_dir = get_local_model_dir(model_id)
+    wt = local_dir / "model.safetensors"
+    downloaded = wt.is_file() and (local_dir / "config.json").is_file()
+    actual_mb = round(wt.stat().st_size / (1024 * 1024), 1) if wt.is_file() else 0.0
+    data = asdict(spec)
+    data["downloaded"] = downloaded
+    data["local_path"] = str(local_dir)
+    data["actual_size_mb"] = actual_mb
+    return data
+
+
+def list_all_models() -> List[dict]:
+    return [get_model_status(mid) for mid in MODEL_CATALOG]
+
+
+def download_model(
+    model_id: str,
+    hf_endpoint: Optional[str] = None,
+    allow_noncommercial: bool = False,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> Path:
+    if model_id not in MODEL_CATALOG:
+        raise ValueError(f"Unknown model id: {model_id}")
+    spec = MODEL_CATALOG[model_id]
+    if not spec.commercial_ok and not allow_noncommercial:
+        raise PermissionError(
+            f"模型 {spec.display_name} 的权重遵循 {spec.license} 非商用协议。"
+            "请先在模型管理中勾选确认非商用用途后再下载。"
+        )
+
+    from huggingface_hub import hf_hub_download
+
+    target_dir = get_local_model_dir(model_id)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    endpoint = hf_endpoint or os.environ.get("HF_ENDPOINT") or None
+
+    files = ["config.json", "model.safetensors"]
+    for idx, fname in enumerate(files):
+        if progress_cb:
+            progress_cb(idx / len(files), f"正在下载 {spec.repo_id}/{fname} ...")
+        hf_hub_download(
+            repo_id=spec.repo_id,
+            filename=fname,
+            local_dir=str(target_dir),
+            endpoint=endpoint,
+        )
+    if progress_cb:
+        progress_cb(1.0, f"{spec.display_name} 下载完成")
+    return target_dir
+
+
+def delete_model(model_id: str) -> bool:
+    import shutil
+
+    target_dir = get_local_model_dir(model_id)
+    if target_dir.exists():
+        shutil.rmtree(target_dir, ignore_errors=True)
+        return True
+    return False
+
+
+def create_backbone(
+    model_id: str,
+    device: Optional[torch.device] = None,
+    dtype_name: str = "bfloat16",
+    hf_endpoint: Optional[str] = None,
+    allow_noncommercial: bool = False,
+) -> GeometryBackbone:
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    if device.type == "cpu":
+        dtype = torch.float32
+    elif dtype_name == "bfloat16" and torch.cuda.is_bf16_supported():
+        dtype = torch.bfloat16
+    elif dtype_name in ("bfloat16", "float16"):
+        dtype = torch.float16
+    else:
+        dtype = torch.float32
+
+    if not is_model_downloaded(model_id):
+        download_model(
+            model_id=model_id,
+            hf_endpoint=hf_endpoint,
+            allow_noncommercial=allow_noncommercial,
+        )
+
+    local_dir = get_local_model_dir(model_id)
+    if model_id in ("da3-small", "da3-base"):
+        from .da3_kv import DA3KVBackbone
+
+        return DA3KVBackbone(model_id=model_id, model_dir=local_dir, device=device, dtype=dtype)
+    if model_id == "pi3x":
+        if not allow_noncommercial:
+            raise PermissionError("π³X 权重遵循 CC BY-NC 4.0，必须显式启用非商用确认开关。")
+        from .pi3x_kv import Pi3XKVBackbone
+
+        return Pi3XKVBackbone(model_dir=local_dir, device=device, dtype=dtype)
+
+    raise ValueError(f"Unsupported backbone: {model_id}")

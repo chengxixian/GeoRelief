@@ -15,9 +15,11 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
@@ -52,7 +54,9 @@ import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
@@ -65,8 +69,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -84,14 +91,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.georelief.survey.data.SlamCameraIntrinsics
+import com.georelief.survey.data.SlamCaptureWriter
 import com.georelief.survey.domain.fusion.OrientationMath
 import com.georelief.survey.domain.model.CameraAttitudeState
 import com.georelief.survey.domain.model.LiveTelemetry
+import com.georelief.survey.ui.SurveyViewModel
 import com.georelief.survey.ui.components.RollingCountText
 import com.georelief.survey.ui.components.pressScale
 import com.georelief.survey.ui.theme.GeoMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -107,10 +119,19 @@ private enum class CameraFlashMode(val label: String) {
     OFF("关闭")
 }
 
+private enum class CameraCaptureMode(val label: String) {
+    PHOTO("定向拍照"),
+    SLAM("SLAM 扫描")
+}
+
 private data class CameraHardwareInfo(
     val cameraId: String,
     val sensorOrientation: Int,
     val sensorRect: Rect?,
+    val sensorWidthMm: Double?,
+    val sensorHeightMm: Double?,
+    val lensIntrinsicCalibration: FloatArray?,
+    val lensDistortion: FloatArray?,
     val baseFocalMm: Double,
     val baseEq35Mm: Double,
     val minZoom: Float,
@@ -118,13 +139,14 @@ private data class CameraHardwareInfo(
     val supportsZoomRatioControl: Boolean,
     val previewSize: Size,
     val captureSize: Size,
+    val videoSize: Size,
     val zoomPresets: List<Float>
 )
 
 /**
  * Full-screen in-app Camera2 viewfinder that keeps GeoRelief in the foreground so GNSS,
- * Barometer, and RotationVector telemetry stay uninterrupted and bind directly to each photo.
- * Telemetry & orientation reads are isolated in tiny HUD composables so preview & controls never recompose on ticks.
+ * Barometer, and RotationVector telemetry stay uninterrupted and bind directly to each photo
+ * or synchronized KV-SLAM video scan.
  */
 @Composable
 fun SurveyCameraScreen(
@@ -132,6 +154,16 @@ fun SurveyCameraScreen(
     orientationFlow: StateFlow<CameraAttitudeState>,
     onSnapshotTelemetry: () -> LiveTelemetry,
     photoCount: Int,
+    slamCount: Int = 0,
+    onPrepareSlamTarget: suspend (Long) -> SurveyViewModel.PreparedSlamTarget? = { null },
+    onSlamCaptureFinished: (
+        SurveyViewModel.PreparedSlamTarget,
+        Long,
+        Int,
+        Int,
+        Int,
+        SlamCaptureWriter.FinishStats
+    ) -> Unit = { _, _, _, _, _, _ -> },
     onClose: () -> Unit,
     onPhotoCaptured: (
         jpegBytes: ByteArray,
@@ -144,13 +176,24 @@ fun SurveyCameraScreen(
 ) {
     val context = LocalContext.current
     val cs = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
     val latestOnPhotoCaptured by rememberUpdatedState(onPhotoCaptured)
     val latestOnSnapshot by rememberUpdatedState(onSnapshotTelemetry)
+    val latestOnPrepareSlam by rememberUpdatedState(onPrepareSlamTarget)
+    val latestOnSlamFinished by rememberUpdatedState(onSlamCaptureFinished)
 
     val hwInfo = remember { queryBackCameraHardware(context) }
+    var captureMode by remember { mutableStateOf(CameraCaptureMode.PHOTO) }
     var zoomRatio by remember { mutableFloatStateOf(1.0f) }
     var flashMode by remember { mutableStateOf(CameraFlashMode.AUTO) }
     var isCapturing by remember { mutableStateOf(false) }
+    var isSlamRecording by remember { mutableStateOf(false) }
+    var isSlamBusy by remember { mutableStateOf(false) }
+    var slamElapsedSec by remember { mutableIntStateOf(0) }
+    var slamSampleCount by remember { mutableIntStateOf(0) }
+    var slamStartMs by remember { mutableLongStateOf(0L) }
+    var activeSlamWriter by remember { mutableStateOf<SlamCaptureWriter?>(null) }
+    var activeSlamTarget by remember { mutableStateOf<SurveyViewModel.PreparedSlamTarget?>(null) }
     var flashPulse by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
 
@@ -160,12 +203,17 @@ fun SurveyCameraScreen(
         label = "shutterFlash"
     )
     val shutterInnerScale by animateFloatAsState(
-        targetValue = if (isCapturing) 0.80f else 1f,
+        targetValue = if (isCapturing) 0.80f else if (isSlamRecording) 0.62f else 1f,
         animationSpec = GeoMotion.press(),
         label = "shutterScale"
     )
     val shutterInnerColor by animateColorAsState(
-        targetValue = if (isCapturing) Color(0xFF7AD7C0) else Color.White,
+        targetValue = when {
+            isSlamRecording -> Color(0xFFFF4D4F)
+            captureMode == CameraCaptureMode.SLAM -> Color(0xFFFF6B6B)
+            isCapturing -> Color(0xFF7AD7C0)
+            else -> Color.White
+        },
         animationSpec = GeoMotion.fade(),
         label = "shutterColor"
     )
@@ -185,15 +233,79 @@ fun SurveyCameraScreen(
         )
     }
 
+    // 15 Hz synchronized GNSS + Barometer + 3D Attitude logger during KV-SLAM video scan
+    LaunchedEffect(isSlamRecording, activeSlamWriter) {
+        val writer = activeSlamWriter
+        if (!isSlamRecording || writer == null) return@LaunchedEffect
+        var count = 0
+        while (isSlamRecording) {
+            val snap = latestOnSnapshot()
+            val orient = orientationFlow.value
+            val nowMono = SystemClock.elapsedRealtimeNanos()
+            val nowUtc = System.currentTimeMillis()
+            writer.appendTelemetry(
+                telemetry = snap,
+                azimuthDeg = if (orient.isValid) orient.azimuthDeg else snap.cameraAzimuthDeg,
+                pitchDeg = if (orient.isValid) orient.pitchDeg else snap.cameraPitchDeg,
+                rollDeg = if (orient.isValid) orient.rollDeg else snap.cameraRollDeg,
+                orientationValid = orient.isValid || snap.cameraOrientationValid,
+                focalLengthMm = controller.currentActualFocalMm(),
+                nowMonoNs = nowMono,
+                nowUtcMs = nowUtc
+            )
+            count++
+            slamSampleCount = count
+            slamElapsedSec = ((nowUtc - slamStartMs) / 1000L).toInt().coerceAtLeast(0)
+            delay(66L)
+        }
+    }
+
+    fun finishActiveSlamScan() {
+        val writer = activeSlamWriter
+        val target = activeSlamTarget
+        if (!isSlamRecording || writer == null || target == null || isSlamBusy) return
+        isSlamBusy = true
+        isSlamRecording = false
+        val videoW = hwInfo?.videoSize?.width ?: 1280
+        val videoH = hwInfo?.videoSize?.height ?: 720
+        val started = slamStartMs
+        controller.stopSlamRecording { ok ->
+            val ended = System.currentTimeMillis()
+            val stats = writer.finish(
+                endedAtMs = ended,
+                width = videoW,
+                height = videoH,
+                fps = 30
+            )
+            activeSlamWriter = null
+            activeSlamTarget = null
+            isSlamBusy = false
+            if (ok && stats.videoSizeBytes > 0L) {
+                latestOnSlamFinished(target, started, videoW, videoH, 30, stats)
+            } else {
+                writer.abortAndCleanup()
+                cameraError = "SLAM 扫描录制时间过短或编码失败，已取消"
+            }
+        }
+    }
+
     DisposableEffect(controller) {
         controller.start()
         onDispose {
+            if (isSlamRecording) {
+                runCatching { controller.stopSlamRecordingSync() }
+                activeSlamWriter?.abortAndCleanup()
+                activeSlamWriter = null
+                activeSlamTarget = null
+            }
             controller.release()
         }
     }
 
-    LaunchedEffect(zoomRatio, flashMode) {
-        controller.updateControls(zoomRatio, flashMode)
+    LaunchedEffect(zoomRatio, flashMode, isSlamRecording) {
+        if (!isSlamRecording) {
+            controller.updateControls(zoomRatio, flashMode)
+        }
     }
 
     Box(
@@ -210,11 +322,11 @@ fun SurveyCameraScreen(
             },
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(hwInfo) {
+                .pointerInput(hwInfo, isSlamRecording) {
                     val minZ = hwInfo?.minZoom ?: 1f
                     val maxZ = min(hwInfo?.maxZoom ?: 5f, 10f)
                     detectTransformGestures { _, _, zoom, _ ->
-                        if (abs(zoom - 1f) > 0.005f) {
+                        if (!isSlamRecording && abs(zoom - 1f) > 0.005f) {
                             zoomRatio = (zoomRatio * zoom).coerceIn(minZ, maxZ)
                         }
                     }
@@ -300,6 +412,32 @@ fun SurveyCameraScreen(
                 liveEq35 = liveEq35,
                 modifier = Modifier.align(Alignment.CenterHorizontally)
             )
+
+            if (isSlamRecording) {
+                val mm = slamElapsedSec / 60
+                val ss = slamElapsedSec % 60
+                Surface(
+                    color = Color(0xFFD92D20).copy(alpha = 0.88f),
+                    shape = CircleShape,
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                ) {
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "● SLAM 扫描 %02d:%02d · %d 遥测 · 焦距已锁定",
+                            mm,
+                            ss,
+                            slamSampleCount
+                        ),
+                        color = Color.White,
+                        fontFamily = FontFamily.Monospace,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+            }
         }
 
         cameraError?.let { err ->
@@ -330,6 +468,55 @@ fun SurveyCameraScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // M3E Mode Selector Pill: Still Photo vs KV-SLAM Scan
+            Surface(
+                color = Color.Black.copy(alpha = 0.56f),
+                shape = CircleShape
+            ) {
+                Row(
+                    modifier = Modifier.padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CameraCaptureMode.entries.forEach { mode ->
+                        val selected = captureMode == mode
+                        val bg by animateColorAsState(
+                            targetValue = if (selected) cs.primaryContainer else Color.Transparent,
+                            animationSpec = GeoMotion.fade(),
+                            label = "capModeBg_${mode.name}"
+                        )
+                        Surface(
+                            color = bg,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable(enabled = !isSlamRecording && !isSlamBusy) {
+                                    captureMode = mode
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (mode == CameraCaptureMode.PHOTO) Icons.Default.PhotoCamera else Icons.Default.Videocam,
+                                    contentDescription = null,
+                                    tint = if (selected) cs.onPrimaryContainer else Color.White.copy(alpha = 0.8f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = mode.label,
+                                    color = if (selected) cs.onPrimaryContainer else Color.White.copy(alpha = 0.85f),
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             val presets = hwInfo?.zoomPresets ?: listOf(1.0f, 2.0f)
             val baseEq = hwInfo?.baseEq35Mm ?: 24.0
             Surface(
@@ -368,7 +555,7 @@ fun SurveyCameraScreen(
                                     scaleY = pillScale
                                 }
                                 .clip(CircleShape)
-                                .clickable { zoomRatio = preset }
+                                .clickable(enabled = !isSlamRecording) { zoomRatio = preset }
                         ) {
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -402,18 +589,23 @@ fun SurveyCameraScreen(
                 Surface(
                     color = Color.White.copy(alpha = 0.16f),
                     shape = CircleShape,
-                    modifier = Modifier.width(88.dp)
+                    modifier = Modifier.width(92.dp)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                        Icon(
+                            imageVector = if (captureMode == CameraCaptureMode.SLAM) Icons.Default.Videocam else Icons.Default.PhotoLibrary,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
                         Spacer(Modifier.width(5.dp))
                         RollingCountText(
-                            count = photoCount,
-                            suffix = "图",
+                            count = if (captureMode == CameraCaptureMode.SLAM) slamCount else photoCount,
+                            suffix = if (captureMode == CameraCaptureMode.SLAM) "扫描" else "图",
                             color = Color.White,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
@@ -421,46 +613,132 @@ fun SurveyCameraScreen(
                     }
                 }
 
-                // Expressive Spring Camera Shutter Button
+                // Expressive Spring Camera Shutter / SLAM Scan Button
+                val innerShape = if (isSlamRecording) RoundedCornerShape(10.dp) else CircleShape
                 Box(
                     modifier = Modifier
                         .size(76.dp)
                         .clip(CircleShape)
                         .border(3.5.dp, Color.White, CircleShape)
                         .padding(6.dp)
-                        .pressScale(enabled = !isCapturing, pressedScale = 0.88f)
+                        .pressScale(enabled = !isCapturing && !isSlamBusy, pressedScale = 0.88f)
                         .graphicsLayer {
                             scaleX = shutterInnerScale
                             scaleY = shutterInnerScale
                         }
-                        .clip(CircleShape)
+                        .clip(innerShape)
                         .background(shutterInnerColor)
-                        .clickable(enabled = !isCapturing) {
-                            isCapturing = true
-                            flashPulse = true
-                            val shutterTelemetry = latestOnSnapshot()
-                            val shutterZoom = zoomRatio
-                            val shutterTimeMs = System.currentTimeMillis()
-                            val estEq35 = (hwInfo?.baseEq35Mm ?: 24.0) * shutterZoom.toDouble()
-                            controller.captureStill(
-                                zoomRatio = shutterZoom,
-                                flashMode = flashMode
-                            ) { bytes, actualFocalMm ->
-                                isCapturing = false
-                                if (bytes != null) {
-                                    latestOnPhotoCaptured(
-                                        bytes,
-                                        shutterTelemetry,
-                                        actualFocalMm ?: hwInfo?.baseFocalMm,
-                                        estEq35,
-                                        shutterTimeMs
+                        .clickable(enabled = !isCapturing && !isSlamBusy) {
+                            if (captureMode == CameraCaptureMode.PHOTO) {
+                                isCapturing = true
+                                flashPulse = true
+                                val shutterTelemetry = latestOnSnapshot()
+                                val shutterZoom = zoomRatio
+                                val shutterTimeMs = System.currentTimeMillis()
+                                val estEq35 = (hwInfo?.baseEq35Mm ?: 24.0) * shutterZoom.toDouble()
+                                controller.captureStill(
+                                    zoomRatio = shutterZoom,
+                                    flashMode = flashMode
+                                ) { bytes, actualFocalMm ->
+                                    isCapturing = false
+                                    if (bytes != null) {
+                                        latestOnPhotoCaptured(
+                                            bytes,
+                                            shutterTelemetry,
+                                            actualFocalMm ?: hwInfo?.baseFocalMm,
+                                            estEq35,
+                                            shutterTimeMs
+                                        )
+                                    }
+                                }
+                            } else if (isSlamRecording) {
+                                finishActiveSlamScan()
+                            } else {
+                                val info = hwInfo ?: run {
+                                    cameraError = "未检测到后置摄像头"
+                                    return@clickable
+                                }
+                                isSlamBusy = true
+                                cameraError = null
+                                scope.launch {
+                                    val startedMs = System.currentTimeMillis()
+                                    val startedMono = SystemClock.elapsedRealtimeNanos()
+                                    val target = latestOnPrepareSlam(startedMs)
+                                    if (target == null) {
+                                        isSlamBusy = false
+                                        cameraError = "无法创建 SLAM 扫描目录"
+                                        return@launch
+                                    }
+                                    val writer = SlamCaptureWriter(
+                                        captureDir = target.captureDir,
+                                        captureCode = target.captureCode,
+                                        sessionId = target.session.id,
+                                        originLat = target.session.originLat,
+                                        originLon = target.session.originLon,
+                                        startedAtMs = startedMs,
+                                        startedMonoNs = startedMono
+                                    )
+                                    val recOrient = controller.computeVideoOrientationHint()
+                                    val intrinsics = SlamCameraIntrinsics(
+                                        captureCode = target.captureCode,
+                                        sessionId = target.session.id,
+                                        sessionName = target.session.name,
+                                        originLat = target.session.originLat,
+                                        originLon = target.session.originLon,
+                                        videoWidth = info.videoSize.width,
+                                        videoHeight = info.videoSize.height,
+                                        fps = 30,
+                                        sensorOrientationDeg = info.sensorOrientation,
+                                        deviceOrientationDeg = controller.currentDeviceOrientationDeg(),
+                                        videoRotationHintDeg = recOrient,
+                                        focalLengthMm = controller.currentActualFocalMm() ?: info.baseFocalMm,
+                                        equivFocal35mm = info.baseEq35Mm * zoomRatio.toDouble(),
+                                        zoomRatio = zoomRatio.toDouble(),
+                                        sensorWidthMm = info.sensorWidthMm,
+                                        sensorHeightMm = info.sensorHeightMm,
+                                        lensIntrinsicCalibration = info.lensIntrinsicCalibration,
+                                        lensDistortion = info.lensDistortion,
+                                        activeArrayWidth = info.sensorRect?.width(),
+                                        activeArrayHeight = info.sensorRect?.height()
+                                    )
+                                    runCatching { writer.open(intrinsics) }.onFailure { err ->
+                                        writer.abortAndCleanup()
+                                        isSlamBusy = false
+                                        cameraError = "初始化 SLAM 日志失败：${err.message}"
+                                        return@launch
+                                    }
+                                    activeSlamTarget = target
+                                    activeSlamWriter = writer
+                                    slamStartMs = startedMs
+                                    slamElapsedSec = 0
+                                    slamSampleCount = 0
+                                    controller.startSlamRecording(
+                                        outputVideoFile = writer.videoFile,
+                                        zoomRatio = zoomRatio,
+                                        flashMode = flashMode,
+                                        orientationHintDeg = recOrient,
+                                        onStarted = {
+                                            isSlamBusy = false
+                                            isSlamRecording = true
+                                        },
+                                        onFailed = { errMsg ->
+                                            writer.abortAndCleanup()
+                                            activeSlamWriter = null
+                                            activeSlamTarget = null
+                                            isSlamBusy = false
+                                            isSlamRecording = false
+                                            cameraError = errMsg
+                                        }
                                     )
                                 }
                             }
                         }
                 )
 
-                CameraLockStatusPill(telemetryFlow = telemetryFlow)
+                CameraLockStatusPill(
+                    telemetryFlow = telemetryFlow,
+                    isSlamMode = captureMode == CameraCaptureMode.SLAM
+                )
             }
         }
     }
@@ -603,20 +881,27 @@ private fun CameraOrientationPill(
 }
 
 @Composable
-private fun CameraLockStatusPill(telemetryFlow: StateFlow<LiveTelemetry>) {
+private fun CameraLockStatusPill(
+    telemetryFlow: StateFlow<LiveTelemetry>,
+    isSlamMode: Boolean = false
+) {
     val telemetry by telemetryFlow.collectAsState()
     Surface(
         color = Color.White.copy(alpha = 0.14f),
         shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.width(88.dp)
+        modifier = Modifier.width(92.dp)
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
         ) {
-            Text("经纬命名", color = Color.White.copy(alpha = 0.72f), fontSize = 9.sp)
             Text(
-                text = if (telemetry.hasGnssFix) "已锁定" else "待定位",
+                if (isSlamMode) "GNSS 锚定" else "经纬命名",
+                color = Color.White.copy(alpha = 0.72f),
+                fontSize = 9.sp
+            )
+            Text(
+                text = if (telemetry.hasGnssFix) "已锁定" else if (isSlamMode) "纯视觉" else "待定位",
                 color = if (telemetry.hasGnssFix) Color(0xFF7AD7C0) else Color(0xFFFFB74D),
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 11.sp
@@ -671,14 +956,28 @@ private fun queryBackCameraHardware(context: Context): CameraHardwareInfo? {
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val previewChoices = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
             val jpegChoices = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+            val videoChoices = map?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
 
             val previewSize = chooseBest43Size(previewChoices, maxW = 1920, targetW = 1440) ?: Size(1280, 960)
             val captureSize = chooseBest43Size(jpegChoices, maxW = 4096, targetW = 4000) ?: Size(4000, 3000)
+            val videoSize = chooseBestSlamVideoSize(videoChoices) ?: Size(1280, 720)
+
+            val lensIntrinsics = chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
+            val lensDistortion = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                chars.get(CameraCharacteristics.LENS_DISTORTION)
+            } else {
+                @Suppress("DEPRECATION")
+                chars.get(CameraCharacteristics.LENS_RADIAL_DISTORTION)
+            }
 
             return@runCatching CameraHardwareInfo(
                 cameraId = camId,
                 sensorOrientation = sensorOrient,
                 sensorRect = sensorRect,
+                sensorWidthMm = sensorSize?.width?.toDouble(),
+                sensorHeightMm = sensorSize?.height?.toDouble(),
+                lensIntrinsicCalibration = lensIntrinsics,
+                lensDistortion = lensDistortion,
                 baseFocalMm = baseFocal,
                 baseEq35Mm = baseEq35,
                 minZoom = minZoom,
@@ -686,11 +985,19 @@ private fun queryBackCameraHardware(context: Context): CameraHardwareInfo? {
                 supportsZoomRatioControl = supportsZoomControl,
                 previewSize = previewSize,
                 captureSize = captureSize,
+                videoSize = videoSize,
                 zoomPresets = presets
             )
         }
         null
     }.getOrNull()
+}
+
+private fun chooseBestSlamVideoSize(choices: List<Size>): Size? {
+    if (choices.isEmpty()) return null
+    val bounded = choices.filter { it.width in 640..1920 && it.height in 480..1080 }.ifEmpty { choices }
+    // Prefer 1280x720 or 1280x960 for sharp KV-SLAM geometry with compact MP4 transfer size
+    return bounded.minByOrNull { abs(it.width - 1280) + abs(it.height - 720) }
 }
 
 private fun chooseBest43Size(choices: List<Size>, maxW: Int, targetW: Int): Size? {
@@ -716,6 +1023,8 @@ private class Camera2SessionController(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
+    private var mediaRecorder: MediaRecorder? = null
+    private var isVideoRecording = false
 
     private var currentZoom = 1.0f
     private var currentFlash = CameraFlashMode.AUTO
@@ -725,6 +1034,13 @@ private class Camera2SessionController(
     private val lastFrameFocalMm = AtomicReference<Double?>(null)
     private val pendingCaptureLock = Any()
     private var pendingCallback: ((ByteArray?, Double?) -> Unit)? = null
+
+    fun currentActualFocalMm(): Double? = lastFrameFocalMm.get()
+    fun currentDeviceOrientationDeg(): Int = snappedDeviceOrientDeg
+    fun computeVideoOrientationHint(): Int {
+        val sensor = hwInfo?.sensorOrientation ?: 90
+        return (sensor + snappedDeviceOrientDeg) % 360
+    }
 
     private val orientationListener = object : OrientationEventListener(context) {
         override fun onOrientationChanged(orientation: Int) {
@@ -1028,9 +1344,155 @@ private class Camera2SessionController(
         tv.post { tv.setTransform(matrix) }
     }
 
+    fun startSlamRecording(
+        outputVideoFile: File,
+        zoomRatio: Float,
+        flashMode: CameraFlashMode,
+        orientationHintDeg: Int,
+        onStarted: () -> Unit,
+        onFailed: (String) -> Unit
+    ) {
+        val device = cameraDevice
+        val info = hwInfo
+        val tv = textureView
+        val st = tv?.surfaceTexture
+        val handler = bgHandler
+        if (device == null || info == null || st == null || handler == null) {
+            onFailed("相机尚未就绪，请稍后再试")
+            return
+        }
+        currentZoom = zoomRatio
+        currentFlash = flashMode
+        handler.post {
+            try {
+                runCatching { captureSession?.close() }
+                captureSession = null
+
+                val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    MediaRecorder(context)
+                } else {
+                    @Suppress("DEPRECATION")
+                    MediaRecorder()
+                }
+                recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                recorder.setOutputFile(outputVideoFile.absolutePath)
+                recorder.setVideoEncodingBitRate(4_500_000)
+                recorder.setVideoFrameRate(30)
+                recorder.setVideoSize(info.videoSize.width, info.videoSize.height)
+                recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                recorder.setOrientationHint(orientationHintDeg)
+                recorder.prepare()
+                mediaRecorder = recorder
+
+                st.setDefaultBufferSize(info.previewSize.width, info.previewSize.height)
+                val previewSurface = Surface(st)
+                val recordSurface = recorder.surface
+
+                @Suppress("DEPRECATION")
+                device.createCaptureSession(
+                    listOf(previewSurface, recordSurface),
+                    object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(session: CameraCaptureSession) {
+                            if (released) {
+                                session.close()
+                                return
+                            }
+                            captureSession = session
+                            try {
+                                val req = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                    addTarget(previewSurface)
+                                    addTarget(recordSurface)
+                                    configureCommonRequest(this, currentZoom, currentFlash)
+                                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                    // Disable EIS so SLAM lens geometry stays undistorted
+                                    set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                                }
+                                session.setRepeatingRequest(
+                                    req.build(),
+                                    object : CameraCaptureSession.CaptureCallback() {
+                                        override fun onCaptureCompleted(
+                                            session: CameraCaptureSession,
+                                            request: CaptureRequest,
+                                            result: TotalCaptureResult
+                                        ) {
+                                            result.get(CaptureResult.LENS_FOCAL_LENGTH)?.let { f ->
+                                                lastFrameFocalMm.set(f.toDouble())
+                                            }
+                                        }
+                                    },
+                                    handler
+                                )
+                                recorder.start()
+                                isVideoRecording = true
+                                Handler(context.mainLooper).post { onStarted() }
+                            } catch (e: Exception) {
+                                cleanupRecorderQuietly()
+                                createPreviewSession(device)
+                                Handler(context.mainLooper).post { onFailed("启动 SLAM 录制失败：${e.message}") }
+                            }
+                        }
+
+                        override fun onConfigureFailed(session: CameraCaptureSession) {
+                            cleanupRecorderQuietly()
+                            createPreviewSession(device)
+                            Handler(context.mainLooper).post { onFailed("配置 SLAM 录像会话失败") }
+                        }
+                    },
+                    handler
+                )
+            } catch (e: Exception) {
+                cleanupRecorderQuietly()
+                createPreviewSession(device)
+                Handler(context.mainLooper).post { onFailed("初始化录像编码器失败：${e.message}") }
+            }
+        }
+    }
+
+    fun stopSlamRecording(onFinished: (Boolean) -> Unit) {
+        val handler = bgHandler
+        if (handler == null) {
+            onFinished(stopSlamRecordingSync())
+            return
+        }
+        handler.post {
+            val ok = stopSlamRecordingSync()
+            val device = cameraDevice
+            if (!released && device != null) {
+                createPreviewSession(device)
+            }
+            Handler(context.mainLooper).post { onFinished(ok) }
+        }
+    }
+
+    fun stopSlamRecordingSync(): Boolean {
+        if (!isVideoRecording && mediaRecorder == null) return false
+        isVideoRecording = false
+        runCatching { captureSession?.stopRepeating() }
+        runCatching { captureSession?.abortCaptures() }
+        runCatching { captureSession?.close() }
+        captureSession = null
+        val ok = runCatching {
+            mediaRecorder?.stop()
+            true
+        }.getOrDefault(false)
+        cleanupRecorderQuietly()
+        return ok
+    }
+
+    private fun cleanupRecorderQuietly() {
+        runCatching { mediaRecorder?.reset() }
+        runCatching { mediaRecorder?.release() }
+        mediaRecorder = null
+        isVideoRecording = false
+    }
+
     fun release() {
         released = true
         orientationListener.disable()
+        if (isVideoRecording || mediaRecorder != null) {
+            stopSlamRecordingSync()
+        }
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }

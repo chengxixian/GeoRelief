@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:georelief_desktop/theme/georelief_theme.dart';
+import 'package:georelief_desktop/models/slam_models.dart';
+import 'package:georelief_desktop/state/app_controller.dart';
+import 'package:georelief_desktop/screens/workspace_screen.dart';
+import 'package:georelief_desktop/widgets/point_cloud_viewport.dart';
+
+void main() {
+  testWidgets('GeoRelief M3E theme and 3D viewport render cleanly', (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: GeoReliefTheme.build(GeoPalette.forestTeal, Brightness.dark),
+        home: Scaffold(
+          body: PointCloudViewport(cloud: PointCloudBuffer.empty()),
+        ),
+      ),
+    );
+    expect(find.text('三维点云实时视口'), findsOneWidget);
+  });
+
+  test('SlamJobConfig serializes compute device preference (auto/cuda/cpu)', () {
+    final cfg = SlamJobConfig(device: 'cpu', backbone: 'da3-small');
+    final json = cfg.toRequestJson('demo.zip', null);
+    expect(json['device'], 'cpu');
+    cfg.device = 'cuda';
+    expect(cfg.toRequestJson('demo.zip', null)['device'], 'cuda');
+    cfg.device = 'auto';
+    expect(cfg.toRequestJson('demo.zip', null)['device'], 'auto');
+  });
+
+  testWidgets('WorkspaceScreen renders CPU/GPU device selector', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1440, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final ctrl = AppController();
+    addTearDown(ctrl.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: GeoReliefTheme.build(GeoPalette.forestTeal, Brightness.light),
+        home: Scaffold(
+          body: WorkspaceScreen(
+            controller: ctrl,
+            onOpen3DTab: () {},
+            onOpenExportTab: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('自动'), findsOneWidget);
+    expect(find.text('GPU'), findsOneWidget);
+    expect(find.text('CPU'), findsOneWidget);
+  });
+}

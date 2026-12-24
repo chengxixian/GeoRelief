@@ -12,3 +12,18 @@
 *.aab
 *.ap_
 *.dex
+*.jks
+*.keystore
+keystore.properties
+
+# GeoRelief Desktop (Flutter + KV-SLAM Engine + Installer)
+desktop/app/.dart_tool/
+desktop/app/.flutter-plugins
+desktop/app/.flutter-plugins-dependencies
+desktop/app/build/
+desktop/app/windows/flutter/ephemeral/
+desktop/engine/**/__pycache__/
+desktop/engine/**/*.pyc
+desktop/installer/stage/
+desktop/installer/dist/
+.georelief_work_*/

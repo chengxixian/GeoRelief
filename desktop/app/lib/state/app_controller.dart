@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+import '../models/slam_models.dart';
+import '../services/engine_manager.dart';
+import '../services/slam_api_client.dart';
+import '../services/windows_native_bridge.dart';
+import '../theme/georelief_theme.dart';
+
+class AppController extends ChangeNotifier {
+  final SlamApiClient api = SlamApiClient();
+  late final EngineManager engine;
+
+  GeoThemeMode themeMode = GeoThemeMode.system;
+  GeoPalette palette = GeoPalette.forestTeal;
+
+  SystemInfo? systemInfo;
+  List<ModelInfo> models = const [];
+  InspectInfo? inspectedInput;
+  String? selectedSlamCapture;
+  final SlamJobConfig jobConfig = SlamJobConfig();
+
+  String? activeJobId;
+  bool isRunning = false;
+  SlamProgress progress = const SlamProgress();
+  SlamSummary? lastSummary;
+  PointCloudBuffer pointCloud = PointCloudBuffer.empty();
+  DemGridData? demGrid;
+  Map<String, String> lastExportedFiles = const {};
+  String? bannerMessage;
+
+  WebSocketChannel? _ws;
+  Timer? _modelPollTimer;
+  final List<double> _streamXyz = [];
+  final List<int> _streamRgb = [];
+  final List<List<double>> _streamTraj = [];
+
+  AppController() {
+    engine = EngineManager(api);
+    engine.addListener(_onEngineChanged);
+  }
+
+  Future<void> init() async {
+    await _loadPrefs();
+    await engine.initialize();
+  }
+
+  void _onEngineChanged() {
+    if (engine.status == EngineLifecycle.ready && systemInfo == null) {
+      refreshSystemAndModels();
+    }
+    notifyListeners();
+  }
+
+  Future<void> _loadPrefs() async {
+    try {
+      final sp = await WindowsNativeBridge.loadSettings();
+      final tm = sp['theme_mode']?.toString();
+      if (tm != null) {
+        themeMode = GeoThemeMode.values.firstWhere((e) => e.name == tm, orElse: () => GeoThemeMode.system);
+      }
+      final pal = sp['palette']?.toString();
+      if (pal != null) {
+        palette = GeoPalette.values.firstWhere((e) => e.name == pal, orElse: () => GeoPalette.forestTeal);
+      }
+      final mir = sp['hf_mirror']?.toString();
+      if (mir != null) {
+        jobConfig.hfMirror = mir;
+      }
+      final dev = sp['compute_device']?.toString();
+      if (dev == 'auto' || dev == 'cuda' || dev == 'cpu') {
+        jobConfig.device = dev!;
+      }
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> setThemeMode(GeoThemeMode mode) async {
+    themeMode = mode;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'theme_mode': mode.name});
+  }
+
+  Future<void> setPalette(GeoPalette p) async {
+    palette = p;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'palette': p.name});
+  }
+
+  Future<void> setHfMirror(String mirror) async {
+    jobConfig.hfMirror = mirror;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'hf_mirror': mirror});
+  }
+
+  bool get cudaAvailable => systemInfo?.cudaAvailable ?? engine.nvidiaDetected;
+
+  bool get effectiveUsesCpu =>
+      jobConfig.device == 'cpu' || (jobConfig.device == 'auto' && !cudaAvailable);
+
+  String get effectiveDeviceSummary {
+    if (jobConfig.device == 'cpu') {
+      final cores = systemInfo?.cpuCores ?? 0;
+      return cores > 0 ? 'CPU 模式（$cores 核）· 不占用显存' : 'CPU 模式 · 不占用显存';
+    }
+    if (cudaAvailable) {
+      final name = systemInfo?.gpuName ?? engine.detectedGpuName;
+      final vram = systemInfo != null && systemInfo!.vramTotalGb > 0
+          ? ' (${systemInfo!.vramTotalGb} GB VRAM)'
+          : '';
+      return 'GPU CUDA 加速 · $name$vram';
+    }
+    return '未检测到可用 NVIDIA CUDA GPU，自动回退至 CPU 计算';
+  }
+
+  Future<void> setComputeDevice(String device) async {
+    if (device != 'auto' && device != 'cuda' && device != 'cpu') return;
+    if (device == 'cuda' && !cudaAvailable) {
+      bannerMessage = '当前未检测到可用的 NVIDIA CUDA GPU，无法切换至 GPU 模式';
+      notifyListeners();
+      return;
+    }
+    jobConfig.device = device;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'compute_device': device});
+  }
+
+  void notifyConfigChanged() => notifyListeners();
+
+  void clearBanner() {
+    bannerMessage = null;
+    notifyListeners();
+  }
+
+  Future<void> refreshSystemAndModels() async {
+    try {
+      systemInfo = await api.getSystemInfo();
+      if (jobConfig.device == 'cuda' && !(systemInfo?.cudaAvailable ?? false)) {
+        jobConfig.device = 'auto';
+      }
+      models = await api.listModels();
+      notifyListeners();
+    } catch (e) {
+      bannerMessage = '读取引擎信息失败: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> inspectPath(String path, {String? slamCaptureName}) async {
+    try {
+      bannerMessage = null;
+      inspectedInput = await api.inspectInput(path, slamCaptureName: slamCaptureName);
+      if (slamCaptureName != null) {
+        selectedSlamCapture = slamCaptureName;
+      } else if (inspectedInput!.slamCaptures.isNotEmpty) {
+        selectedSlamCapture = inspectedInput!.slamCaptures.first.dirName;
+      } else {
+        selectedSlamCapture = null;
+      }
+      notifyListeners();
+    } catch (e) {
+      bannerMessage = '解析输入失败: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> startReconstruction() async {
+    final input = inspectedInput;
+    if (input == null) {
+      bannerMessage = '请先导入 GeoRelief 测区 ZIP、视频或图像文件夹';
+      notifyListeners();
+      return;
+    }
+    if (isRunning) return;
+
+    try {
+      bannerMessage = null;
+      isRunning = true;
+      lastSummary = null;
+      demGrid = null;
+      lastExportedFiles = const {};
+      _streamXyz.clear();
+      _streamRgb.clear();
+      _streamTraj.clear();
+      pointCloud = PointCloudBuffer.empty();
+      progress = const SlamProgress(stage: 'loading', trackingStatus: 'INIT', message: '正在提交重建任务...');
+      notifyListeners();
+
+      final jobId = await api.startJob(
+        input.sourcePath,
+        jobConfig,
+        slamCaptureName: selectedSlamCapture,
+      );
+      activeJobId = jobId;
+      _subscribeJob(jobId);
+    } catch (e) {
+      isRunning = false;
+      bannerMessage = '启动重建失败: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> stopReconstruction() async {
+    final id = activeJobId;
+    if (id == null || !isRunning) return;
+    try {
+      await api.stopJob(id);
+      bannerMessage = '正在停止并保存当前已建图结果...';
+      notifyListeners();
+    } catch (e) {
+      bannerMessage = '停止任务失败: $e';
+      notifyListeners();
+    }
+  }
+
+  void _subscribeJob(String jobId) {
+    _ws?.sink.close();
+    final channel = api.connectJobStream(jobId);
+    _ws = channel;
+
+    channel.stream.listen(
+      (event) async {
+        try {
+          final j = jsonDecode(event.toString()) as Map<String, dynamic>;
+          final type = j['type']?.toString();
+          if (type == 'progress') {
+            progress = SlamProgress.fromJson(j);
+            final pose = j['latest_pose'] as List?;
+            if (pose != null && pose.length >= 3) {
+              _streamTraj.add([
+                (pose[0] as num).toDouble(),
+                (pose[1] as num).toDouble(),
+                (pose[2] as num).toDouble(),
+              ]);
+            }
+            final px = j['point_batch_xyz'] as List?;
+            final pr = j['point_batch_rgb'] as List?;
+            if (px != null && pr != null && px.isNotEmpty && _streamXyz.length < 240000) {
+              for (final v in px) {
+                _streamXyz.add((v as num).toDouble());
+              }
+              for (final v in pr) {
+                _streamRgb.add((v as num).toInt());
+              }
+              pointCloud = PointCloudBuffer(
+                xyz: Float32List.fromList(_streamXyz),
+                rgb: Uint8List.fromList(_streamRgb),
+                trajectory: List.of(_streamTraj),
+                keyframes: const [],
+                totalOriginalPoints: _streamXyz.length ~/ 3,
+              );
+            }
+            notifyListeners();
+          } else if (type == 'completed') {
+            isRunning = false;
+            if (j['summary'] is Map) {
+              lastSummary = SlamSummary.fromJson(Map<String, dynamic>.from(j['summary'] as Map));
+            }
+            notifyListeners();
+            await _fetchFinalOutputs(jobId);
+          } else if (type == 'error') {
+            isRunning = false;
+            bannerMessage = '重建出错: ${j['message']}';
+            notifyListeners();
+          }
+        } catch (_) {}
+      },
+      onError: (err) {
+        if (isRunning) {
+          isRunning = false;
+          bannerMessage = '与后端引擎连接中断: $err';
+          notifyListeners();
+        }
+      },
+    );
+  }
+
+  Future<void> _fetchFinalOutputs(String jobId) async {
+    try {
+      pointCloud = await api.getPointCloud(jobId, maxPoints: 80000);
+      demGrid = await api.getDem(jobId);
+      await refreshSystemAndModels();
+      notifyListeners();
+    } catch (e) {
+      bannerMessage = '拉取三维结果失败: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> triggerModelDownload(String modelId, {bool allowNoncommercial = false}) async {
+    try {
+      await api.downloadModel(
+        modelId: modelId,
+        hfEndpoint: jobConfig.hfMirror,
+        allowNoncommercial: allowNoncommercial,
+      );
+      _startModelPolling();
+    } catch (e) {
+      bannerMessage = '模型下载失败: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> triggerModelDelete(String modelId) async {
+    try {
+      await api.deleteModel(modelId);
+      await refreshSystemAndModels();
+    } catch (e) {
+      bannerMessage = '删除模型失败: $e';
+      notifyListeners();
+    }
+  }
+
+  void _startModelPolling() {
+    _modelPollTimer?.cancel();
+    _modelPollTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
+      await refreshSystemAndModels();
+      final anyDownloading = models.any((m) => m.downloadStatus == 'downloading');
+      if (!anyDownloading) {
+        timer.cancel();
+      }
+    });
+  }
+
+  Future<Map<String, String>?> exportCurrentJob(String outputDir, List<String> formats) async {
+    final id = activeJobId;
+    if (id == null) {
+      bannerMessage = '当前没有可导出的重建结果';
+      notifyListeners();
+      return null;
+    }
+    try {
+      final files = await api.exportJob(id, outputDir, formats);
+      lastExportedFiles = files;
+      bannerMessage = '已成功导出 ${files.length} 项测绘/三维成果至 $outputDir';
+      notifyListeners();
+      return files;
+    } catch (e) {
+      bannerMessage = '导出失败: $e';
+      notifyListeners();
+      return null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ws?.sink.close();
+    _modelPollTimer?.cancel();
+    engine.removeListener(_onEngineChanged);
+    engine.dispose();
+    super.dispose();
+  }
+}

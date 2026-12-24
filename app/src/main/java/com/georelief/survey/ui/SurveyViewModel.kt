@@ -10,6 +10,7 @@ import androidx.core.content.FileProvider
 import com.georelief.survey.data.DemoSurveyGenerator
 import com.georelief.survey.data.ExportFormat
 import com.georelief.survey.data.PhotoMetadataHelper
+import com.georelief.survey.data.SlamCaptureWriter
 import com.georelief.survey.data.SurveyDatabase
 import com.georelief.survey.data.SurveyExporter
 import com.georelief.survey.domain.fusion.AltitudeCalibrator
@@ -20,6 +21,7 @@ import com.georelief.survey.domain.model.AltitudeCalibrationState
 import com.georelief.survey.domain.model.CameraAttitudeState
 import com.georelief.survey.domain.model.ColorPalette
 import com.georelief.survey.domain.model.LiveTelemetry
+import com.georelief.survey.domain.model.SlamCapture
 import com.georelief.survey.domain.model.StaticAverageProgress
 import com.georelief.survey.domain.model.SurfaceMeasureState
 import com.georelief.survey.domain.model.SurfacePatch
@@ -78,6 +80,9 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _activePhotos = MutableStateFlow<List<SurveyPhoto>>(emptyList())
     val activePhotos: StateFlow<List<SurveyPhoto>> = _activePhotos.asStateFlow()
+
+    private val _activeSlamCaptures = MutableStateFlow<List<SlamCapture>>(emptyList())
+    val activeSlamCaptures: StateFlow<List<SlamCapture>> = _activeSlamCaptures.asStateFlow()
 
     private val _surfacePatches = MutableStateFlow<List<SurfacePatch>>(emptyList())
     val surfacePatches: StateFlow<List<SurfacePatch>> = _surfacePatches.asStateFlow()
@@ -205,9 +210,13 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
                     db.getPhotosForSession(session.id)
                 )
             }
+            val slams = withContext(Dispatchers.IO) {
+                db.getSlamCapturesForSession(session.id)
+            }
             _activePoints.value = pts
             _surfacePatches.value = patches
             _activePhotos.value = photos
+            _activeSlamCaptures.value = slams
             rebuildTerrainNow(pts, patches, session)
         }
     }
@@ -241,7 +250,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             if (session != null) {
                 _activeSession.value = session
                 _activePoints.value = emptyList()
-                _activePhotos.value = emptyList()
+                _activePhotos.value = emptyList(); _activeSlamCaptures.value = emptyList()
                 _surfacePatches.value = emptyList()
                 _terrainModel.value = null
                 startRecordingOnSession(session)
@@ -519,7 +528,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         if (session != null) {
             _activeSession.value = session
             _activePoints.value = emptyList()
-            _activePhotos.value = emptyList()
+            _activePhotos.value = emptyList(); _activeSlamCaptures.value = emptyList()
             _surfacePatches.value = emptyList()
             _terrainModel.value = null
         }
@@ -902,7 +911,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
                     session = _sessions.value.firstOrNull { it.id == id }
                     _activeSession.value = session
                     _activePoints.value = emptyList()
-                    _activePhotos.value = emptyList()
+                    _activePhotos.value = emptyList(); _activeSlamCaptures.value = emptyList()
                     _surfacePatches.value = emptyList()
                 }
                 if (session != null) {
@@ -1073,7 +1082,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
             if (_activeSession.value?.id == session.id) {
                 _activeSession.value = null
                 _activePoints.value = emptyList()
-                _activePhotos.value = emptyList()
+                _activePhotos.value = emptyList(); _activeSlamCaptures.value = emptyList()
                 _surfacePatches.value = emptyList()
                 _terrainModel.value = null
             }
@@ -1135,7 +1144,7 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
                 if (session != null) {
                     _activeSession.value = session
                     _activePoints.value = emptyList()
-                    _activePhotos.value = emptyList()
+                    _activePhotos.value = emptyList(); _activeSlamCaptures.value = emptyList()
                     _surfacePatches.value = emptyList()
                 }
             } else if (session.originLat == 0.0 && session.originLon == 0.0 && hasPos) {
@@ -1254,6 +1263,103 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ==================== KV-SLAM Synchronized Video + Telemetry Capture ====================
+
+    data class PreparedSlamTarget(
+        val session: SurveySession,
+        val captureNumber: Int,
+        val captureCode: String,
+        val directoryName: String,
+        val captureDir: File
+    )
+
+    suspend fun prepareSlamCaptureTarget(startedAtMs: Long): PreparedSlamTarget? {
+        val session = ensureWritableSession() ?: return null
+        val app = getApplication<Application>()
+        val existing = withContext(Dispatchers.IO) { db.getSlamCapturesForSession(session.id) }
+        val nextNum = (existing.maxOfOrNull { it.captureNumber } ?: 0) + 1
+        val code = String.format(Locale.US, "S%03d", nextNum)
+        val dirName = SlamCaptureWriter.createCaptureDirectoryName(code, startedAtMs)
+        val dir = File(app.filesDir, "survey_slam/session_${session.id}/$dirName").apply { mkdirs() }
+        return PreparedSlamTarget(
+            session = session,
+            captureNumber = nextNum,
+            captureCode = code,
+            directoryName = dirName,
+            captureDir = dir
+        )
+    }
+
+    fun saveCompletedSlamCapture(
+        target: PreparedSlamTarget,
+        startedAtMs: Long,
+        width: Int,
+        height: Int,
+        fps: Int,
+        stats: SlamCaptureWriter.FinishStats
+    ) {
+        viewModelScope.launch {
+            var session = target.session
+            if (session.originLat == 0.0 && session.originLon == 0.0 &&
+                (stats.effectiveOriginLat != 0.0 || stats.effectiveOriginLon != 0.0)
+            ) {
+                withContext(Dispatchers.IO) {
+                    db.updateSessionOrigin(session.id, stats.effectiveOriginLat, stats.effectiveOriginLon)
+                }
+                session = session.copy(
+                    originLat = stats.effectiveOriginLat,
+                    originLon = stats.effectiveOriginLon
+                )
+                if (_activeSession.value?.id == session.id) {
+                    _activeSession.value = session
+                }
+            }
+            val capture = SlamCapture(
+                sessionId = session.id,
+                captureNumber = target.captureNumber,
+                captureCode = target.captureCode,
+                directoryName = target.directoryName,
+                directoryPath = target.captureDir.absolutePath,
+                startedAtMs = startedAtMs,
+                durationMs = stats.durationMs,
+                width = width,
+                height = height,
+                fps = fps,
+                telemetrySampleCount = stats.telemetrySampleCount,
+                hasGnssAnchor = stats.hasGnssAnchor,
+                videoSizeBytes = stats.videoSizeBytes,
+                note = "KV-SLAM ${width}x${height}@${fps}fps"
+            )
+            val insertedId = withContext(Dispatchers.IO) { db.insertSlamCapture(capture) }
+            val saved = capture.copy(id = insertedId)
+            if (_activeSession.value?.id == session.id) {
+                _activeSlamCaptures.value = _activeSlamCaptures.value + saved
+            }
+            refreshSessions()
+            val sec = stats.durationMs / 1000.0
+            val mb = stats.videoSizeBytes / (1024.0 * 1024.0)
+            showToast(
+                String.format(
+                    Locale.US,
+                    "已保存 SLAM 扫描 %s (%.1fs · %d条遥测 · %.1fMB)",
+                    saved.captureCode,
+                    sec,
+                    saved.telemetrySampleCount,
+                    mb
+                )
+            )
+        }
+    }
+
+    fun deleteSlamCapture(capture: SlamCapture) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { db.deleteSlamCapture(capture) }
+            _activeSlamCaptures.value = _activeSlamCaptures.value.filterNot { it.id == capture.id }
+            refreshSessions()
+            showToast("已删除 SLAM 扫描 ${capture.captureCode}")
+        }
+    }
+
     fun buildPhotoShareIntent(photo: SurveyPhoto): Intent? {
         val file = File(photo.filePath)
         if (!file.exists()) {
@@ -1284,7 +1390,8 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
                     val session = db.getAllSessions().firstOrNull { it.id == id } ?: error("测区不存在")
                     val photos = db.getPhotosForSession(id)
                     val points = db.getPointsForSession(id)
-                    check(points.isNotEmpty() || photos.isNotEmpty()) { "测区为空" }
+                    val slams = db.getSlamCapturesForSession(id)
+                    check(points.isNotEmpty() || photos.isNotEmpty() || slams.isNotEmpty()) { "测区为空" }
                     val cfg = _settings.value
                     val terrain = TerrainEngine.buildTerrainModel(
                         points = points, originLat = session.originLat, originLon = session.originLon,
@@ -1299,8 +1406,15 @@ class SurveyViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     val stream = app.contentResolver.openOutputStream(target) ?: error("无法写入文件")
                     stream.use {
-                        SurveyExporter.writeBundle(it, File(app.filesDir, "survey_photos/session_$id"),
-                            session, points, terrain, photos)
+                        SurveyExporter.writeBundle(
+                            it,
+                            File(app.filesDir, "survey_photos/session_$id"),
+                            session,
+                            points,
+                            terrain,
+                            photos,
+                            slams
+                        )
                     }
                     target
                 }

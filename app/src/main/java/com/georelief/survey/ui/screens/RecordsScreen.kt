@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Terrain
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -80,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.georelief.survey.data.ExportFormat
 import com.georelief.survey.domain.fusion.OrientationMath
+import com.georelief.survey.domain.model.SlamCapture
 import com.georelief.survey.domain.model.SurveyPhoto
 import com.georelief.survey.domain.model.SurveyPoint
 import com.georelief.survey.domain.model.SurveySession
@@ -103,6 +105,7 @@ fun RecordsScreen(
     activeSession: SurveySession?,
     activePoints: List<SurveyPoint>,
     activePhotos: List<SurveyPhoto> = emptyList(),
+    activeSlamCaptures: List<SlamCapture> = emptyList(),
     isActive: Boolean = true,
     onSelectSession: (SurveySession) -> Unit,
     onDeleteSession: (SurveySession) -> Unit,
@@ -114,6 +117,7 @@ fun RecordsScreen(
     onGetExportContent: (ExportFormat) -> String?,
     onSharePhoto: (SurveyPhoto) -> Intent? = { null },
     onDeletePhoto: (SurveyPhoto) -> Unit = {},
+    onDeleteSlamCapture: (SlamCapture) -> Unit = {},
     onMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -198,7 +202,7 @@ fun RecordsScreen(
         }
 
         // Active Session Export Hero Card
-        if (activeSession != null && (activePoints.isNotEmpty() || activePhotos.isNotEmpty())) {
+        if (activeSession != null && (activePoints.isNotEmpty() || activePhotos.isNotEmpty() || activeSlamCaptures.isNotEmpty())) {
             item(key = "active-export-card", contentType = "hero") {
                 AnimatedContent(
                     targetState = activeSession.id,
@@ -242,8 +246,9 @@ fun RecordsScreen(
                                     color = cs.surface.copy(alpha = 0.35f),
                                     shape = CircleShape
                                 ) {
+                                    val slamBadge = if (activeSlamCaptures.isNotEmpty()) " · ${activeSlamCaptures.size}扫描" else ""
                                     Text(
-                                        text = "${activePoints.size}点 · ${activePhotos.size}图",
+                                        text = "${activePoints.size}点 · ${activePhotos.size}图$slamBadge",
                                         color = cs.onPrimaryContainer,
                                         fontFamily = FontFamily.Monospace,
                                         style = TextStyle(fontFeatureSettings = "tnum"),
@@ -264,7 +269,7 @@ fun RecordsScreen(
                             )
 
                             Text(
-                                text = "ZIP 含原图、定位表与 GeoJSON；地形生成后附带 DEM (.asc) 与 3D (.obj)。分享前请确认位置与照片可公开。",
+                                text = "ZIP 含原图、SLAM 扫描视频与同步遥测、定位表及 GeoJSON；导入电脑端 GeoRelief Desktop 即可一键 KV-SLAM 三维重建。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = cs.onPrimaryContainer.copy(alpha = 0.78f),
                                 lineHeight = 16.sp
@@ -403,8 +408,9 @@ fun RecordsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             val photoTag = if (s.photoCount > 0) " · ${s.photoCount} 图" else ""
+                            val slamTag = if (s.slamCount > 0) " · ${s.slamCount} 扫描" else ""
                             Text(
-                                text = "${s.pointCount} 点$photoTag · ${dateFmt.format(Date(s.updatedAtMs))}",
+                                text = "${s.pointCount} 点$photoTag$slamTag · ${dateFmt.format(Date(s.updatedAtMs))}",
                                 color = if (selected) cs.onSecondaryContainer.copy(alpha = 0.78f) else cs.onSurfaceVariant,
                                 fontFamily = FontFamily.Monospace,
                                 style = TextStyle(fontFeatureSettings = "tnum"),
@@ -417,6 +423,85 @@ fun RecordsScreen(
                                 contentDescription = "删除",
                                 tint = cs.error.copy(alpha = 0.82f),
                                 modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active Session KV-SLAM Scans
+        if (activeSlamCaptures.isNotEmpty()) {
+            item(key = "slam-header", contentType = "header") {
+                SectionHeader(
+                    title = "KV-SLAM 三维扫描",
+                    badge = "${activeSlamCaptures.size}",
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+            items(activeSlamCaptures, key = { "slam-${it.id}" }, contentType = { "slam-row" }) { sc ->
+                Surface(
+                    color = cs.surfaceContainerLow,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.18f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateItem(placementSpec = GeoMotion.page())
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Surface(
+                            color = cs.tertiaryContainer,
+                            shape = CircleShape,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Default.Videocam,
+                                    contentDescription = null,
+                                    tint = cs.onTertiaryContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            val gnssTag = if (sc.hasGnssAnchor) "GNSS已锚定" else "纯视觉"
+                            Text(
+                                text = "${sc.captureCode} · ${sc.width}×${sc.height}@${sc.fps}fps · $gnssTag",
+                                color = cs.onSurface,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val durSec = sc.durationMs / 1000.0
+                            val mb = sc.videoSizeBytes / (1024.0 * 1024.0)
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "%.1fs · %d 遥测帧 · %.1f MB · %s",
+                                    durSec,
+                                    sc.telemetrySampleCount,
+                                    mb,
+                                    dateFmt.format(Date(sc.startedAtMs))
+                                ),
+                                color = cs.onSurfaceVariant,
+                                fontFamily = FontFamily.Monospace,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                fontSize = 11.sp
+                            )
+                        }
+                        IconButton(onClick = { onDeleteSlamCapture(sc) }) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = "删除扫描",
+                                tint = cs.error.copy(alpha = 0.82f),
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }

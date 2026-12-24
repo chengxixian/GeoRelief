@@ -545,6 +545,7 @@ private fun RecordsTabRoute(
     val activeSession by viewModel.activeSession.collectAsState()
     val activePoints by viewModel.activePoints.collectAsState()
     val activePhotos by viewModel.activePhotos.collectAsState()
+    val activeSlamCaptures by viewModel.activeSlamCaptures.collectAsState()
     val packing by viewModel.packing.collectAsState()
 
     RecordsScreen(
@@ -552,6 +553,7 @@ private fun RecordsTabRoute(
         activeSession = activeSession,
         activePoints = activePoints,
         activePhotos = activePhotos,
+        activeSlamCaptures = activeSlamCaptures,
         isActive = isActive,
         onSelectSession = viewModel::selectSession,
         onDeleteSession = viewModel::deleteSession,
@@ -569,6 +571,7 @@ private fun RecordsTabRoute(
         onGetExportContent = viewModel::exportContentString,
         onSharePhoto = viewModel::buildPhotoShareIntent,
         onDeletePhoto = viewModel::deletePhoto,
+        onDeleteSlamCapture = viewModel::deleteSlamCapture,
         onMessage = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
     )
 }
@@ -579,11 +582,15 @@ private fun CameraOverlayRoute(
     onClose: () -> Unit
 ) {
     val activePhotos by viewModel.activePhotos.collectAsState()
+    val activeSlamCaptures by viewModel.activeSlamCaptures.collectAsState()
     SurveyCameraScreen(
         telemetryFlow = viewModel.telemetry,
         orientationFlow = viewModel.orientation,
         onSnapshotTelemetry = viewModel::snapshotTelemetry,
         photoCount = activePhotos.size,
+        slamCount = activeSlamCaptures.size,
+        onPrepareSlamTarget = viewModel::prepareSlamCaptureTarget,
+        onSlamCaptureFinished = viewModel::saveCompletedSlamCapture,
         onClose = onClose,
         onPhotoCaptured = { bytes, snap, phyFocal, eq35, ts ->
             viewModel.saveInAppCapturedPhoto(
