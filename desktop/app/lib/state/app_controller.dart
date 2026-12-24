@@ -105,6 +105,8 @@ class AppController extends ChangeNotifier {
     await WindowsNativeBridge.saveSettings({'hf_mirror': mirror});
   }
 
+  bool get engineReady => engine.status == EngineLifecycle.ready;
+
   bool get cudaAvailable => systemInfo?.cudaAvailable ?? engine.nvidiaDetected;
 
   bool get effectiveUsesCpu =>

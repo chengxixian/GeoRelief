@@ -4,16 +4,18 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import os
 import platform
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -29,18 +31,9 @@ from kv_slam.backbones.registry import (
     list_all_models,
 )
 from kv_slam.config import KVSlamConfig
-from kv_slam.georef import inspect_and_load_input
-from kv_slam.pipeline import KVSlamPipeline, PipelineProgress, PipelineResult
-from kv_slam.postprocess import (
-    export_colmap_sparse,
-    export_esri_asc_dem,
-    export_mesh_obj_glb,
-    export_ply,
-    export_trajectory_geojson,
-    export_trajectory_tum,
-    export_xyz,
-    save_kvmap_archive,
-)
+
+if TYPE_CHECKING:
+    from kv_slam.pipeline import KVSlamPipeline, PipelineProgress, PipelineResult
 
 app = FastAPI(title="GeoRelief Desktop KV-SLAM Engine", version=__version__)
 app.add_middleware(
@@ -87,13 +80,15 @@ class ExportRequest(BaseModel):
 
 class JobState:
     def __init__(self, job_id: str, cfg: KVSlamConfig, source_path: str) -> None:
+        from kv_slam.pipeline import KVSlamPipeline
+
         self.job_id = job_id
         self.cfg = cfg
         self.source_path = source_path
-        self.pipeline = KVSlamPipeline(cfg)
+        self.pipeline: "KVSlamPipeline" = KVSlamPipeline(cfg)
         self.status: str = "queued"
         self.latest_progress: Optional[dict] = None
-        self.result: Optional[PipelineResult] = None
+        self.result: Optional["PipelineResult"] = None
         self.error: Optional[str] = None
         self.subscribers: List[asyncio.Queue] = []
 
@@ -206,6 +201,8 @@ def api_delete_model(model_id: str) -> dict:
 
 @app.post("/api/inspect")
 def api_inspect_input(req: InspectRequest) -> dict:
+    from kv_slam.georef import inspect_and_load_input
+
     try:
         info = inspect_and_load_input(req.path, slam_capture_name=req.slam_capture_name)
     except Exception as exc:
@@ -287,11 +284,13 @@ def api_start_job(req: StartJobRequest) -> dict:
     _JOBS[job_id] = job
 
     def _run_worker():
+        from kv_slam.georef import inspect_and_load_input
+
         job.status = "running"
         try:
             info = inspect_and_load_input(req.source_path, slam_capture_name=req.slam_capture_name)
 
-            def _on_prog(p: PipelineProgress):
+            def _on_prog(p: "PipelineProgress"):
                 _broadcast(job, {"type": "progress", "job_id": job_id, **asdict(p)})
 
             res = job.pipeline.run(info, progress_cb=_on_prog)
@@ -312,7 +311,7 @@ def api_start_job(req: StartJobRequest) -> dict:
     return {"job_id": job_id, "status": "started"}
 
 
-def _summarize_result(res: PipelineResult) -> dict:
+def _summarize_result(res: "PipelineResult") -> dict:
     return {
         "session_name": res.session_name,
         "image_size": list(res.image_size),
@@ -406,6 +405,17 @@ def api_get_dem(job_id: str) -> dict:
 
 @app.post("/api/jobs/{job_id}/export")
 def api_export_job(job_id: str, req: ExportRequest) -> dict:
+    from kv_slam.postprocess import (
+        export_colmap_sparse,
+        export_esri_asc_dem,
+        export_mesh_obj_glb,
+        export_ply,
+        export_trajectory_geojson,
+        export_trajectory_tum,
+        export_xyz,
+        save_kvmap_archive,
+    )
+
     job = _JOBS.get(job_id)
     if not job or not job.result:
         raise HTTPException(status_code=404, detail="暂无可导出的重建结果")
@@ -498,6 +508,33 @@ async def ws_job_stream(websocket: WebSocket, job_id: str) -> None:
             job.subscribers.remove(q)
 
 
+def _start_parent_watchdog(parent_pid: int) -> None:
+    """Exit cleanly as soon as the parent Flutter desktop app exits (zero orphaned Python processes)."""
+    if parent_pid <= 0:
+        return
+
+    def _watch() -> None:
+        if os.name == "nt":
+            SYNCHRONIZE = 0x00100000
+            INFINITE = 0xFFFFFFFF
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, parent_pid)
+            if handle:
+                try:
+                    kernel32.WaitForSingleObject(handle, INFINITE)
+                finally:
+                    kernel32.CloseHandle(handle)
+                os._exit(0)
+        while True:
+            time.sleep(2.0)
+            try:
+                os.kill(parent_pid, 0)
+            except OSError:
+                os._exit(0)
+
+    threading.Thread(target=_watch, daemon=True, name="parent-pid-watchdog").start()
+
+
 def main() -> None:
     import argparse
     import uvicorn
@@ -505,7 +542,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="GeoRelief Desktop KV-SLAM Engine Server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18765)
+    parser.add_argument("--parent-pid", type=int, default=0)
     args = parser.parse_args()
+    if args.parent_pid > 0:
+        _start_parent_watchdog(args.parent_pid)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

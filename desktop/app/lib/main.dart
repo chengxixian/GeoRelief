@@ -73,6 +73,8 @@ class _MainShellState extends State<_MainShell> {
     final c = widget.controller;
     final cs = Theme.of(context).colorScheme;
     final engineReady = c.engine.status == EngineLifecycle.ready;
+    final engineConnecting = c.engine.isConnecting;
+    final showSetupWizard = c.engine.needsFirstTimeSetup && _selectedIndex != 4;
 
     return Scaffold(
       body: Row(
@@ -146,35 +148,45 @@ class _MainShellState extends State<_MainShell> {
                   padding: const EdgeInsets.only(bottom: 16),
                   child: Tooltip(
                     message: c.engine.statusMessage,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: engineReady
-                            ? cs.primaryContainer.withValues(alpha: 0.7)
-                            : cs.errorContainer.withValues(alpha: 0.7),
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 7,
-                            height: 7,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: engineReady ? const Color(0xFF16A34A) : cs.error,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(14),
+                      onTap: () => setState(() => _selectedIndex = 4),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: engineReady
+                              ? cs.primaryContainer.withValues(alpha: 0.7)
+                              : (engineConnecting
+                                  ? cs.secondaryContainer.withValues(alpha: 0.75)
+                                  : cs.errorContainer.withValues(alpha: 0.7)),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 7,
+                              height: 7,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: engineReady
+                                    ? const Color(0xFF16A34A)
+                                    : (engineConnecting ? cs.primary : cs.error),
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            engineReady ? '就绪' : '配置',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              color: engineReady ? cs.onPrimaryContainer : cs.onErrorContainer,
+                            const SizedBox(width: 5),
+                            Text(
+                              engineReady ? '就绪' : (engineConnecting ? '启动中' : '配置'),
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: engineReady
+                                    ? cs.onPrimaryContainer
+                                    : (engineConnecting ? cs.onSecondaryContainer : cs.onErrorContainer),
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -187,6 +199,15 @@ class _MainShellState extends State<_MainShell> {
           Expanded(
             child: Column(
               children: [
+                if (c.engine.status == EngineLifecycle.error && c.engine.hasLocalRuntime)
+                  MaterialBanner(
+                    backgroundColor: cs.errorContainer,
+                    content: Text(c.engine.statusMessage, style: TextStyle(color: cs.onErrorContainer, fontSize: 13)),
+                    actions: [
+                      TextButton(onPressed: c.engine.startSidecar, child: const Text('重试启动引擎')),
+                      TextButton(onPressed: () => setState(() => _selectedIndex = 4), child: const Text('打开设置')),
+                    ],
+                  ),
                 if (c.bannerMessage != null)
                   MaterialBanner(
                     backgroundColor: cs.secondaryContainer,
@@ -198,7 +219,7 @@ class _MainShellState extends State<_MainShell> {
                 Expanded(
                   child: Padding(
                     padding: const EdgeInsets.all(20),
-                    child: !engineReady && _selectedIndex != 4
+                    child: showSetupWizard
                         ? SetupWizardScreen(engine: c.engine)
                         : AnimatedSwitcher(
                             duration: const Duration(milliseconds: 220),

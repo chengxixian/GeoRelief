@@ -58,25 +58,43 @@ class EngineManager extends ChangeNotifier {
         : p.join(userDataDir, 'venv');
   }
 
+  bool get hasLocalRuntime => resolvedEngineDir != null && resolvedPython != null;
+
+  /// Only show the first-run setup wizard when no local Python/PyTorch runtime is installed,
+  /// or while actively running guided setup — NEVER during normal app relaunch startup!
+  bool get needsFirstTimeSetup =>
+      status == EngineLifecycle.needsSetup ||
+      status == EngineLifecycle.settingUp ||
+      (status == EngineLifecycle.error && !hasLocalRuntime);
+
+  bool get isConnecting => status == EngineLifecycle.probing || status == EngineLifecycle.starting;
+
   Future<void> initialize() async {
-    status = EngineLifecycle.probing;
-    statusMessage = '正在检测硬件与本地 KV-SLAM 引擎...';
-    notifyListeners();
-
-    await _probeNvidiaGpu();
-
-    // 1. Check if an external/already-running sidecar is alive on port 18765
-    if (await api.checkHealth()) {
-      status = EngineLifecycle.ready;
-      statusMessage = '已连接至本地 KV-SLAM 引擎';
-      notifyListeners();
-      return;
-    }
-
+    // 1. Resolve local engine & Python synchronously (<1ms) so returning users go straight
+    //    into the workspace without ever flashing the first-run setup wizard.
     resolvedEngineDir = _findEngineDir();
     resolvedPython = _findReadyPython();
 
+    status = hasLocalRuntime ? EngineLifecycle.starting : EngineLifecycle.probing;
+    statusMessage = hasLocalRuntime
+        ? '正在启动本地 KV-SLAM 引擎...'
+        : '正在检测硬件与本地 KV-SLAM 引擎...';
+    notifyListeners();
+
+    // Probe NVIDIA GPU in parallel so nvidia-smi never blocks startup
+    final gpuFuture = _probeNvidiaGpu();
+
+    // 2. Quick check if an existing sidecar is already healthy on port 18765
+    if (await api.checkHealth(timeout: const Duration(milliseconds: 500))) {
+      status = EngineLifecycle.ready;
+      statusMessage = '已连接至本地 KV-SLAM 引擎';
+      notifyListeners();
+      unawaited(gpuFuture);
+      return;
+    }
+
     if (resolvedEngineDir == null) {
+      await gpuFuture;
       status = EngineLifecycle.error;
       statusMessage = '未找到 KV-SLAM 引擎代码目录 (desktop/engine)';
       notifyListeners();
@@ -84,12 +102,14 @@ class EngineManager extends ChangeNotifier {
     }
 
     if (resolvedPython == null) {
+      await gpuFuture;
       status = EngineLifecycle.needsSetup;
       statusMessage = '首次启动：尚未检测到 PyTorch + KV-SLAM 运行时，请点击一键配置环境';
       notifyListeners();
       return;
     }
 
+    unawaited(gpuFuture);
     await startSidecar();
   }
 
@@ -180,17 +200,26 @@ class EngineManager extends ChangeNotifier {
     try {
       _serverProc = await Process.start(
         py,
-        ['-m', 'server.app', '--host', '127.0.0.1', '--port', '18765'],
+        [
+          '-m',
+          'server.app',
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '18765',
+          '--parent-pid',
+          pid.toString(),
+        ],
         workingDirectory: eng,
         environment: env,
       );
       _serverProc!.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen(_appendLog);
       _serverProc!.stderr.transform(utf8.decoder).transform(const LineSplitter()).listen(_appendLog);
 
-      // Wait up to 25 seconds for FastAPI health endpoint
-      for (int i = 0; i < 50; i++) {
-        await Future.delayed(const Duration(milliseconds: 500));
-        if (await api.checkHealth()) {
+      // Fast 150ms polling (with lazy-import FastAPI startup this typically completes in ~350-600ms)
+      for (int i = 0; i < 160; i++) {
+        await Future.delayed(const Duration(milliseconds: 150));
+        if (await api.checkHealth(timeout: const Duration(milliseconds: 500))) {
           status = EngineLifecycle.ready;
           statusMessage = 'KV-SLAM 引擎已就绪';
           notifyListeners();
@@ -198,7 +227,7 @@ class EngineManager extends ChangeNotifier {
         }
       }
       status = EngineLifecycle.error;
-      statusMessage = '引擎启动超时，请查看下方日志';
+      statusMessage = '引擎启动超时，请点击重试或在设置中检查运行时';
       notifyListeners();
     } catch (e) {
       status = EngineLifecycle.error;

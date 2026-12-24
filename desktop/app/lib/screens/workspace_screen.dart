@@ -384,9 +384,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                         label: const Text('停止重建并保存已处理成果'),
                       )
                     : FilledButton.icon(
-                        onPressed: info == null ? null : c.startReconstruction,
-                        icon: const Icon(Icons.play_arrow_rounded, size: 22),
-                        label: const Text('一键启动 KV-SLAM 三维重建'),
+                        onPressed: (info == null || !c.engineReady) ? null : c.startReconstruction,
+                        icon: Icon(
+                          c.engineReady ? Icons.play_arrow_rounded : Icons.hourglass_top_rounded,
+                          size: 22,
+                        ),
+                        label: Text(c.engineReady ? '一键启动 KV-SLAM 三维重建' : '本地引擎启动中，请稍候...'),
                       ),
               ),
             ],

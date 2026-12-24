@@ -13,9 +13,9 @@ class SlamApiClient {
 
   String get wsBaseUrl => baseUrl.replaceFirst('http://', 'ws://').replaceFirst('https://', 'wss://');
 
-  Future<bool> checkHealth() async {
+  Future<bool> checkHealth({Duration timeout = const Duration(seconds: 2)}) async {
     try {
-      final res = await _http.get(Uri.parse('$baseUrl/api/health')).timeout(const Duration(seconds: 2));
+      final res = await _http.get(Uri.parse('$baseUrl/api/health')).timeout(timeout);
       return res.statusCode == 200;
     } catch (_) {
       return false;

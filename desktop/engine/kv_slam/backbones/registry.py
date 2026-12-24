@@ -6,11 +6,11 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 
-import torch
-
-from .base import GeometryBackbone
+if TYPE_CHECKING:
+    import torch
+    from .base import GeometryBackbone
 
 
 @dataclass(frozen=True)
@@ -155,11 +155,13 @@ def delete_model(model_id: str) -> bool:
 
 def create_backbone(
     model_id: str,
-    device: Optional[torch.device] = None,
+    device: Optional["torch.device"] = None,
     dtype_name: str = "bfloat16",
     hf_endpoint: Optional[str] = None,
     allow_noncommercial: bool = False,
-) -> GeometryBackbone:
+) -> "GeometryBackbone":
+    import torch
+
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 

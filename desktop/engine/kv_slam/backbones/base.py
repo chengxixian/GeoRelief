@@ -5,9 +5,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 
 @dataclass
@@ -72,5 +73,7 @@ class GeometryBackbone(ABC):
         """Two-view bidirectional inference for loop closure geometric verification (Sec. 3.6)."""
 
     def unload(self) -> None:
+        import torch
+
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

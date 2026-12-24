@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:georelief_desktop/theme/georelief_theme.dart';
 import 'package:georelief_desktop/models/slam_models.dart';
 import 'package:georelief_desktop/state/app_controller.dart';
+import 'package:georelief_desktop/services/engine_manager.dart';
 import 'package:georelief_desktop/screens/settings_screen.dart';
 import 'package:georelief_desktop/screens/workspace_screen.dart';
 import 'package:georelief_desktop/widgets/point_cloud_viewport.dart';
@@ -81,5 +82,28 @@ void main() {
     );
     expect(find.text('PyTorch 与 KV-SLAM 运行时安装'), findsOneWidget);
     expect(find.text('一键安装 / 切换 PyTorch'), findsOneWidget);
+  });
+
+  test('EngineManager does not show first-run setup wizard during normal cold-start', () {
+    final ctrl = AppController();
+    addTearDown(ctrl.dispose);
+
+    ctrl.engine.resolvedEngineDir = 'engine';
+    ctrl.engine.resolvedPython = 'python.exe';
+
+    ctrl.engine.status = EngineLifecycle.probing;
+    expect(ctrl.engine.needsFirstTimeSetup, isFalse);
+
+    ctrl.engine.status = EngineLifecycle.starting;
+    expect(ctrl.engine.needsFirstTimeSetup, isFalse);
+
+    ctrl.engine.status = EngineLifecycle.ready;
+    expect(ctrl.engine.needsFirstTimeSetup, isFalse);
+
+    ctrl.engine.status = EngineLifecycle.needsSetup;
+    expect(ctrl.engine.needsFirstTimeSetup, isTrue);
+
+    ctrl.engine.status = EngineLifecycle.settingUp;
+    expect(ctrl.engine.needsFirstTimeSetup, isTrue);
   });
 }
