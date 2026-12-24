@@ -55,6 +55,19 @@ MODEL_CATALOG: Dict[str, ModelSpec] = {
         accuracy_tier="高",
         description="默认推荐模型：Apache-2.0 协议与 GPL v3 完全兼容，在 8GB 显存上兼顾高精度与实时重建。",
     ),
+    "vggt-1b": ModelSpec(
+        id="vggt-1b",
+        display_name="VGGT-1B (Meta 高精度多视图 / Meta VGGT 协议)",
+        repo_id="facebook/VGGT-1B",
+        license="VGGT-License (Research/AUP)",
+        commercial_ok=False,
+        gpl_bundle_allowed=False,
+        size_mb=4800,
+        recommended_vram_gb=8.0,
+        speed_tier="标准 (10-25 FPS)",
+        accuracy_tier="极高 (1B 参数)",
+        description="Meta AI 开源的 10 亿参数几何基础模型，采用 24 层交替全局注意力原生支持 KV-Cache；遵循 Meta VGGT 协议（不随 GPL 安装包分发），需确认协议后自行拉取。",
+    ),
     "pi3x": ModelSpec(
         id="pi3x",
         display_name="π³X (论文原版高精度 / 仅限非商用 CC BY-NC 4.0)",
@@ -87,13 +100,16 @@ def get_local_model_dir(model_id: str) -> Path:
 
 def is_model_downloaded(model_id: str) -> bool:
     d = get_local_model_dir(model_id)
-    return (d / "model.safetensors").is_file() and (d / "config.json").is_file()
+    has_wt = (d / "model.safetensors").is_file() or (d / "model.pt").is_file()
+    return has_wt and (d / "config.json").is_file()
 
 
 def get_model_status(model_id: str) -> dict:
     spec = MODEL_CATALOG[model_id]
     local_dir = get_local_model_dir(model_id)
     wt = local_dir / "model.safetensors"
+    if not wt.is_file():
+        wt = local_dir / "model.pt"
     downloaded = wt.is_file() and (local_dir / "config.json").is_file()
     actual_mb = round(wt.stat().st_size / (1024 * 1024), 1) if wt.is_file() else 0.0
     data = asdict(spec)
@@ -105,6 +121,40 @@ def get_model_status(model_id: str) -> dict:
 
 def list_all_models() -> List[dict]:
     return [get_model_status(mid) for mid in MODEL_CATALOG]
+
+
+def _ensure_vggt_package(progress_cb: Optional[Callable[[float, str], None]] = None) -> None:
+    """Install upstream facebookresearch/vggt package on demand (never bundled in GPL-3.0 repo)."""
+    try:
+        import vggt  # noqa: F401
+        return
+    except ImportError:
+        pass
+    import subprocess
+    import sys
+
+    if progress_cb:
+        progress_cb(0.92, "正在安装 VGGT 模型代码包 (facebookresearch/vggt)...")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-deps",
+            "https://github.com/facebookresearch/vggt/archive/refs/heads/main.zip",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        raise RuntimeError(
+            "VGGT 权重已下载，但自动安装 facebookresearch/vggt 代码包失败（请检查网络/GitHub 连接，或手动执行 "
+            "pip install --no-deps https://github.com/facebookresearch/vggt/archive/refs/heads/main.zip）。\n"
+            f"详情: {err_tail}"
+        )
 
 
 def download_model(
@@ -138,6 +188,11 @@ def download_model(
             local_dir=str(target_dir),
             endpoint=endpoint,
         )
+
+    # Auto-install optional upstream model definition package (not bundled in GPL-3.0 repo)
+    if model_id == "vggt-1b":
+        _ensure_vggt_package(progress_cb)
+
     if progress_cb:
         progress_cb(1.0, f"{spec.display_name} 下载完成")
     return target_dir
@@ -186,6 +241,13 @@ def create_backbone(
         from .da3_kv import DA3KVBackbone
 
         return DA3KVBackbone(model_id=model_id, model_dir=local_dir, device=device, dtype=dtype)
+    if model_id == "vggt-1b":
+        if not allow_noncommercial:
+            raise PermissionError("VGGT-1B 遵循 Meta VGGT 协议，必须显式确认第三方协议开关。")
+        _ensure_vggt_package()
+        from .vggt_kv import VGGTKVBackbone
+
+        return VGGTKVBackbone(model_dir=local_dir, device=device, dtype=dtype)
     if model_id == "pi3x":
         if not allow_noncommercial:
             raise PermissionError("π³X 权重遵循 CC BY-NC 4.0，必须显式启用非商用确认开关。")

@@ -184,16 +184,17 @@ def select_historical_support_views(
         _add(kid)
 
     cur_center = cur_pose_world[:3, 3]
-    spatial_cands: List[Tuple[float, int]] = []
-    for kid in all_kf_ids:
-        if kid in seen:
-            continue
-        dist = float(np.linalg.norm(kf_poses_world[kid][:3, 3] - cur_center))
-        if dist <= cfg.r_sp:
-            spatial_cands.append((dist, kid))
-    spatial_cands.sort(key=lambda x: x[0])
-    for _, kid in spatial_cands:
-        _add(kid)
+    unseen_ids = [kid for kid in all_kf_ids if kid not in seen]
+    if unseen_ids:
+        centers = np.array([kf_poses_world[kid][:3, 3] for kid in unseen_ids], dtype=np.float64)
+        dists = np.linalg.norm(centers - cur_center[None, :], axis=1)
+        near_idx = np.where(dists <= cfg.r_sp)[0]
+        if len(near_idx) > 0:
+            order = near_idx[np.argsort(dists[near_idx])]
+            for idx in order:
+                _add(unseen_ids[int(idx)])
+                if len(pool) >= cfg.n_pool:
+                    break
 
     if not pool:
         return [], 0.0, 0.0

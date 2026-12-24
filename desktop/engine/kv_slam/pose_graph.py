@@ -141,20 +141,55 @@ class Sim3PoseGraph:
         M[:3, 3] *= inv_si
         return _sim3_log_fast(Z_inv @ M)
 
+    def edge_residual_norm(self, edge: Sim3FactorEdge) -> float:
+        if edge.i not in self.poses or edge.j not in self.poses:
+            return 0.0
+        lb = self.log_betas.get(edge.inference_id, 0.0)
+        r = self._edge_residual_fast(
+            _sim3_inv_fast(edge.Z_ij),
+            edge.gamma_wi,
+            edge.gamma_wj,
+            _sim3_inv_fast(self.poses[edge.i]),
+            self.poses[edge.j],
+            lb,
+        )
+        return float(np.linalg.norm(r))
+
     def _huber_weight(self, r_norm: float) -> float:
         d = self.huber_delta
         if r_norm <= d:
             return 1.0
         return d / max(r_norm, 1e-12)
 
+    def optimize_window(self, window_kf_ids: List[int], max_iters: int = 6, tol: float = 1e-4) -> float:
+        """O(1) constant-time sliding-window local PGO over the recent keyframes (pins window anchor)."""
+        win_set = set(window_kf_ids)
+        if len(win_set) <= 2:
+            self.pending_updates = 0
+            return 0.0
+        sub_edges = [e for e in self.edges if e.i in win_set and e.j in win_set]
+        if not sub_edges:
+            self.pending_updates = 0
+            return 0.0
+        return self._run_lm(sorted(win_set), sub_edges, max_iters=max_iters, tol=tol)
+
     def optimize(self, max_iters: int = 12, tol: float = 1e-5) -> float:
-        """Run fast Huber-weighted Levenberg-Marquardt optimization."""
+        """Run fast Huber-weighted Levenberg-Marquardt optimization over the full graph."""
         kf_ids = sorted(self.poses.keys())
-        if len(kf_ids) <= 1 or not self.edges:
+        return self._run_lm(kf_ids, self.edges, max_iters=max_iters, tol=tol)
+
+    def _run_lm(
+        self,
+        kf_ids: List[int],
+        edges: List[Sim3FactorEdge],
+        max_iters: int = 12,
+        tol: float = 1e-5,
+    ) -> float:
+        if len(kf_ids) <= 1 or not edges:
             self.pending_updates = 0
             return 0.0
 
-        inf_ids = sorted({e.inference_id for e in self.edges})
+        inf_ids = sorted({e.inference_id for e in edges})
         kf_to_idx = {kid: idx for idx, kid in enumerate(kf_ids)}
         inf_to_idx = {wid: idx for idx, wid in enumerate(inf_ids)}
 
@@ -176,7 +211,7 @@ class Sim3PoseGraph:
             dT_inv.append(_sim3_inv_fast(dt))
 
         active_edges = []
-        for e in self.edges:
+        for e in edges:
             if e.i in kf_to_idx and e.j in kf_to_idx:
                 active_edges.append((
                     e.i, e.j, e.inference_id,
@@ -199,9 +234,9 @@ class Sim3PoseGraph:
                 for wid in inf_ids:
                     col_w = n_pose_vars + inf_to_idx[wid]
                     lb = self.log_betas[wid]
-                    H_dense[col_w, col_w] += 0.1
-                    b[col_w] -= 0.1 * lb
-                    total_cost += 0.05 * (lb * lb)
+                    H_dense[col_w, col_w] += 0.5
+                    b[col_w] -= 0.5 * lb
+                    total_cost += 0.25 * (lb * lb)
             else:
                 rows_l: List[np.ndarray] = []
                 cols_l: List[np.ndarray] = []
@@ -211,9 +246,9 @@ class Sim3PoseGraph:
                 for wid in inf_ids:
                     col_w = n_pose_vars + inf_to_idx[wid]
                     lb = self.log_betas[wid]
-                    rows_l.append(np.array([col_w])); cols_l.append(np.array([col_w])); vals_l.append(np.array([0.1]))
-                    b[col_w] -= 0.1 * lb
-                    total_cost += 0.05 * (lb * lb)
+                    rows_l.append(np.array([col_w])); cols_l.append(np.array([col_w])); vals_l.append(np.array([0.5]))
+                    b[col_w] -= 0.5 * lb
+                    total_cost += 0.25 * (lb * lb)
 
             for ei, ej, wid, ci, cj, cw, Z_inv, g_wi, g_wj, w_edge in active_edges:
                 S_i_inv = pose_invs[ei]
@@ -301,15 +336,17 @@ class Sim3PoseGraph:
             trial_cost = 0.0
             for wid in inf_ids:
                 lb = new_betas[wid]
-                trial_cost += 0.05 * (lb * lb)
+                trial_cost += 0.25 * (lb * lb)
             for ei, ej, wid, _ci, _cj, _cw, Z_inv, g_wi, g_wj, w_edge in active_edges:
                 r = self._edge_residual_fast(Z_inv, g_wi, g_wj, new_invs[ei], new_poses[ej], new_betas[wid])
                 rn = float(np.linalg.norm(r))
                 trial_cost += 0.5 * w_edge * self._huber_weight(rn) * (rn * rn)
 
             if trial_cost < total_cost:
-                self.poses = new_poses
-                self.log_betas = new_betas
+                for kid, pose in new_poses.items():
+                    self.poses[kid] = pose
+                for wid, lb in new_betas.items():
+                    self.log_betas[wid] = lb
                 lam = max(lam * 0.3, 1e-7)
                 rel_improv = (total_cost - trial_cost) / max(total_cost, 1e-12)
                 prev_cost = trial_cost

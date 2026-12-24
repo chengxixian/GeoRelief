@@ -184,8 +184,13 @@ def umeyama_sim3(
     dst: np.ndarray,
     weights: Optional[np.ndarray] = None,
     with_scale: bool = True,
+    symmetric_scale: bool = False,
 ) -> np.ndarray:
-    """Weighted Umeyama alignment finding T in Sim(3) minimizing || s R src + t - dst ||^2."""
+    """Weighted Umeyama alignment finding T in Sim(3) minimizing || s R src + t - dst ||^2.
+
+    When symmetric_scale=True, uses the unbiased orthogonal scale sqrt(Var_w(Y) / Var_w(X))
+    to eliminate forward least-squares regression-dilution scale shrinkage over long SLAM sequences.
+    """
     X = np.asarray(src, dtype=np.float64)
     Y = np.asarray(dst, dtype=np.float64)
     assert X.shape == Y.shape and X.shape[1] == 3
@@ -220,7 +225,11 @@ def umeyama_sim3(
 
     R = U @ S @ Vt
     if with_scale:
-        s = float(np.trace(np.diag(D) @ S) / var_x)
+        if symmetric_scale:
+            var_y = float((w * (Yc * Yc).sum(axis=1)).sum())
+            s = math.sqrt(max(var_y, 1e-12) / var_x)
+        else:
+            s = float(np.trace(np.diag(D) @ S) / var_x)
         s = float(np.clip(s, 1e-4, 1e4))
     else:
         s = 1.0

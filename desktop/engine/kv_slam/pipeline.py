@@ -193,6 +193,12 @@ def resolve_compute_device(pref: str) -> torch.device:
     raise ValueError(f"不支持的计算设备选项: {pref}（可选: auto / cuda / cpu）")
 
 
+def _frame_sharpness(rgb_u8: np.ndarray) -> float:
+    """Fast Laplacian variance sharpness proxy to reject heavy whip-pan motion blur keyframes."""
+    gray = cv2.cvtColor(rgb_u8[::2, ::2], cv2.COLOR_RGB2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_32F).var())
+
+
 class KVSlamPipeline:
     """Implements KV-SLAM (Sec. 3 & 8) with GeoRelief georeferencing and streaming callbacks."""
 
@@ -224,23 +230,25 @@ class KVSlamPipeline:
         local_pointmaps: Dict[int, torch.Tensor],
         world_poses: Dict[int, np.ndarray],
         keyframes: Dict[int, KeyframeRecord],
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, float]:
         """
-        Robust Sim(3) local-to-world alignment using 3D scene pointmap correspondences across
-        active support views with 2-iteration Huber IRLS + depth-scale consistency guard.
+        Robust, unbiased Sim(3) local-to-world alignment using 3D scene pointmap correspondences
+        across active support views with 2-iteration Huber IRLS, symmetric orthogonal scale
+        (eliminating forward least-squares exponential scale collapse), and depth-scale guard.
 
-        Using 3D scene pointmaps instead of bare camera centers prevents catastrophic roll/scale
-        drift during straight-line walking, slow pans, or pure in-place rotations.
+        Returns:
+            (T_world_local, normalized_alignment_error)
         """
         if not active_ids:
-            return np.eye(4, dtype=np.float64)
+            return np.eye(4, dtype=np.float64), 0.0
         if len(active_ids) == 1:
             kid = active_ids[0]
-            return world_poses[kid] @ sim3_inv(local_poses[kid])
+            return world_poses[kid] @ sim3_inv(local_poses[kid]), 0.0
 
         src_3d: List[np.ndarray] = []
         dst_3d: List[np.ndarray] = []
         w_3d: List[np.ndarray] = []
+        depths_w: List[np.ndarray] = []
         expected_scales: List[float] = []
 
         for kid in active_ids:
@@ -281,34 +289,41 @@ class KVSlamPipeline:
             src_3d.append(p_loc_g)
             dst_3d.append(p_sto_w)
             w_3d.append(conf[valid])
+            depths_w.append(np.maximum(z_sto[valid] * s_w, 0.1))
 
         if src_3d:
             X = np.concatenate(src_3d, axis=0)
             Y = np.concatenate(dst_3d, axis=0)
             W = np.concatenate(w_3d, axis=0)
+            DW = np.concatenate(depths_w, axis=0)
             if len(X) >= 12:
-                # 2-iteration Huber IRLS Umeyama to reject moving objects & depth-edge outliers
-                T_est = umeyama_sim3(X, Y, weights=W, with_scale=True)
+                # 2-iteration Huber IRLS with UNBIASED symmetric scale sqrt(Var(Y)/Var(X))
+                T_est = umeyama_sim3(X, Y, weights=W, with_scale=True, symmetric_scale=True)
                 for _ in range(2):
                     X_proj = (T_est[:3, :3] @ X.T).T + T_est[:3, 3]
                     res = np.linalg.norm(X_proj - Y, axis=1)
                     med_res = max(float(np.median(res)), 1e-3)
-                    huber_w = np.where(res <= 2.0 * med_res, 1.0, (2.0 * med_res) / np.maximum(res, 1e-6))
-                    T_est = umeyama_sim3(X, Y, weights=W * huber_w, with_scale=True)
+                    huber_w = np.where(res <= 1.8 * med_res, 1.0, (1.8 * med_res) / np.maximum(res, 1e-6))
+                    T_est = umeyama_sim3(X, Y, weights=W * huber_w, with_scale=True, symmetric_scale=True)
 
-                # Scale consistency guard: prevent sudden single-frame scale explosion/collapse
+                # Scale consistency guard against log-symmetric expected depth scale
                 if expected_scales:
                     s_exp = float(np.median(expected_scales))
                     s_est, _, _ = sim3_to_sRt(T_est)
-                    if not (0.50 * s_exp <= s_est <= 2.0 * s_exp):
-                        T_se3 = umeyama_sim3(X * s_exp, Y, weights=W, with_scale=False)
-                        T_se3[:3, :3] *= s_exp
+                    if not (0.65 * s_exp <= s_est <= 1.55 * s_exp):
+                        # Blend / clamp safely to expected depth scale to stop single-frame scale drift
+                        s_safe = float(np.clip(s_est, 0.72 * s_exp, 1.38 * s_exp))
+                        T_se3 = umeyama_sim3(X * s_safe, Y, weights=W, with_scale=False)
+                        T_se3[:3, :3] *= s_safe
                         T_est = T_se3
-                return T_est
+
+                X_final = (T_est[:3, :3] @ X.T).T + T_est[:3, 3]
+                rel_err = float(np.median(np.linalg.norm(X_final - Y, axis=1) / DW))
+                return T_est, rel_err
 
         src_centers = np.stack([local_poses[k][:3, 3] for k in active_ids], axis=0)
         dst_centers = np.stack([world_poses[k][:3, 3] for k in active_ids], axis=0)
-        return umeyama_sim3(src_centers, dst_centers, with_scale=True)
+        return umeyama_sim3(src_centers, dst_centers, with_scale=True, symmetric_scale=True), 0.15
 
     def _fuse_historical_pointmap(
         self,
@@ -443,13 +458,17 @@ class KVSlamPipeline:
         tau_conf: float,
         max_total_pts: int = 36_000,
     ) -> Tuple[List[float], List[int]]:
-        """Rebuild clean live preview point cloud from globally-optimized world poses after PGO."""
+        """Rebuild clean live preview point cloud in O(1) time (capped at <=80 strided KFs)."""
         if not all_kf_ids:
             return [], []
-        per_kf = max(120, max_total_pts // len(all_kf_ids))
+        kf_step = max(1, len(all_kf_ids) // 80)
+        sampled_kfs = all_kf_ids[::kf_step]
+        if sampled_kfs[-1] != all_kf_ids[-1]:
+            sampled_kfs = list(sampled_kfs) + [all_kf_ids[-1]]
+        per_kf = max(140, max_total_pts // len(sampled_kfs))
         xyz_parts: List[np.ndarray] = []
         rgb_parts: List[np.ndarray] = []
-        for kid in all_kf_ids:
+        for kid in sampled_kfs:
             kf = keyframes[kid]
             T_w = world_poses[kid]
             H, W = kf.pointmap.shape[0], kf.pointmap.shape[1]
@@ -511,6 +530,8 @@ class KVSlamPipeline:
 
         keyframes: Dict[int, KeyframeRecord] = {}
         all_kf_ids: List[int] = []
+        all_match_pts: Dict[int, torch.Tensor] = {}
+        all_match_confs: Dict[int, torch.Tensor] = {}
         active_ids: List[int] = []
         active_local_poses: Dict[int, np.ndarray] = {}
         active_local_pts: Dict[int, torch.Tensor] = {}
@@ -523,6 +544,10 @@ class KVSlamPipeline:
         map_reuse_count = 0
         loop_closure_count = 0
         kfs_since_opt = 0
+        consec_rejected = 0
+        recent_sharpness: List[float] = []
+        recent_kf_steps: List[float] = []
+        last_valid_pose = np.eye(4, dtype=np.float64)
 
         frame_timestamps_ms: List[float] = []
         frame_poses_world: List[np.ndarray] = []
@@ -562,6 +587,8 @@ class KVSlamPipeline:
             )
             keyframes[kf_id] = kf
             all_kf_ids.append(kf_id)
+            all_match_pts[kf_id] = match_pts_dev
+            all_match_confs[kf_id] = match_conf_dev
             loop_detector.register_keyframe(kf_id, desc)
             return kf
 
@@ -591,6 +618,8 @@ class KVSlamPipeline:
                 pose_graph.add_keyframe(0, world_poses[0])
                 frame_timestamps_ms.append(t_ms)
                 frame_poses_world.append(world_poses[0].copy())
+                last_valid_pose = world_poses[0].copy()
+                recent_sharpness.append(_frame_sharpness(rgb_u8))
                 initialized = True
 
                 px, pr = self._sample_keyframe_preview_points(kf0, world_poses[0], self.cfg.tau_conf)
@@ -636,6 +665,14 @@ class KVSlamPipeline:
             replace_cloud = False
             all_kfs_snap: Optional[List[List[float]]] = None
             all_traj_snap: Optional[List[List[float]]] = None
+
+            # Guard against single-frame tracking teleport spikes
+            if frame_poses_world:
+                tr_step = float(np.linalg.norm(cur_pose_world[:3, 3] - last_valid_pose[:3, 3]))
+                med_kf_s = float(np.median(recent_kf_steps[-20:])) if len(recent_kf_steps) >= 4 else 0.25
+                if sup.is_sufficient and tr_step > max(med_kf_s * 5.0, 0.85):
+                    cur_pose_world = last_valid_pose.copy()
+                    status = "LOST"
 
             if not sup.is_sufficient:
                 # --- Initialisation Phase (Sec. 8): accumulate up to 6 keyframes ---
@@ -693,14 +730,17 @@ class KVSlamPipeline:
                         init_committed = True
                 else:
                     # --- Sec. 3.3 Historical Support View Selection ---
-                    all_pts_map = {kid: keyframes[kid].match_pts_dev for kid in all_kf_ids}
-                    all_conf_map = {kid: keyframes[kid].match_conf_dev for kid in all_kf_ids}
+                    # Mild single-frame severe-blur guard (never skip >1 frame in a row so fast turns stay bridged!)
+                    sharp = _frame_sharpness(rgb_u8)
+                    med_sharp = float(np.median(recent_sharpness[-24:])) if len(recent_sharpness) >= 5 else sharp
+                    is_blurred = (med_sharp > 20.0) and (sharp < 0.12 * med_sharp) and (consec_rejected < 1)
+
                     H_t, cov_h, pair_h = select_historical_support_views(
                         active_ids=active_ids,
                         all_kf_ids=all_kf_ids,
                         kf_poses_world=world_poses,
-                        kf_pointmaps=all_pts_map,
-                        kf_confs=all_conf_map,
+                        kf_pointmaps=all_match_pts,
+                        kf_confs=all_match_confs,
                         cur_pose_world=cur_pose_world,
                         cur_pts=cur_pts,
                         cur_conf=cur_conf,
@@ -728,13 +768,13 @@ class KVSlamPipeline:
                             k: cand_res.pointmaps[idx_h].detach().float().cpu()
                             for idx_h, k in enumerate(H_t)
                         }
-                        T_cand_wl = self._estimate_local_to_world(
+                        T_cand_wl, cand_err = self._estimate_local_to_world(
                             H_t, cand_loc_poses, cand_loc_pts, world_poses, keyframes
                         )
                         retrack = self.backbone.query_cache(img_batch, cand_res.kv_cache)
                         re_pose_w = T_cand_wl @ retrack.pose_c2w.cpu().numpy().astype(np.float64)
-                        h_pts = {k: keyframes[k].match_pts_dev for k in H_t}
-                        h_conf = {k: keyframes[k].match_conf_dev for k in H_t}
+                        h_pts = {k: all_match_pts[k] for k in H_t}
+                        h_conf = {k: all_match_confs[k] for k in H_t}
                         val_sup = evaluate_geometric_support(
                             ref_kf_ids=H_t,
                             ref_poses_world=world_poses,
@@ -747,7 +787,11 @@ class KVSlamPipeline:
                             device=self.device,
                             ref_already_strided=True,
                         )
-                        if val_sup.joint_coverage >= self.cfg.tau_cov and val_sup.best_pairwise >= self.cfg.tau_pair:
+                        if (
+                            cand_err < 0.30
+                            and val_sup.joint_coverage >= self.cfg.tau_cov
+                            and val_sup.best_pairwise >= self.cfg.tau_pair
+                        ):
                             kv_cache = cand_res.kv_cache
                             active_ids = list(H_t)
                             active_local_poses = cand_loc_poses
@@ -755,15 +799,19 @@ class KVSlamPipeline:
                             T_world_local = T_cand_wl
                             cur_pose_world = re_pose_w
                             map_reuse_count += 1
+                            consec_rejected = 0
                             reused = True
                             status = "MAP_REUSE"
 
-                    # --- Sec. 3.5 Local Mapping ---
-                    if not reused:
+                    # --- Sec. 3.5 Local Mapping (with anti-blow-up quality gate) ---
+                    if not reused and is_blurred:
+                        consec_rejected += 1
+                        cur_pose_world = last_valid_pose.copy()
+                        status = "LOST"
+                    elif not reused:
                         new_kid = len(all_kf_ids)
                         joint_imgs = torch.stack([keyframes[k].image_rgb_01 for k in H_t] + [img_cpu], dim=0)
                         m_res = self.backbone.build_cache(joint_imgs)
-                        kv_cache = m_res.kv_cache
 
                         h_loc_poses = {
                             k: m_res.poses_c2w[idx_h].cpu().numpy().astype(np.float64)
@@ -773,92 +821,158 @@ class KVSlamPipeline:
                             k: m_res.pointmaps[idx_h].detach().float().cpu()
                             for idx_h, k in enumerate(H_t)
                         }
-                        T_world_local = self._estimate_local_to_world(
+                        T_cand_wl, align_err = self._estimate_local_to_world(
                             H_t, h_loc_poses, h_loc_pts, world_poses, keyframes
                         )
-
-                        # Pointmap fusion (Eq. 7) & compute gamma_wi depth scale ratios (Sec. 3.6)
-                        gammas: Dict[int, float] = {}
-                        for idx_h, k in enumerate(H_t):
-                            gammas[k] = self._fuse_historical_pointmap(
-                                keyframes[k], m_res.pointmaps[idx_h].cpu(), m_res.confidences[idx_h].cpu()
-                            )
-
                         last_i = len(H_t)
                         p_new_loc = m_res.poses_c2w[last_i].cpu().numpy().astype(np.float64)
-                        cur_pose_world = T_world_local @ p_new_loc
-                        world_poses[new_kid] = cur_pose_world.copy()
-                        kf_new = _add_kf_record(
-                            new_kid, f_idx, t_ms, img_cpu, m_res.pointmaps[last_i], m_res.confidences[last_i],
-                            m_res.intrinsics[last_i] if m_res.intrinsics is not None else None,
-                            m_res.descriptors[last_i],
-                        )
+                        cand_pose_world = T_cand_wl @ p_new_loc
 
-                        active_ids = list(H_t) + [new_kid]
-                        active_local_poses = dict(h_loc_poses)
-                        active_local_poses[new_kid] = p_new_loc
-                        active_local_pts = dict(h_loc_pts)
-                        active_local_pts[new_kid] = m_res.pointmaps[last_i].detach().float().cpu()
+                        # Anti-blow-up verification: reject only truly catastrophic single-frame breakdowns
+                        # (max 1 consecutive reject so fast turns always stay smoothly bridged!)
+                        prev_kf_pos = world_poses[all_kf_ids[-1]][:3, 3]
+                        cand_step = float(np.linalg.norm(cand_pose_world[:3, 3] - prev_kf_pos))
+                        med_kf_s = float(np.median(recent_kf_steps[-20:])) if len(recent_kf_steps) >= 5 else 0.30
+                        bad_align = align_err > 0.55
+                        wild_jump = (len(recent_kf_steps) >= 5) and (cand_step > max(med_kf_s * 8.0, 1.0))
 
-                        # Add relative-pose Sim(3) factors to backend graph (Sec. 3.6)
-                        wid = pose_graph.allocate_inference_id()
-                        pose_graph.add_keyframe(new_kid, world_poses[new_kid])
-                        for k in H_t:
-                            Z_kt = sim3_inv(h_loc_poses[k]) @ p_new_loc
-                            pose_graph.add_edge(Sim3FactorEdge(
-                                i=k, j=new_kid, inference_id=wid, Z_ij=Z_kt,
-                                gamma_wi=gammas.get(k, 1.0), gamma_wj=1.0,
-                            ))
-
-                        kfs_since_opt += 1
-                        status = "LOCAL_MAP"
-
-                        # --- Sec. 3.6 Loop Closure Retrieval & Verification ---
-                        loop_found = loop_detector.detect_and_verify(
-                            cur_kf_id=new_kid,
-                            cur_img=img_cpu,
-                            cur_pts=kf_new.pointmap,
-                            cur_conf=kf_new.confidence,
-                            cur_desc=kf_new.descriptor,
-                            kf_images={k: keyframes[k].image_rgb_01 for k in all_kf_ids},
-                            kf_pointmaps={k: keyframes[k].pointmap for k in all_kf_ids},
-                            kf_confs={k: keyframes[k].confidence for k in all_kf_ids},
-                            has_edge_fn=pose_graph.has_edge,
-                            backbone=self.backbone,
-                        )
-                        if loop_found is not None:
-                            lwid = pose_graph.allocate_inference_id()
-                            pose_graph.add_edge(Sim3FactorEdge(
-                                i=loop_found.i, j=loop_found.j, inference_id=lwid,
-                                Z_ij=loop_found.Z_ij, gamma_wi=loop_found.gamma_wi,
-                                gamma_wj=loop_found.gamma_wj, weight=2.0, is_loop=True,
-                            ))
-                            loop_closure_count += 1
-
-                        # Periodic & on-loop global optimization (Sec. 3.6 & 10.2)
-                        if loop_found is not None or kfs_since_opt >= self.cfg.n_opt:
-                            pose_graph.optimize(max_iters=10)
-                            for kid, opt_pose in pose_graph.poses.items():
-                                world_poses[kid] = opt_pose.copy()
-                            T_world_local = self._estimate_local_to_world(
-                                active_ids, active_local_poses, active_local_pts, world_poses, keyframes
-                            )
-                            cur_pose_world = world_poses[new_kid].copy()
-                            kfs_since_opt = 0
-                            # Refresh full live preview cloud & keyframe poses so old pre-PGO points
-                            # never look scattered against newly optimized poses!
-                            pt_batch_xyz, pt_batch_rgb = self._build_live_cloud_snapshot(
-                                all_kf_ids, keyframes, world_poses, self.cfg.tau_conf
-                            )
-                            replace_cloud = True
-                            all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
-                            all_traj_snap = list(all_kfs_snap)
+                        if (bad_align or wild_jump) and consec_rejected < 1:
+                            consec_rejected += 1
+                            cur_pose_world = last_valid_pose.copy()
+                            status = "LOST"
                         else:
-                            new_kf_pose_list = cur_pose_world[:3, 3].tolist()
-                            pt_batch_xyz, pt_batch_rgb = self._sample_keyframe_preview_points(
-                                kf_new, cur_pose_world, self.cfg.tau_conf
+                            # If forced recovery still has a wild translation spike, damp step smoothly
+                            if wild_jump and cand_step > 1e-6:
+                                max_s = max(med_kf_s * 4.0, 0.5)
+                                cand_pose_world[:3, 3] = prev_kf_pos + (cand_pose_world[:3, 3] - prev_kf_pos) * (max_s / cand_step)
+                                cand_step = max_s
+                            consec_rejected = 0
+                            recent_sharpness.append(sharp)
+                            recent_kf_steps.append(cand_step)
+                            kv_cache = m_res.kv_cache
+                            T_world_local = T_cand_wl
+                            cur_pose_world = cand_pose_world
+                            world_poses[new_kid] = cur_pose_world.copy()
+
+                            # Pointmap fusion (Eq. 7) & scale-consistent gamma_wi for pose graph
+                            s_wl, _, _ = sim3_to_sRt(T_world_local)
+                            gammas: Dict[int, float] = {}
+                            for idx_h, k in enumerate(H_t):
+                                g_depth = self._fuse_historical_pointmap(
+                                    keyframes[k], m_res.pointmaps[idx_h].cpu(), m_res.confidences[idx_h].cpu()
+                                )
+                                all_match_pts[k] = keyframes[k].match_pts_dev
+                                all_match_confs[k] = keyframes[k].match_conf_dev
+                                s_k, _, _ = sim3_to_sRt(world_poses[k])
+                                g_pose = float(np.clip(s_wl / max(s_k, 1e-6), 0.4, 2.5))
+                                # Keep edge scale consistent with T_world_local (prevents PGO scale shocks!)
+                                gammas[k] = 0.7 * g_pose + 0.3 * float(np.clip(g_depth, 0.4, 2.5))
+
+                            kf_new = _add_kf_record(
+                                new_kid, f_idx, t_ms, img_cpu, m_res.pointmaps[last_i], m_res.confidences[last_i],
+                                m_res.intrinsics[last_i] if m_res.intrinsics is not None else None,
+                                m_res.descriptors[last_i],
                             )
 
+                            active_ids = list(H_t) + [new_kid]
+                            active_local_poses = dict(h_loc_poses)
+                            active_local_poses[new_kid] = p_new_loc
+                            active_local_pts = dict(h_loc_pts)
+                            active_local_pts[new_kid] = m_res.pointmaps[last_i].detach().float().cpu()
+
+                            # Add relative-pose Sim(3) factors (reject any outlier edge with large initial residual)
+                            wid = pose_graph.allocate_inference_id()
+                            pose_graph.add_keyframe(new_kid, world_poses[new_kid])
+                            for k in H_t:
+                                Z_kt = sim3_inv(h_loc_poses[k]) @ p_new_loc
+                                edge = Sim3FactorEdge(
+                                    i=k, j=new_kid, inference_id=wid, Z_ij=Z_kt,
+                                    gamma_wi=gammas.get(k, 1.0), gamma_wj=1.0,
+                                )
+                                if pose_graph.edge_residual_norm(edge) < 0.30:
+                                    pose_graph.add_edge(edge)
+
+                            kfs_since_opt += 1
+                            status = "LOCAL_MAP"
+
+                            # --- Sec. 3.6 Loop Closure Retrieval & Verification ---
+                            loop_found = loop_detector.detect_and_verify(
+                                cur_kf_id=new_kid,
+                                cur_img=img_cpu,
+                                cur_pts=kf_new.pointmap,
+                                cur_conf=kf_new.confidence,
+                                cur_desc=kf_new.descriptor,
+                                kf_images={k: keyframes[k].image_rgb_01 for k in all_kf_ids},
+                                kf_pointmaps={k: keyframes[k].pointmap for k in all_kf_ids},
+                                kf_confs={k: keyframes[k].confidence for k in all_kf_ids},
+                                has_edge_fn=pose_graph.has_edge,
+                                backbone=self.backbone,
+                            )
+                            if loop_found is not None:
+                                lwid = pose_graph.allocate_inference_id()
+                                pose_graph.add_edge(Sim3FactorEdge(
+                                    i=loop_found.i, j=loop_found.j, inference_id=lwid,
+                                    Z_ij=loop_found.Z_ij, gamma_wi=loop_found.gamma_wi,
+                                    gamma_wj=loop_found.gamma_wj, weight=2.0, is_loop=True,
+                                ))
+                                loop_closure_count += 1
+
+                            # O(1) Sliding-window local PGO on odometry; full global PGO ONLY on real loop closure!
+                            # Always guarded by post-PGO scale/jump rollback so PGO can NEVER blow up the map!
+                            did_global_pgo = False
+                            if loop_found is not None or kfs_since_opt >= self.cfg.n_opt:
+                                backup_poses = {k: v.copy() for k, v in pose_graph.poses.items()}
+                                backup_betas = dict(pose_graph.log_betas)
+                                if loop_found is not None:
+                                    pose_graph.optimize(max_iters=10)
+                                else:
+                                    pose_graph.optimize_window(all_kf_ids[-36:], max_iters=6)
+
+                                # Verify PGO did not introduce any wild scale shock (>1.45x) or jump
+                                pgo_sane = True
+                                for kid, opt_pose in pose_graph.poses.items():
+                                    if not np.isfinite(opt_pose).all():
+                                        pgo_sane = False
+                                        break
+                                    s_old, _, t_old = sim3_to_sRt(backup_poses[kid])
+                                    s_new, _, t_new = sim3_to_sRt(opt_pose)
+                                    ratio = s_new / max(s_old, 1e-6)
+                                    if ratio < 0.65 or ratio > 1.55:
+                                        pgo_sane = False
+                                        break
+                                    if loop_found is None and float(np.linalg.norm(t_new - t_old)) > 0.45:
+                                        pgo_sane = False
+                                        break
+
+                                if pgo_sane:
+                                    for kid, opt_pose in pose_graph.poses.items():
+                                        world_poses[kid] = opt_pose.copy()
+                                    T_world_local, _ = self._estimate_local_to_world(
+                                        active_ids, active_local_poses, active_local_pts, world_poses, keyframes
+                                    )
+                                    cur_pose_world = world_poses[new_kid].copy()
+                                    did_global_pgo = (loop_found is not None)
+                                else:
+                                    # Roll back unstable PGO update cleanly
+                                    pose_graph.poses = backup_poses
+                                    pose_graph.log_betas = backup_betas
+                                kfs_since_opt = 0
+
+                            if did_global_pgo:
+                                pt_batch_xyz, pt_batch_rgb = self._build_live_cloud_snapshot(
+                                    all_kf_ids, keyframes, world_poses, self.cfg.tau_conf
+                                )
+                                replace_cloud = True
+                                all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
+                                all_traj_snap = list(all_kfs_snap)
+                            else:
+                                new_kf_pose_list = cur_pose_world[:3, 3].tolist()
+                                pt_batch_xyz, pt_batch_rgb = self._sample_keyframe_preview_points(
+                                    kf_new, cur_pose_world, self.cfg.tau_conf
+                                )
+
+            if status != "LOST":
+                last_valid_pose = cur_pose_world.copy()
             frame_timestamps_ms.append(t_ms)
             frame_poses_world.append(cur_pose_world.copy())
 
@@ -890,19 +1004,34 @@ class KVSlamPipeline:
                 frame_iter.close()
         t_slam_end = time.perf_counter()
 
-        # --- Final Global Optimisation at sequence end (Sec. 3.6) ---
+        # --- Final Global Optimisation at sequence end ONLY when loops exist (or O(1) window refine) ---
         if init_committed and pose_graph.pending_updates > 0 and not self._cancel_requested:
             _emit(PipelineProgress(
                 stage="optimizing", frame_idx=processed, total_frames=max(total_est, processed),
-                fps=processed / max(time.perf_counter() - t_track_start, 1e-4),
+                fps=processed / max(t_slam_end - t_track_start, 1e-4),
                 vram_mb=self._vram_mb(), keyframe_count=len(all_kf_ids),
                 active_cache_size=len(active_ids), map_reuse_count=map_reuse_count,
                 loop_closure_count=loop_closure_count, tracking_status="TRACKING",
-                message="正在执行全局 Sim(3) 位姿图最终优化...",
+                message="正在执行位姿图收尾平滑优化...",
             ))
-            pose_graph.optimize(max_iters=16)
+            backup_poses = {k: v.copy() for k, v in pose_graph.poses.items()}
+            if loop_closure_count > 0:
+                pose_graph.optimize(max_iters=12)
+            else:
+                pose_graph.optimize_window(all_kf_ids[-36:], max_iters=6)
+            pgo_ok = True
             for kid, opt_pose in pose_graph.poses.items():
-                world_poses[kid] = opt_pose.copy()
+                if not np.isfinite(opt_pose).all():
+                    pgo_ok = False
+                    break
+                s_old, _, _ = sim3_to_sRt(backup_poses[kid])
+                s_new, _, _ = sim3_to_sRt(opt_pose)
+                if not (0.65 <= s_new / max(s_old, 1e-6) <= 1.55):
+                    pgo_ok = False
+                    break
+            if pgo_ok:
+                for kid, opt_pose in pose_graph.poses.items():
+                    world_poses[kid] = opt_pose.copy()
 
         # --- GeoRelief GNSS + Barometer ENU/WGS84 Alignment ---
         # Prefer keyframes when >= 6; otherwise use all tracked frames so even short/high-reuse scans georeference cleanly

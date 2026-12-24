@@ -7,7 +7,7 @@ from dataclasses import dataclass, asdict
 from typing import Literal, Optional
 
 
-BackboneId = Literal["da3-small", "da3-base", "pi3x"]
+BackboneId = Literal["da3-small", "da3-base", "vggt-1b", "pi3x"]
 ComputeDevice = Literal["auto", "cuda", "cpu"]
 
 
@@ -32,9 +32,9 @@ class KVSlamConfig:
     match_dist_rel_thresh: float = 0.05   # 3D relative distance threshold for valid match
     match_gn_iters: int = 4               # Iterative Gauss-Newton ray projection steps (precomputed Jacobian)
 
-    # Sec. 3.3 Historical support view selection
-    k: int = 16                      # Max active views in local mapping (incl. current frame)
-    n_pool: int = 32                 # Max candidate pool size
+    # Sec. 3.3 Historical support view selection (bounded k=10 for O(1) long-sequence speed & tighter local geometry)
+    k: int = 10                      # Max active views in local mapping (incl. current frame)
+    n_pool: int = 18                 # Max candidate pool size
     r_sp: float = 5.0                # Spatial search radius in world units
     min_cand_coverage: float = 0.03  # Candidate must cover >= 3% valid pixels
     tau_sel: float = 0.95            # Greedy submodular coverage target

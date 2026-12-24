@@ -40,6 +40,8 @@ class LoopClosureDetector:
         self.cfg = cfg
         self.device = device
         self._descriptors: Dict[int, torch.Tensor] = {}
+        self._desc_ids: List[int] = []
+        self._desc_mat: Optional[torch.Tensor] = None
         self._desc_sum: Optional[torch.Tensor] = None
         self._desc_count: int = 0
         self._accepted_loop_j: List[int] = []
@@ -77,6 +79,8 @@ class LoopClosureDetector:
     def register_keyframe(self, kf_id: int, descriptor: torch.Tensor) -> None:
         d = F.normalize(descriptor.float().cpu(), dim=-1)
         self._descriptors[kf_id] = d
+        self._desc_ids.append(kf_id)
+        self._desc_mat = d.unsqueeze(0) if self._desc_mat is None else torch.cat([self._desc_mat, d.unsqueeze(0)], dim=0)
         self._desc_sum = d.clone() if self._desc_sum is None else (self._desc_sum + d)
         self._desc_count += 1
 
@@ -121,16 +125,22 @@ class LoopClosureDetector:
             ret_thresh = self.cfg.tau_ret
             loop_overlap_thresh = self.cfg.tau_loop
 
+        # Vectorized O(1) matrix L2 distance scan across all historical keyframes
+        if self._desc_mat is None or len(self._desc_ids) == 0:
+            return None
+        ref_mat = self._desc_mat
+        if mean_d is not None:
+            ref_mat = F.normalize(ref_mat - mean_d.unsqueeze(0), dim=-1)
+        dists_all = torch.linalg.norm(ref_mat - q_cmp.unsqueeze(0), dim=-1).numpy()
+
         candidates: List[Tuple[float, int]] = []
-        for kid, d_ref in self._descriptors.items():
-            if kid >= cur_kf_id - min_gap:
-                continue
-            if has_edge_fn(kid, cur_kf_id):
-                continue
-            d_cmp = F.normalize(d_ref - mean_d, dim=-1) if mean_d is not None else d_ref
-            l2_dist = float(torch.linalg.norm(q_cmp - d_cmp).item())
-            if l2_dist < ret_thresh:
-                candidates.append((l2_dist, kid))
+        cutoff = cur_kf_id - min_gap
+        for idx, kid in enumerate(self._desc_ids):
+            if kid >= cutoff:
+                break
+            d_val = float(dists_all[idx])
+            if d_val < ret_thresh and not has_edge_fn(kid, cur_kf_id):
+                candidates.append((d_val, kid))
 
         if not candidates:
             return None

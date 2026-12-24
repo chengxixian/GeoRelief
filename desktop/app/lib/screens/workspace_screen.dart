@@ -260,24 +260,32 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       const SizedBox(height: 14),
                       Text('几何基础模型（默认 Apache-2.0 兼容 GPL v3）', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
                       const SizedBox(height: 6),
-                      SegmentedButton<String>(
-                        segments: const [
-                          ButtonSegment(value: 'da3-small', label: Text('DA3-Small')),
-                          ButtonSegment(value: 'da3-base', label: Text('DA3-Base')),
-                          ButtonSegment(value: 'pi3x', label: Text('π³X (NC)')),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final entry in const [
+                            ('da3-small', 'DA3-Small'),
+                            ('da3-base', 'DA3-Base'),
+                            ('vggt-1b', 'VGGT-1B (NC)'),
+                            ('pi3x', 'π³X (NC)'),
+                          ])
+                            ChoiceChip(
+                              label: Text(entry.$2, style: const TextStyle(fontSize: 12)),
+                              selected: cfg.backbone == entry.$1,
+                              onSelected: c.isRunning
+                                  ? null
+                                  : (_) {
+                                      final chosen = entry.$1;
+                                      if ((chosen == 'pi3x' || chosen == 'vggt-1b') && !cfg.allowNoncommercial) {
+                                        _confirmThirdPartyModelLicense(context, c, chosen);
+                                      } else {
+                                        cfg.backbone = chosen;
+                                        c.notifyConfigChanged();
+                                      }
+                                    },
+                            ),
                         ],
-                        selected: {cfg.backbone},
-                        onSelectionChanged: c.isRunning
-                            ? null
-                            : (s) {
-                                final chosen = s.first;
-                                if (chosen == 'pi3x' && !cfg.allowNoncommercial) {
-                                  _confirmPi3XNonCommercial(context, c);
-                                } else {
-                                  cfg.backbone = chosen;
-                                  c.notifyConfigChanged();
-                                }
-                              },
                       ),
                       const SizedBox(height: 14),
                       Text('输入像素预算（论文 10.1 节精度-速度档位）', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
@@ -499,25 +507,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     );
   }
 
-  Future<void> _confirmPi3XNonCommercial(BuildContext context, AppController c) async {
+  Future<void> _confirmThirdPartyModelLicense(BuildContext context, AppController c, String modelId) async {
+    final isVggt = modelId == 'vggt-1b';
     final accepted = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('第三方非商用模型协议确认 (CC BY-NC 4.0)'),
-        content: const Text(
-          'GeoRelief Desktop 本体代码遵循 GNU GPL v3.0 开源协议，默认内置的 Depth Anything 3 (Small/Base) 权重为 Apache-2.0（允许商用）。\n\n'
-          '你选择的 π³X (yyfz233/Pi3X) 为 KV-SLAM 论文原版权重，其上游协议为 CC BY-NC 4.0（严禁商业用途），不随本软件分发。\n\n'
-          '请确认你仅在个人学习、科研或非商业场景下自行从 HuggingFace 下载并使用该权重。',
+        title: Text(isVggt ? '第三方模型协议确认 (Meta VGGT License)' : '第三方非商用模型协议确认 (CC BY-NC 4.0)'),
+        content: Text(
+          isVggt
+              ? 'GeoRelief Desktop 本体代码遵循 GNU GPL v3.0 开源协议，默认内置的 Depth Anything 3 (Small/Base) 权重为 Apache-2.0（允许商用）。\n\n'
+                '你选择的 VGGT-1B (facebook/VGGT-1B) 遵循 Meta VGGT License 与可接受使用政策（不随本软件分发），需在本地自行安装 vggt 包并从 HuggingFace 下载权重（约 4.8 GB，推荐 8 GB 及以上显存）。\n\n'
+                '请确认你已阅读并遵守上游 Meta VGGT License 条款。'
+              : 'GeoRelief Desktop 本体代码遵循 GNU GPL v3.0 开源协议，默认内置的 Depth Anything 3 (Small/Base) 权重为 Apache-2.0（允许商用）。\n\n'
+                '你选择的 π³X (yyfz233/Pi3X) 为 KV-SLAM 论文原版权重，其上游协议为 CC BY-NC 4.0（严禁商业用途），不随本软件分发。\n\n'
+                '请确认你仅在个人学习、科研或非商业场景下自行从 HuggingFace 下载并使用该权重。',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('我已知晓并仅用于非商用')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('我已知晓并遵守上游协议')),
         ],
       ),
     );
     if (accepted == true) {
       c.jobConfig.allowNoncommercial = true;
-      c.jobConfig.backbone = 'pi3x';
+      c.jobConfig.backbone = modelId;
       c.notifyConfigChanged();
     }
   }

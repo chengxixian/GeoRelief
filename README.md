@@ -27,7 +27,8 @@
   - **设置页内置 PyTorch 与运行时一键安装/切换**：新电脑首次启动自动弹出引导页一键安装；在「设置」中也可随时选择安装/切换 **CUDA 12.6 GPU 版** 或 **纯 CPU 轻量版** PyTorch、自定义虚拟环境目录、开启国内镜像加速并实时查看安装日志。
   - 内置 60 FPS 三维点云与相机轨迹实时交互视口、二维高分辨率 DEM 热力图/等高线预览、模型管理器与批量导出中心。
 - **训练无关（Training-Free）KV-SLAM 重建引擎（`desktop/engine/`）**：
-  - 实现交替全局注意力层 KV-Cache 实时追踪、GPU/CPU 迭代点图匹配、子模贪心历史支持帧选择、Map Reuse 地图复用校验、加权点图融合、闭环检索与全局 `Sim(3) + log(β_w)` Huber LM 位姿图优化。
+  - 实现交替全局注意力层 KV-Cache 实时追踪、零同步批量 GPU 点图匹配、子模贪心历史支持帧选择、Map Reuse 地图复用校验、无偏对称尺度 3D Huber IRLS `Sim(3)` 配准、运动模糊/坏关键帧质量门控、深度边缘飞点滤除、均值中心化防误闭环检测与 `O(1)` 滑动窗口 / 闭环回滚保护位姿图优化（长序列全程稳速不退化）。
+  - 支持多种几何基础模型：默认 Apache-2.0 的 **`DA3-Small` / `DA3-Base`**，并可选接入第三方自下载模型 **`VGGT-1B` (`facebook/VGGT-1B`)** 与 **`π³X` (`yyfz233/Pi3X`)**。
   - 通过 **RANSAC-Umeyama** 自动将视觉三维重建配准至 GeoRelief 真实米制 ENU / WGS84 / 正高坐标系。
   - 一键导出 **`.ply` / `.xyz` 彩色点云**、**`.obj` / `.glb` 泊松去重影网格**、**`.asc` 高分辨率 DEM**、**`.geojson` / `.tum` 三维轨迹**、**COLMAP 稀疏重建（可直接导入 3D Gaussian Splatting）** 与 **`.kvmap` 工程归档**。
 - **可覆盖升级的一键 Windows 安装程序（`desktop/installer/`）**：
@@ -164,5 +165,8 @@ powershell -ExecutionPolicy Bypass -File desktop/installer/build_installer.ps1 -
 
 - 本仓库全部原创与整合源码（Android 端、Flutter 桌面端、KV-SLAM 处理引擎与 NSIS 打包脚本）均遵循 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源发布。
 - **默认几何基础模型**：采用 ByteDance Seed 开源的 **Depth Anything 3 (`DA3-Small` / `DA3-Base`)**，协议为 **Apache-2.0**（允许商用，与 GPL v3 完全兼容）；闭环检索支持零开销 **DINOv2-GeM** 与 **GPL-3.0** 的 **SALAD**。
-- **可选论文原版高精度模型**：**`π³X` (`yyfz233/Pi3X`)** 权重遵循 **CC BY-NC 4.0（非商用）** 协议，**不随本仓库或安装包分发**；桌面端内置非商用协议确认守卫，仅在用户主动阅读并确认仅用于非商业场景后，由用户自行从 HuggingFace 下载至本地使用。
+- **可选第三方高精度模型（不随安装包分发）**：
+  - **`VGGT-1B` (`facebook/VGGT-1B`)** 遵循 Meta **VGGT License** 与可接受使用政策；
+  - **`π³X` (`yyfz233/Pi3X`)** 权重遵循 **CC BY-NC 4.0（非商用）** 协议。
+  - 以上第三方模型代码包与权重均**不随本仓库或安装包分发**；桌面端内置协议确认守卫，仅在用户主动阅读并确认遵守上游协议后，由用户自行从 HuggingFace 拉取至本地使用。
 - **学术致谢**：核心实时重建方法参考论文 Zhang, Cheng, Taher, Davison (Imperial College London), *"KV-SLAM: Real-Time SLAM via Flexible KV Caching"* ([arXiv:2612.00050](https://arxiv.org/abs/2612.00050), 2026)。
