@@ -23,6 +23,7 @@ class EngineManager extends ChangeNotifier {
   String statusMessage = '正在检测本地 KV-SLAM 计算引擎...';
   String? resolvedPython;
   String? resolvedEngineDir;
+  String? customVenvDir;
   bool nvidiaDetected = false;
   String detectedGpuName = '未检测到 NVIDIA GPU';
   final List<String> logs = [];
@@ -42,6 +43,19 @@ class EngineManager extends ChangeNotifier {
   String get userDataDir {
     final localApp = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
     return p.join(localApp, 'GeoReliefDesktop');
+  }
+
+  String get defaultTargetVenv {
+    if (customVenvDir != null && customVenvDir!.trim().isNotEmpty) {
+      return customVenvDir!.trim();
+    }
+    if (resolvedPython != null && resolvedPython!.isNotEmpty) {
+      final parent = p.dirname(resolvedPython!);
+      return p.basename(parent).toLowerCase() == 'scripts' ? p.dirname(parent) : parent;
+    }
+    return Directory(r'D:\tool').existsSync()
+        ? r'D:\tool\kv-slam-venv'
+        : p.join(userDataDir, 'venv');
   }
 
   Future<void> initialize() async {
@@ -115,6 +129,10 @@ class EngineManager extends ChangeNotifier {
   String? _findReadyPython() {
     final exeDir = p.dirname(Platform.resolvedExecutable);
     final candidates = [
+      if (customVenvDir != null && customVenvDir!.trim().isNotEmpty) ...[
+        p.join(customVenvDir!.trim(), 'Scripts', 'python.exe'),
+        p.join(customVenvDir!.trim(), 'python.exe'),
+      ],
       if (Platform.environment['GEORELIEF_PYTHON'] != null)
         Platform.environment['GEORELIEF_PYTHON']!,
       p.join(exeDir, 'runtime', 'venv', 'Scripts', 'python.exe'),
@@ -189,10 +207,12 @@ class EngineManager extends ChangeNotifier {
     }
   }
 
-  /// Guided first-run online runtime installer (used by the Lightweight Online Installer).
+  /// Guided first-run & in-settings PyTorch / KV-SLAM runtime installer or switcher.
   Future<void> runGuidedRuntimeSetup({
     required bool useCuda,
     required bool useChinaMirror,
+    bool forceReinstallTorch = false,
+    String? targetVenvDir,
   }) async {
     final eng = resolvedEngineDir ?? _findEngineDir();
     if (eng == null) {
@@ -203,18 +223,33 @@ class EngineManager extends ChangeNotifier {
     }
 
     status = EngineLifecycle.settingUp;
-    statusMessage = '正在配置 KV-SLAM Python 运行时（首次约需几分钟）...';
+    statusMessage = '正在${forceReinstallTorch ? "重装/切换" : "安装"} PyTorch (${useCuda ? "CUDA 12.6 GPU" : "纯 CPU"}) 与 KV-SLAM 运行时...';
     logs.clear();
     notifyListeners();
 
     try {
+      // Release any running local sidecar so PyTorch DLLs are unlocked during reinstall/switch
+      await shutdown();
+      try {
+        await Process.run('powershell.exe', [
+          '-NoProfile',
+          '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          r"Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like '*server.app*18765*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+        ]).timeout(const Duration(seconds: 5));
+      } catch (_) {}
+      await Future.delayed(const Duration(milliseconds: 500));
+
       final setupScript = p.join(eng, 'setup_runtime.ps1');
       if (!File(setupScript).existsSync()) {
         throw Exception('缺少初始化脚本: $setupScript');
       }
-      final targetVenv = Directory(r'D:\tool').existsSync()
-          ? r'D:\tool\kv-slam-venv'
-          : p.join(userDataDir, 'venv');
+      final targetVenv = (targetVenvDir != null && targetVenvDir.trim().isNotEmpty)
+          ? targetVenvDir.trim()
+          : defaultTargetVenv;
+      customVenvDir = targetVenv;
 
       final args = [
         '-NoProfile',
@@ -226,6 +261,7 @@ class EngineManager extends ChangeNotifier {
         targetVenv,
         if (useCuda) '-UseCuda',
         if (useChinaMirror) '-UseChinaMirror',
+        if (forceReinstallTorch) '-ForceReinstallTorch',
       ];
       _appendLog('> powershell ${args.join(' ')}');
 
@@ -237,6 +273,7 @@ class EngineManager extends ChangeNotifier {
         throw Exception('环境配置脚本退出码 $code');
       }
 
+      resolvedEngineDir = eng;
       final venvPy = p.join(targetVenv, 'Scripts', 'python.exe');
       resolvedPython = File(venvPy).existsSync() ? venvPy : p.join(targetVenv, 'python.exe');
       await startSidecar();

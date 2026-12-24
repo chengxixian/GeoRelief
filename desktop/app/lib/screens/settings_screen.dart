@@ -1,18 +1,55 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import 'package:flutter/material.dart';
+import '../services/engine_manager.dart';
+import '../services/windows_native_bridge.dart';
 import '../state/app_controller.dart';
 import '../theme/georelief_theme.dart';
 
-class SettingsScreen extends StatelessWidget {
+class SettingsScreen extends StatefulWidget {
   final AppController controller;
 
   const SettingsScreen({super.key, required this.controller});
 
   @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  late bool _installCuda;
+  bool _useChinaMirror = true;
+  bool _forceReinstallTorch = false;
+  late final TextEditingController _venvCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    final c = widget.controller;
+    _installCuda = c.cudaAvailable;
+    _venvCtrl = TextEditingController(text: c.engine.defaultTargetVenv);
+  }
+
+  @override
+  void dispose() {
+    _venvCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickVenvFolder() async {
+    final dir = await WindowsNativeBridge.pickDirectory(
+      title: '选择 PyTorch / KV-SLAM Python 运行时安装目录',
+    );
+    if (dir != null && mounted) {
+      setState(() => _venvCtrl.text = dir);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final c = controller;
+    final c = widget.controller;
     final cs = Theme.of(context).colorScheme;
     final sys = c.systemInfo;
+    final eng = c.engine;
+    final setupBusy = eng.status == EngineLifecycle.settingUp || eng.status == EngineLifecycle.starting;
 
     return ListView(
       padding: const EdgeInsets.only(bottom: 24),
@@ -108,7 +145,7 @@ class SettingsScreen extends StatelessWidget {
                     ),
                     const Spacer(),
                     OutlinedButton.icon(
-                      onPressed: c.refreshSystemAndModels,
+                      onPressed: setupBusy ? null : c.refreshSystemAndModels,
                       icon: const Icon(Icons.refresh_rounded, size: 16),
                       label: const Text('刷新诊断'),
                     ),
@@ -137,7 +174,7 @@ class SettingsScreen extends StatelessWidget {
                     ),
                   ],
                   selected: {c.jobConfig.device},
-                  onSelectionChanged: c.isRunning ? null : (s) => c.setComputeDevice(s.first),
+                  onSelectionChanged: (c.isRunning || setupBusy) ? null : (s) => c.setComputeDevice(s.first),
                 ),
                 const SizedBox(height: 6),
                 Text(
@@ -150,14 +187,172 @@ class SettingsScreen extends StatelessWidget {
                   'cpu' => '强制 CPU',
                   _ => c.cudaAvailable ? '自动（当前使用 GPU CUDA）' : '自动（当前使用 CPU）',
                 }),
-                _diagRow('GPU 设备', sys?.gpuName ?? c.engine.detectedGpuName),
+                _diagRow('GPU 设备', sys?.gpuName ?? eng.detectedGpuName),
                 _diagRow('CUDA 状态', (sys?.cudaAvailable ?? false) ? '可用 (VRAM ${sys!.vramTotalGb} GB)' : '不可用'),
                 _diagRow('CPU 核心数', sys != null ? '${sys.cpuCores} 核 (${sys.cpuName})' : '-'),
                 _diagRow('PyTorch 版本', sys?.torchVersion.isNotEmpty == true ? sys!.torchVersion : '未检测到'),
                 _diagRow('Depth Anything 3', (sys?.da3Installed ?? false) ? '已就绪 (Apache-2.0)' : '未安装'),
                 _diagRow('Open3D 后处理', (sys?.open3dInstalled ?? false) ? '已就绪' : '未安装'),
                 _diagRow('模型缓存目录', sys?.modelsDir ?? '-'),
-                _diagRow('Python 运行时', c.engine.resolvedPython ?? '-'),
+                _diagRow('Python 运行时', eng.resolvedPython ?? '-'),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        // PyTorch & KV-SLAM Runtime Install / Switch Card
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(22),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.downloading_rounded, color: cs.primary, size: 22),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'PyTorch 与 KV-SLAM 运行时安装',
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    Chip(
+                      label: Text(
+                        (sys?.torchInstalled ?? false)
+                            ? ((sys?.cudaAvailable ?? false) ? '已装 CUDA 版' : '已装 CPU 版')
+                            : '待安装',
+                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                      ),
+                      backgroundColor: (sys?.torchInstalled ?? false) ? cs.primaryContainer : cs.tertiaryContainer,
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '新电脑首次启动时会自动进入引导页提示安装；在此也可随时一键安装、修复环境，或在 CUDA GPU 版与纯 CPU 轻量版 PyTorch 之间自由切换。',
+                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12, height: 1.45),
+                ),
+                const SizedBox(height: 16),
+
+                Text('选择要安装的 PyTorch 版本', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
+                const SizedBox(height: 8),
+                SegmentedButton<bool>(
+                  segments: const [
+                    ButtonSegment(
+                      value: true,
+                      icon: Icon(Icons.memory_rounded, size: 16),
+                      label: Text('CUDA 12.6 GPU 版（约 2.6 GB）'),
+                    ),
+                    ButtonSegment(
+                      value: false,
+                      icon: Icon(Icons.developer_board_rounded, size: 16),
+                      label: Text('纯 CPU 轻量版（约 300 MB）'),
+                    ),
+                  ],
+                  selected: {_installCuda},
+                  onSelectionChanged: (setupBusy || c.isRunning) ? null : (s) => setState(() => _installCuda = s.first),
+                ),
+                const SizedBox(height: 12),
+
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _venvCtrl,
+                        enabled: !setupBusy && !c.isRunning,
+                        style: GeoReliefTheme.monoMetric.copyWith(fontSize: 12, fontWeight: FontWeight.w500),
+                        decoration: const InputDecoration(
+                          labelText: '运行时安装目录（Python 虚拟环境路径）',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      onPressed: (setupBusy || c.isRunning) ? null : _pickVenvFolder,
+                      icon: const Icon(Icons.folder_open_rounded, size: 16),
+                      label: const Text('选择目录'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  value: _useChinaMirror,
+                  onChanged: (setupBusy || c.isRunning) ? null : (v) => setState(() => _useChinaMirror = v),
+                  title: const Text('启用国内加速镜像（上海交大 PyTorch + 清华 PyPI + hf-mirror）', style: TextStyle(fontSize: 13)),
+                  subtitle: const Text('国内网络环境下推荐开启，下载更稳更快', style: TextStyle(fontSize: 11)),
+                ),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  value: _forceReinstallTorch,
+                  onChanged: (setupBusy || c.isRunning) ? null : (v) => setState(() => _forceReinstallTorch = v),
+                  title: const Text('强制卸载并重装 PyTorch（修复损坏或同版本重装）', style: TextStyle(fontSize: 13)),
+                  subtitle: const Text('切换 CUDA ↔ CPU 时脚本会自动卸载旧版，无需手动清理', style: TextStyle(fontSize: 11)),
+                ),
+
+                if (setupBusy) ...[
+                  const SizedBox(height: 10),
+                  LinearProgressIndicator(borderRadius: BorderRadius.circular(8)),
+                ],
+                if (setupBusy || eng.logs.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    eng.statusMessage,
+                    style: TextStyle(color: cs.primary, fontWeight: FontWeight.w600, fontSize: 12.5),
+                  ),
+                ],
+                if (eng.logs.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    height: 150,
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerLowest,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.3)),
+                    ),
+                    child: SingleChildScrollView(
+                      reverse: true,
+                      child: SelectableText(
+                        eng.logs.join('\n'),
+                        style: const TextStyle(fontFamily: 'Consolas', fontSize: 11),
+                      ),
+                    ),
+                  ),
+                ],
+
+                const SizedBox(height: 14),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: (setupBusy || c.isRunning) ? null : () => eng.initialize(),
+                      icon: const Icon(Icons.search_rounded, size: 16),
+                      label: const Text('重新检测环境'),
+                    ),
+                    const SizedBox(width: 10),
+                    FilledButton.icon(
+                      onPressed: (setupBusy || c.isRunning)
+                          ? null
+                          : () => c.installOrSwitchPyTorch(
+                                useCuda: _installCuda,
+                                useChinaMirror: _useChinaMirror,
+                                forceReinstallTorch: _forceReinstallTorch,
+                                targetVenvDir: _venvCtrl.text,
+                              ),
+                      icon: const Icon(Icons.download_for_offline_rounded, size: 18),
+                      label: Text(setupBusy ? '正在安装，请稍候...' : '一键安装 / 切换 PyTorch'),
+                    ),
+                  ],
+                ),
               ],
             ),
           ),

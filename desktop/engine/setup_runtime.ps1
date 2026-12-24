@@ -3,7 +3,8 @@
 param(
     [string]$TargetVenv = "$env:LOCALAPPDATA\GeoReliefDesktop\venv",
     [switch]$UseCuda,
-    [switch]$UseChinaMirror
+    [switch]$UseChinaMirror,
+    [switch]$ForceReinstallTorch
 )
 
 $ErrorActionPreference = "Stop"
@@ -78,6 +79,20 @@ if ($UseChinaMirror) {
 & $vpy -m pip install --upgrade pip wheel setuptools @pipMirrorArgs
 
 Write-Output "[3/4] 正在安装 PyTorch ($(if ($UseCuda) { 'CUDA 12.6 GPU' } else { 'CPU' }))..."
+$needUninstallTorch = [bool]$ForceReinstallTorch
+if (-not $needUninstallTorch) {
+    $curTorch = & $vpy -c "import torch; print(torch.__version__, torch.cuda.is_available())" 2>$null
+    if ($LASTEXITCODE -eq 0 -and $curTorch) {
+        $hasCu = ($curTorch -match '\+cu')
+        if (($UseCuda -and -not $hasCu) -or (-not $UseCuda -and $hasCu)) {
+            Write-Output "检测到当前已安装 PyTorch ($curTorch) 与目标版本不一致，将先卸载旧版本再切换..."
+            $needUninstallTorch = $true
+        }
+    }
+}
+if ($needUninstallTorch) {
+    & $vpip uninstall -y torch torchvision torchaudio 2>$null | Out-Null
+}
 if ($UseCuda) {
     $torchIdx = if ($UseChinaMirror) { "https://mirror.sjtu.edu.cn/pytorch-wheels/cu126" } else { "https://download.pytorch.org/whl/cu126" }
     & $vpip install torch torchvision --index-url $torchIdx
@@ -89,6 +104,12 @@ if ($UseCuda) {
 Write-Output "[4/4] 正在安装 KV-SLAM 依赖与 Apache-2.0 Depth Anything 3..."
 $req = Join-Path $scriptDir "requirements.txt"
 & $vpip install -r $req @pipMirrorArgs
-& $vpip install --no-deps "git+https://github.com/ByteDance-Seed/Depth-Anything-3.git"
+$localDa3 = Join-Path $toolRoot "src\Depth-Anything-3"
+if (Test-Path (Join-Path $localDa3 "pyproject.toml")) {
+    & $vpip install --no-deps -e $localDa3
+} else {
+    # Install directly from official GitHub zip archive (zero git.exe dependency on end-user Windows PCs)
+    & $vpip install --no-deps "https://github.com/ByteDance-Seed/Depth-Anything-3/archive/refs/heads/main.zip"
+}
 
 Write-Output "GeoRelief Desktop KV-SLAM 运行时配置完成！"

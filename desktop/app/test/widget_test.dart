@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:georelief_desktop/theme/georelief_theme.dart';
 import 'package:georelief_desktop/models/slam_models.dart';
 import 'package:georelief_desktop/state/app_controller.dart';
+import 'package:georelief_desktop/screens/settings_screen.dart';
 import 'package:georelief_desktop/screens/workspace_screen.dart';
 import 'package:georelief_desktop/widgets/point_cloud_viewport.dart';
 
@@ -54,5 +55,31 @@ void main() {
     expect(find.text('自动'), findsOneWidget);
     expect(find.text('GPU'), findsOneWidget);
     expect(find.text('CPU'), findsOneWidget);
+  });
+
+  testWidgets('SettingsScreen renders PyTorch install/switch options', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1440, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final ctrl = AppController();
+    addTearDown(ctrl.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: GeoReliefTheme.build(GeoPalette.forestTeal, Brightness.light),
+        home: Scaffold(
+          body: SettingsScreen(controller: ctrl),
+        ),
+      ),
+    );
+
+    await tester.scrollUntilVisible(
+      find.text('一键安装 / 切换 PyTorch'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('PyTorch 与 KV-SLAM 运行时安装'), findsOneWidget);
+    expect(find.text('一键安装 / 切换 PyTorch'), findsOneWidget);
   });
 }

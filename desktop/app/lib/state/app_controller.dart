@@ -50,7 +50,9 @@ class AppController extends ChangeNotifier {
   }
 
   void _onEngineChanged() {
-    if (engine.status == EngineLifecycle.ready && systemInfo == null) {
+    if (engine.status == EngineLifecycle.settingUp) {
+      systemInfo = null;
+    } else if (engine.status == EngineLifecycle.ready && systemInfo == null) {
       refreshSystemAndModels();
     }
     notifyListeners();
@@ -74,6 +76,10 @@ class AppController extends ChangeNotifier {
       final dev = sp['compute_device']?.toString();
       if (dev == 'auto' || dev == 'cuda' || dev == 'cpu') {
         jobConfig.device = dev!;
+      }
+      final venv = sp['custom_venv_dir']?.toString();
+      if (venv != null && venv.trim().isNotEmpty) {
+        engine.customVenvDir = venv.trim();
       }
       notifyListeners();
     } catch (_) {}
@@ -127,6 +133,34 @@ class AppController extends ChangeNotifier {
     jobConfig.device = device;
     notifyListeners();
     await WindowsNativeBridge.saveSettings({'compute_device': device});
+  }
+
+  Future<void> installOrSwitchPyTorch({
+    required bool useCuda,
+    required bool useChinaMirror,
+    required bool forceReinstallTorch,
+    String? targetVenvDir,
+  }) async {
+    if (isRunning) {
+      bannerMessage = '请先停止当前三维重建任务，再安装或切换 PyTorch 运行时';
+      notifyListeners();
+      return;
+    }
+    final cleanVenv = targetVenvDir?.trim();
+    if (cleanVenv != null && cleanVenv.isNotEmpty) {
+      await WindowsNativeBridge.saveSettings({'custom_venv_dir': cleanVenv});
+    }
+    await engine.runGuidedRuntimeSetup(
+      useCuda: useCuda,
+      useChinaMirror: useChinaMirror,
+      forceReinstallTorch: forceReinstallTorch,
+      targetVenvDir: cleanVenv,
+    );
+    if (engine.status == EngineLifecycle.ready) {
+      await refreshSystemAndModels();
+      bannerMessage = 'PyTorch 与 KV-SLAM 运行时已配置完成并就绪';
+      notifyListeners();
+    }
   }
 
   void notifyConfigChanged() => notifyListeners();
