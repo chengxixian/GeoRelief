@@ -235,9 +235,21 @@ def _broadcast(job: JobState, payload: dict) -> None:
     loop = _EVENT_LOOP
     if loop is None:
         return
+
+    def _enqueue(q: asyncio.Queue, item: dict) -> None:
+        try:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            q.put_nowait(item)
+        except Exception:
+            pass
+
     for q in list(job.subscribers):
         try:
-            loop.call_soon_threadsafe(q.put_nowait, payload)
+            loop.call_soon_threadsafe(_enqueue, q, payload)
         except Exception:
             pass
 

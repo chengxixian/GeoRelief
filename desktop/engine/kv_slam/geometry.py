@@ -322,6 +322,188 @@ def backproject_depth_to_pointmap(
     return torch.stack([x, y, depth], dim=-1)
 
 
+def compute_match_stride(height: int, width: int, target_pixels: int = 5500) -> int:
+    """Choose resolution-adaptive stride so iterative pointmap matching stays ~5.5k pts (<2ms)."""
+    return max(2, int(round(math.sqrt(max(float(height * width), 1.0) / float(target_pixels)))))
+
+
+class PreparedMatchTarget:
+    """
+    Zero-sync precomputed target-view ray + Jacobian + 3D pointmap grids.
+    Keeps all bounds/tolerances as GPU scalar tensors to avoid Windows WDDM stream flushes.
+    """
+
+    def __init__(self, dst_pts: torch.Tensor, stride: int) -> None:
+        self.device = dst_pts.device
+        self.stride = stride
+        d_pts = dst_pts[::stride, ::stride].float()
+        self.Hs, self.Ws = d_pts.shape[0], d_pts.shape[1]
+
+        dst_z = d_pts[..., 2].clamp(min=1e-4)
+        dst_uv_ray = torch.stack([d_pts[..., 0] / dst_z, d_pts[..., 1] / dst_z], dim=-1)  # (Hs, Ws, 2)
+        valid_d = torch.isfinite(d_pts).all(dim=-1) & (d_pts[..., 2] > 1e-4)
+
+        # Compute min/max ray bounds on GPU with zero nonzero() / .item() syncs
+        u_grid = dst_uv_ray[..., 0]
+        v_grid = dst_uv_ray[..., 1]
+        u_pos_inf = torch.where(valid_d, u_grid, torch.full_like(u_grid, 1e6))
+        u_neg_inf = torch.where(valid_d, u_grid, torch.full_like(u_grid, -1e6))
+        v_pos_inf = torch.where(valid_d, v_grid, torch.full_like(v_grid, 1e6))
+        v_neg_inf = torch.where(valid_d, v_grid, torch.full_like(v_grid, -1e6))
+
+        self.valid_count = valid_d.sum()
+        self.u_min = u_pos_inf.amin()
+        u_max = u_neg_inf.amax()
+        self.v_min = v_pos_inf.amin()
+        v_max = v_neg_inf.amax()
+        self.du_span = (u_max - self.u_min).clamp(min=1e-3)
+        self.dv_span = (v_max - self.v_min).clamp(min=1e-3)
+        self.px_ray_tol = torch.maximum(
+            self.du_span / float(max(self.Ws, 1)),
+            self.dv_span / float(max(self.Hs, 1)),
+        ) * 2.0
+
+        # Precompute 6-channel [ray_u, ray_v, du/dgx, dv/dgx, du/dgy, dv/dgy] ONCE for dst
+        ray_grid = dst_uv_ray.permute(2, 0, 1).unsqueeze(0).contiguous()  # (1, 2, Hs, Ws)
+        dx_step = 2.0 / max(self.Ws - 1, 1)
+        dy_step = 2.0 / max(self.Hs - 1, 1)
+
+        dr_dx = torch.zeros_like(ray_grid)
+        dr_dx[:, :, :, 1:-1] = (ray_grid[:, :, :, 2:] - ray_grid[:, :, :, :-2]) / (2.0 * dx_step)
+        dr_dx[:, :, :, 0] = (ray_grid[:, :, :, 1] - ray_grid[:, :, :, 0]) / dx_step
+        dr_dx[:, :, :, -1] = (ray_grid[:, :, :, -1] - ray_grid[:, :, :, -2]) / dx_step
+
+        dr_dy = torch.zeros_like(ray_grid)
+        dr_dy[:, :, 1:-1, :] = (ray_grid[:, :, 2:, :] - ray_grid[:, :, :-2, :]) / (2.0 * dy_step)
+        dr_dy[:, :, 0, :] = (ray_grid[:, :, 1, :] - ray_grid[:, :, 0, :]) / dy_step
+        dr_dy[:, :, -1, :] = (ray_grid[:, :, -1, :] - ray_grid[:, :, -2, :]) / dy_step
+
+        self.ray_jac_grid = torch.cat([ray_grid, dr_dx, dr_dy], dim=1).contiguous()  # (1, 6, Hs, Ws)
+        self.ray_pts_grid = torch.cat(
+            [ray_grid, d_pts.permute(2, 0, 1).unsqueeze(0)], dim=1
+        ).contiguous()  # (1, 5, Hs, Ws)
+
+
+@torch.no_grad()
+def batched_pointmap_match(
+    src_pts_batch: torch.Tensor,
+    src_conf_batch: torch.Tensor,
+    T_dst_src_batch: torch.Tensor,
+    prepared_dst: PreparedMatchTarget,
+    tau_conf: float = 0.10,
+    dist_rel_thresh: float = 0.08,
+    n_iters: int = 4,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Zero-sync batched GPU iterative pointmap matching across K keyframes in ONE kernel pass.
+
+    Args:
+        src_pts_batch:   (K, Hs_s, Ws_s, 3) float32 on device
+        src_conf_batch:  (K, Hs_s, Ws_s) float32 on device
+        T_dst_src_batch: (K, 4, 4) float32 on device
+        prepared_dst:    PreparedMatchTarget for current view
+
+    Returns (all on device, zero CPU syncs):
+        p_all:           (K,) float32 fraction of confident src pixels matched
+        q_all:           (K,) float32 fraction of dst grid covered
+        reached_masks:   (K, Hs, Ws) bool
+        max_conf_maps:   (K, Hs, Ws) float32
+    """
+    device = prepared_dst.device
+    K = src_pts_batch.shape[0]
+    Hs, Ws = prepared_dst.Hs, prepared_dst.Ws
+    HW = Hs * Ws
+
+    s_pts = src_pts_batch.float().reshape(K, -1, 3)
+    s_conf = src_conf_batch.float().reshape(K, -1)
+    N = s_pts.shape[1]
+
+    s_valid = (
+        torch.isfinite(s_pts).all(dim=-1)
+        & torch.isfinite(s_conf)
+        & (s_conf >= tau_conf)
+        & (s_pts[..., 2] > 1e-4)
+    )
+    n_src_conf = s_valid.sum(dim=1)  # (K,)
+    s_pts_clean = torch.where(s_valid.unsqueeze(-1), s_pts, 0.0)
+
+    R = T_dst_src_batch[:, :3, :3].float()                      # (K, 3, 3)
+    t = T_dst_src_batch[:, :3, 3].float().unsqueeze(1)          # (K, 1, 3)
+    p_in_dst = torch.bmm(s_pts_clean, R.transpose(1, 2)) + t    # (K, N, 3)
+
+    in_front = s_valid & (p_in_dst[..., 2] > 1e-3)
+    z_safe = p_in_dst[..., 2].clamp(min=1e-3)
+    target_u = p_in_dst[..., 0] / z_safe
+    target_v = p_in_dst[..., 1] / z_safe
+
+    gx = 2.0 * (target_u - prepared_dst.u_min) / prepared_dst.du_span - 1.0
+    gy = 2.0 * (target_v - prepared_dst.v_min) / prepared_dst.dv_span - 1.0
+    in_fov = in_front & (gx >= -1.3) & (gx <= 1.3) & (gy >= -1.3) & (gy <= 1.3)
+
+    gx = gx.clamp(-1.0, 1.0)
+    gy = gy.clamp(-1.0, 1.0)
+
+    ray_jac_grid = prepared_dst.ray_jac_grid  # (1, 6, Hs, Ws)
+    for _ in range(n_iters):
+        grid = torch.stack([gx, gy], dim=-1).unsqueeze(0)  # (1, K, N, 2)
+        rj = F.grid_sample(ray_jac_grid, grid, mode="bilinear", padding_mode="border", align_corners=True)[0]  # (6, K, N)
+        res0 = target_u - rj[0]
+        res1 = target_v - rj[1]
+        j00, j10, j01, j11 = rj[2], rj[3], rj[4], rj[5]
+
+        det = j00 * j11 - j01 * j10
+        safe_det = torch.where(det.abs() < 1e-6, torch.ones_like(det), det)
+        dx = ((j11 * res0 - j01 * res1) / safe_det).clamp(-0.25, 0.25)
+        dy = ((-j10 * res0 + j00 * res1) / safe_det).clamp(-0.25, 0.25)
+        valid_step = in_fov & (det.abs() >= 1e-6)
+        gx = torch.where(valid_step, (gx + dx).clamp(-1.05, 1.05), gx)
+        gy = torch.where(valid_step, (gy + dy).clamp(-1.05, 1.05), gy)
+
+    in_bounds = (gx >= -1.0) & (gx <= 1.0) & (gy >= -1.0) & (gy <= 1.0)
+    gx_c = gx.clamp(-1.0, 1.0)
+    gy_c = gy.clamp(-1.0, 1.0)
+    grid = torch.stack([gx_c, gy_c], dim=-1).unsqueeze(0)  # (1, K, N, 2)
+    rp = F.grid_sample(prepared_dst.ray_pts_grid, grid, mode="bilinear", padding_mode="border", align_corners=True)[0]  # (5, K, N)
+
+    ray_err = torch.hypot(target_u - rp[0], target_v - rp[1])
+    dx3 = p_in_dst[..., 0] - rp[2]
+    dy3 = p_in_dst[..., 1] - rp[3]
+    dz3 = p_in_dst[..., 2] - rp[4]
+    dist_3d = torch.sqrt(dx3 * dx3 + dy3 * dy3 + dz3 * dz3 + 1e-12)
+    ref_depth = p_in_dst[..., 2].clamp(min=0.1)
+    dst_finite = torch.isfinite(rp[2]) & torch.isfinite(rp[3]) & torch.isfinite(rp[4])
+
+    matched = (
+        (prepared_dst.valid_count >= 16)
+        & in_fov
+        & in_bounds
+        & (ray_err < prepared_dst.px_ray_tol)
+        & (dist_3d < dist_rel_thresh * ref_depth + 0.05)
+        & dst_finite
+    )
+
+    n_matched = matched.sum(dim=1)  # (K,)
+    p_all = torch.where(
+        n_src_conf > 0,
+        n_matched.float() / n_src_conf.clamp(min=1).float(),
+        torch.zeros(K, dtype=torch.float32, device=device),
+    )
+
+    ix = ((gx_c + 1.0) * 0.5 * (Ws - 1)).round().long().clamp(0, Ws - 1)
+    iy = ((gy_c + 1.0) * 0.5 * (Hs - 1)).round().long().clamp(0, Hs - 1)
+    flat_idx = iy * Ws + ix
+    # Route unmatched pixels to trash bin HW with 0 confidence -> zero nonzero() syncs!
+    flat_idx_safe = torch.where(matched, flat_idx, torch.full_like(flat_idx, HW))
+    conf_safe = torch.where(matched, s_conf.clamp(min=1e-5), torch.zeros_like(s_conf))
+
+    conf_flat = torch.zeros((K, HW + 1), dtype=torch.float32, device=device)
+    conf_flat.scatter_reduce_(1, flat_idx_safe, conf_safe, reduce="amax", include_self=True)
+    max_conf_maps = conf_flat[:, :HW].view(K, Hs, Ws)
+    reached_masks = max_conf_maps > 0.0
+    q_all = reached_masks.flatten(1).sum(dim=1).float() / float(HW)
+    return p_all, q_all, reached_masks, max_conf_maps
+
+
 @torch.no_grad()
 def iterative_pointmap_match(
     src_pts: torch.Tensor,
@@ -331,166 +513,33 @@ def iterative_pointmap_match(
     T_dst_src: torch.Tensor,
     tau_conf: float = 0.10,
     dist_rel_thresh: float = 0.08,
-    n_iters: int = 6,
-    stride: int = 2,
+    n_iters: int = 4,
+    stride: Optional[int] = None,
+    prepared_dst: Optional[PreparedMatchTarget] = None,
+    src_already_strided: bool = False,
 ) -> Tuple[float, float, torch.Tensor, torch.Tensor]:
-    """
-    GPU-accelerated vectorized iterative pointmap matching (MASt3R-SLAM / KV-SLAM Sec. 3.2).
-
-    Matches confident pixels from reference keyframe `src` into target view `dst`
-    using iterative Gauss-Newton ray alignment on `dst`'s camera-frame pointmap grid
-    (requires NO camera intrinsics!).
-
-    Returns:
-        p_i: fraction of confident `src` pixels with valid matches
-        q_i: fraction of `dst` pixels reached by matches
-        reached_mask: bool tensor (H_s, W_s) on target grid (strided)
-        max_conf_map: float tensor (H_s, W_s) highest matched source confidence a_i(u)
-    """
+    """Single-pair wrapper over zero-sync batched_pointmap_match (kept for loop closure & tests)."""
     device = dst_pts.device
     H, W, _ = dst_pts.shape
+    eff_stride = stride if stride is not None else compute_match_stride(H, W)
+    if prepared_dst is None:
+        prepared_dst = PreparedMatchTarget(dst_pts, eff_stride)
 
-    # Subsample grids by `stride` for real-time speed while keeping full spatial coverage
-    s_pts = src_pts[::stride, ::stride].float()
-    s_conf = src_conf[::stride, ::stride].float()
-    d_pts = dst_pts[::stride, ::stride].float()
-    d_conf = dst_conf[::stride, ::stride].float()
-    Hs, Ws = d_pts.shape[0], d_pts.shape[1]
+    if src_already_strided:
+        s_pts = src_pts.to(device=device, dtype=torch.float32)
+        s_conf = src_conf.to(device=device, dtype=torch.float32)
+    else:
+        s_pts = src_pts[::eff_stride, ::eff_stride].to(device=device, dtype=torch.float32)
+        s_conf = src_conf[::eff_stride, ::eff_stride].to(device=device, dtype=torch.float32)
 
-    # Confident valid source pixels
-    s_valid = (
-        torch.isfinite(s_pts).all(dim=-1)
-        & torch.isfinite(s_conf)
-        & (s_conf >= tau_conf)
-        & (s_pts[..., 2] > 1e-4)
+    p_all, q_all, masks, confs = batched_pointmap_match(
+        src_pts_batch=s_pts.unsqueeze(0),
+        src_conf_batch=s_conf.unsqueeze(0),
+        T_dst_src_batch=T_dst_src.to(device=device, dtype=torch.float32).unsqueeze(0),
+        prepared_dst=prepared_dst,
+        tau_conf=tau_conf,
+        dist_rel_thresh=dist_rel_thresh,
+        n_iters=n_iters,
     )
-    n_src_conf = int(s_valid.sum().item())
-    empty_mask = torch.zeros((Hs, Ws), dtype=torch.bool, device=device)
-    empty_conf = torch.zeros((Hs, Ws), dtype=torch.float32, device=device)
-    if n_src_conf == 0:
-        return 0.0, 0.0, empty_mask, empty_conf
-
-    # Transform source points into dst camera coordinates
-    R = T_dst_src[:3, :3].float().to(device)
-    t = T_dst_src[:3, 3].float().to(device)
-    p_src = s_pts[s_valid]          # (M, 3)
-    c_src = s_conf[s_valid]         # (M,)
-    p_in_dst = p_src @ R.T + t      # (M, 3)
-
-    in_front = p_in_dst[:, 2] > 1e-3
-    if not bool(in_front.any()):
-        return 0.0, 0.0, empty_mask, empty_conf
-
-    p_in_dst = p_in_dst[in_front]
-    c_src = c_src[in_front]
-
-    # Normalized target rays (u_ray = x/z, v_ray = y/z) for both projected src and dst grid
-    dst_z = d_pts[..., 2].clamp(min=1e-4)
-    dst_uv_ray = torch.stack([d_pts[..., 0] / dst_z, d_pts[..., 1] / dst_z], dim=-1)  # (Hs, Ws, 2)
-
-    # Estimate linear initialization from dst grid's ray span
-    valid_d = torch.isfinite(d_pts).all(dim=-1) & (d_pts[..., 2] > 1e-4)
-    if int(valid_d.sum().item()) < 16:
-        return 0.0, 0.0, empty_mask, empty_conf
-
-    d_rays_valid = dst_uv_ray[valid_d]
-    u_min, u_max = d_rays_valid[:, 0].min(), d_rays_valid[:, 0].max()
-    v_min, v_max = d_rays_valid[:, 1].min(), d_rays_valid[:, 1].max()
-    du_span = (u_max - u_min).clamp(min=1e-3)
-    dv_span = (v_max - v_min).clamp(min=1e-3)
-
-    target_ray = p_in_dst[:, :2] / p_in_dst[:, 2:3]  # (M, 2)
-    # Initial normalized grid coords in [-1, 1] for grid_sample
-    gx = 2.0 * (target_ray[:, 0] - u_min) / du_span - 1.0
-    gy = 2.0 * (target_ray[:, 1] - v_min) / dv_span - 1.0
-
-    # Filter points way outside the field of view before iterating
-    in_fov = (gx >= -1.3) & (gx <= 1.3) & (gy >= -1.3) & (gy <= 1.3)
-    if not bool(in_fov.any()):
-        return 0.0, 0.0, empty_mask, empty_conf
-
-    gx = gx[in_fov].clamp(-1.0, 1.0)
-    gy = gy[in_fov].clamp(-1.0, 1.0)
-    target_ray = target_ray[in_fov]
-    p_in_dst = p_in_dst[in_fov]
-    c_src = c_src[in_fov]
-
-    # Precompute ray grid (1, 2, Hs, Ws) and spatial derivatives wrt normalized coords
-    ray_grid = dst_uv_ray.permute(2, 0, 1).unsqueeze(0).contiguous()  # (1, 2, Hs, Ws)
-    # Central finite differences wrt pixel step; scale to normalized [-1, 1] step (2 / (W-1))
-    eps_x = 2.0 / max(Ws - 1, 1)
-    eps_y = 2.0 / max(Hs - 1, 1)
-
-    # Iterative Gauss-Newton ray projection (equivalent to MASt3R-SLAM iterative_proj)
-    M = gx.shape[0]
-    for _ in range(n_iters):
-        grid = torch.stack([gx, gy], dim=-1).view(1, 1, M, 2)
-        sampled = F.grid_sample(ray_grid, grid, mode="bilinear", padding_mode="border", align_corners=True)
-        cur_ray = sampled[0, :, 0, :].T  # (M, 2)
-        res = target_ray - cur_ray       # (M, 2)
-
-        # Numerical Jacobian on ray grid
-        grid_px = torch.stack([(gx + eps_x).clamp(-1.0, 1.0), gy], dim=-1).view(1, 1, M, 2)
-        grid_py = torch.stack([gx, (gy + eps_y).clamp(-1.0, 1.0)], dim=-1).view(1, 1, M, 2)
-        r_px = F.grid_sample(ray_grid, grid_px, mode="bilinear", padding_mode="border", align_corners=True)[0, :, 0, :].T
-        r_py = F.grid_sample(ray_grid, grid_py, mode="bilinear", padding_mode="border", align_corners=True)[0, :, 0, :].T
-
-        j00 = (r_px[:, 0] - cur_ray[:, 0]) / eps_x
-        j10 = (r_px[:, 1] - cur_ray[:, 1]) / eps_x
-        j01 = (r_py[:, 0] - cur_ray[:, 0]) / eps_y
-        j11 = (r_py[:, 1] - cur_ray[:, 1]) / eps_y
-
-        det = j00 * j11 - j01 * j10
-        safe_det = torch.where(det.abs() < 1e-6, torch.ones_like(det), det)
-        dx = (j11 * res[:, 0] - j01 * res[:, 1]) / safe_det
-        dy = (-j10 * res[:, 0] + j00 * res[:, 1]) / safe_det
-
-        # Clamp per-step update for stability
-        dx = dx.clamp(-0.25, 0.25)
-        dy = dy.clamp(-0.25, 0.25)
-        valid_step = det.abs() >= 1e-6
-        gx = torch.where(valid_step, (gx + dx).clamp(-1.05, 1.05), gx)
-        gy = torch.where(valid_step, (gy + dy).clamp(-1.05, 1.05), gy)
-
-    # Final convergence + bounds + 3D distance verification
-    in_bounds = (gx >= -1.0) & (gx <= 1.0) & (gy >= -1.0) & (gy <= 1.0)
-    grid = torch.stack([gx.clamp(-1.0, 1.0), gy.clamp(-1.0, 1.0)], dim=-1).view(1, 1, M, 2)
-    final_ray = F.grid_sample(ray_grid, grid, mode="bilinear", padding_mode="border", align_corners=True)[0, :, 0, :].T
-    ray_err = (target_ray - final_ray).norm(dim=-1)
-
-    # Sample dst 3D pointmap at matched pixel coordinates
-    pts_grid = d_pts.permute(2, 0, 1).unsqueeze(0).contiguous()  # (1, 3, Hs, Ws)
-    matched_dst_pts = F.grid_sample(pts_grid, grid, mode="bilinear", padding_mode="border", align_corners=True)[0, :, 0, :].T
-    dist_3d = (p_in_dst - matched_dst_pts).norm(dim=-1)
-    ref_depth = p_in_dst[:, 2].clamp(min=0.1)
-
-    # Valid match passes convergence (ray error < 1.5 pixel ray equiv) and 3D relative distance test
-    px_ray_tol = max(float(du_span.item()) / max(Ws, 1), float(dv_span.item()) / max(Hs, 1)) * 2.0
-    matched = (
-        in_bounds
-        & (ray_err < px_ray_tol)
-        & (dist_3d < dist_rel_thresh * ref_depth + 0.05)
-        & torch.isfinite(matched_dst_pts).all(dim=-1)
-    )
-
-    n_matched = int(matched.sum().item())
-    if n_matched == 0:
-        return 0.0, 0.0, empty_mask, empty_conf
-
-    p_i = float(n_matched) / float(n_src_conf)
-
-    # Scatter matched pixels onto dst grid (Hs, Ws) to measure unique coverage U_{i->t} & max confidence a_i(u)
-    ix = ((gx[matched] + 1.0) * 0.5 * (Ws - 1)).round().long().clamp(0, Ws - 1)
-    iy = ((gy[matched] + 1.0) * 0.5 * (Hs - 1)).round().long().clamp(0, Hs - 1)
-    flat_idx = iy * Ws + ix
-
-    reached_flat = torch.zeros(Hs * Ws, dtype=torch.bool, device=device)
-    reached_flat[flat_idx] = True
-    reached_mask = reached_flat.view(Hs, Ws)
-
-    conf_flat = torch.zeros(Hs * Ws, dtype=torch.float32, device=device)
-    conf_flat.scatter_reduce_(0, flat_idx, c_src[matched], reduce="amax", include_self=True)
-    max_conf_map = conf_flat.view(Hs, Ws)
-
-    q_i = float(reached_mask.sum().item()) / float(Hs * Ws)
-    return p_i, q_i, reached_mask, max_conf_map
+    pq = torch.stack([p_all[0], q_all[0]]).cpu().tolist()
+    return float(pq[0]), float(pq[1]), masks[0], confs[0]

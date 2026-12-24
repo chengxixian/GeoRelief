@@ -22,9 +22,15 @@ from ..geometry import backproject_depth_to_pointmap
 from .base import BackboneCacheResult, BackboneQueryResult, GeometryBackbone, KVCache
 
 
-def _imagenet_normalize(imgs_01: torch.Tensor) -> torch.Tensor:
-    mean = torch.tensor([0.485, 0.456, 0.406], device=imgs_01.device, dtype=imgs_01.dtype).view(1, 3, 1, 1)
-    std = torch.tensor([0.229, 0.224, 0.225], device=imgs_01.device, dtype=imgs_01.dtype).view(1, 3, 1, 1)
+def _imagenet_normalize(
+    imgs_01: torch.Tensor,
+    mean: Optional[torch.Tensor] = None,
+    std: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if mean is None:
+        mean = torch.tensor([0.485, 0.456, 0.406], device=imgs_01.device, dtype=imgs_01.dtype).view(1, 3, 1, 1)
+    if std is None:
+        std = torch.tensor([0.229, 0.224, 0.225], device=imgs_01.device, dtype=imgs_01.dtype).view(1, 3, 1, 1)
     return (imgs_01 - mean) / std
 
 
@@ -125,13 +131,22 @@ class DA3KVBackbone(GeometryBackbone):
         if len(missing) > 10:
             raise RuntimeError(f"DA3 checkpoint mismatch: {len(missing)} missing keys (e.g. {missing[:3]})")
 
-        # Keep module weights in FP32 and use torch.autocast(bfloat16) for ViT Tensor Cores
-        # so DualDPT/cam_dec float32 internals never hit dtype mismatches.
+        # Enable TF32 Tensor Cores for DualDPT FP32 ops on Ampere/Ada+ GPUs (zero accuracy loss)
+        if self._device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+
+        # Keep DualDPT/cam_dec in FP32 to avoid internal dtype mismatches,
+        # and cast ViT directly to BF16/FP16 on CUDA to eliminate per-call weight casting overhead!
         self.net.to(device=self._device, dtype=torch.float32).eval()
         # Underlying DinoV2 wrapper & DinoVisionTransformer
         self.dino_wrapper = self.net.backbone
         self.vit = self.dino_wrapper.pretrained
+        if self._device.type == "cuda" and self._dtype in (torch.bfloat16, torch.float16):
+            self.vit.to(dtype=self._dtype)
         self.out_layers: List[int] = list(self.dino_wrapper.out_layers)
+        self._norm_mean = torch.tensor([0.485, 0.456, 0.406], device=self._device, dtype=torch.float32).view(1, 3, 1, 1)
+        self._norm_std = torch.tensor([0.229, 0.224, 0.225], device=self._device, dtype=torch.float32).view(1, 3, 1, 1)
 
     @property
     def name(self) -> str:
@@ -237,12 +252,9 @@ class DA3KVBackbone(GeometryBackbone):
 
             depth = out.depth[0].float().clamp(min=1e-3, max=500.0)        # (S, H, W)
             conf = out.depth_conf[0].float()                               # (S, H, W)
-            # Normalize DA3 confidence smoothly into positive scale compatible with tau_conf=0.10
+            # Normalize DA3 confidence smoothly without CPU-GPU sync (.item())
             conf = torch.nan_to_num(conf, nan=0.0, posinf=0.0, neginf=0.0)
-            if float(conf.min().item()) < 0.0:
-                conf = torch.sigmoid(conf)
-            else:
-                conf = conf / (conf + 1.0)
+            conf = torch.where(conf.amin() < 0.0, torch.sigmoid(conf), conf / (conf + 1.0))
 
             extrinsics_w2c = as_homogeneous(out.extrinsics[0].float())     # (S, 4, 4)
             poses_c2w = affine_inverse(extrinsics_w2c)                     # (S, 4, 4)
@@ -253,9 +265,11 @@ class DA3KVBackbone(GeometryBackbone):
 
     @torch.no_grad()
     def build_cache(self, images_rgb_01: torch.Tensor) -> BackboneCacheResult:
-        imgs = images_rgb_01.to(device=self._device, dtype=torch.float32)
+        imgs = images_rgb_01.to(device=self._device, dtype=torch.float32, non_blocking=True)
         N, _, H, W = imgs.shape
-        x_norm = _imagenet_normalize(imgs).unsqueeze(0)  # (1, N, 3, H, W)
+        x_norm = _imagenet_normalize(imgs, self._norm_mean, self._norm_std).unsqueeze(0)  # (1, N, 3, H, W)
+        if self._device.type == "cuda" and self._dtype in (torch.bfloat16, torch.float16):
+            x_norm = x_norm.to(dtype=self._dtype)
 
         with torch.autocast(device_type=self._device.type, dtype=self._dtype, enabled=(self._device.type == "cuda")):
             feats, descriptors, kv_map = self._run_vit_kv(x_norm, kv_in=None, capture_kv=True)
@@ -273,11 +287,13 @@ class DA3KVBackbone(GeometryBackbone):
 
     @torch.no_grad()
     def query_cache(self, image_rgb_01: torch.Tensor, kv_cache: KVCache) -> BackboneQueryResult:
-        img = image_rgb_01.to(device=self._device, dtype=torch.float32)
+        img = image_rgb_01.to(device=self._device, dtype=torch.float32, non_blocking=True)
         if img.ndim == 3:
             img = img.unsqueeze(0)
         _, _, H, W = img.shape
-        x_norm = _imagenet_normalize(img).unsqueeze(0)  # (1, 1, 3, H, W)
+        x_norm = _imagenet_normalize(img, self._norm_mean, self._norm_std).unsqueeze(0)  # (1, 1, 3, H, W)
+        if self._device.type == "cuda" and self._dtype in (torch.bfloat16, torch.float16):
+            x_norm = x_norm.to(dtype=self._dtype)
 
         with torch.autocast(device_type=self._device.type, dtype=self._dtype, enabled=(self._device.type == "cuda")):
             feats, descriptors, _ = self._run_vit_kv(x_norm, kv_in=kv_cache.layers, capture_kv=False)

@@ -27,6 +27,65 @@ class Sim3FactorEdge:
     is_loop: bool = False
 
 
+def _sim3_inv_fast(T: np.ndarray) -> np.ndarray:
+    """Fast Sim(3) inverse without SVD (for valid s*R blocks: A^{-1} = A^T / s^2)."""
+    A = T[:3, :3]
+    s2 = float(np.sum(A * A)) / 3.0
+    if s2 < 1e-18:
+        return sim3_inv(T)
+    A_inv = A.T / s2
+    out = np.eye(4, dtype=np.float64)
+    out[:3, :3] = A_inv
+    out[:3, 3] = -(A_inv @ T[:3, 3])
+    return out
+
+
+def _sim3_log_fast(T: np.ndarray) -> np.ndarray:
+    """Fast Sim(3) log map avoiding 3x3 SVD on already-orthonormal s*R blocks."""
+    A = T[:3, :3]
+    s2 = float(np.sum(A * A)) / 3.0
+    s = math.sqrt(max(s2, 1e-18))
+    R = A / s
+    t = T[:3, 3]
+    sigma = math.log(max(s, 1e-12))
+
+    tr = max(-1.0, min(1.0, (float(R[0, 0] + R[1, 1] + R[2, 2]) - 1.0) * 0.5))
+    theta = math.acos(tr)
+    wx = float(R[2, 1] - R[1, 2])
+    wy = float(R[0, 2] - R[2, 0])
+    wz = float(R[1, 0] - R[0, 1])
+    if theta < 1e-7:
+        w0, w1, w2 = 0.5 * wx, 0.5 * wy, 0.5 * wz
+    else:
+        fac = theta / (2.0 * math.sin(theta))
+        w0, w1, w2 = fac * wx, fac * wy, fac * wz
+
+    W = np.array([[0.0, -w2, w1], [w2, 0.0, -w0], [-w1, w0, 0.0]], dtype=np.float64)
+    WW = W @ W
+    I = np.eye(3, dtype=np.float64)
+
+    if abs(sigma) < 1e-6:
+        if theta < 1e-6:
+            V = I + 0.5 * W + (1.0 / 6.0) * WW
+        else:
+            V = I + ((1.0 - math.cos(theta)) / (theta * theta)) * W + ((theta - math.sin(theta)) / (theta ** 3)) * WW
+    else:
+        if theta < 1e-6:
+            A_c = (s - 1.0) / sigma
+            B_c = (s * (sigma - 1.0) + 1.0) / (sigma * sigma)
+            C_c = (s * (sigma * sigma - 2.0 * sigma + 2.0) - 2.0) / (sigma ** 3)
+            V = A_c * I + B_c * W + C_c * WW
+        else:
+            denom = sigma * sigma + theta * theta
+            a_c = (s - 1.0) / sigma
+            b_c = (s * (sigma * math.sin(theta) - theta * math.cos(theta)) + theta) / (theta * denom)
+            c_c = (a_c - (s * (sigma * math.cos(theta) + theta * math.sin(theta)) - sigma) / denom) / (theta * theta)
+            V = a_c * I + b_c * W + c_c * WW
+
+    v = np.linalg.solve(V, t)
+    return np.array([v[0], v[1], v[2], w0, w1, w2, sigma], dtype=np.float64)
+
+
 class Sim3PoseGraph:
     """
     Joint Levenberg-Marquardt optimizer over keyframe camera-to-world transforms
@@ -64,20 +123,23 @@ class Sim3PoseGraph:
         self._edge_pairs.add((min(edge.i, edge.j), max(edge.i, edge.j)))
         self.pending_updates += 1
 
-    def _edge_residual(
-        self,
-        edge: Sim3FactorEdge,
-        S_i: np.ndarray,
+    @staticmethod
+    def _edge_residual_fast(
+        Z_inv: np.ndarray,
+        gamma_wi: float,
+        gamma_wj: float,
+        S_i_inv: np.ndarray,
         S_j: np.ndarray,
         log_beta: float,
     ) -> np.ndarray:
-        beta = math.exp(float(np.clip(log_beta, -4.0, 4.0)))
-        D_i = sim3_scale_matrix(edge.gamma_wi * beta)
-        D_j = sim3_scale_matrix(edge.gamma_wj * beta)
-        lhs = S_i @ D_i
-        rhs = S_j @ D_j
-        err_T = sim3_inv(edge.Z_ij) @ sim3_inv(lhs) @ rhs
-        return sim3_log(err_T)
+        beta = math.exp(max(-4.0, min(4.0, log_beta)))
+        inv_si = 1.0 / max(gamma_wi * beta, 1e-12)
+        sj = gamma_wj * beta
+        # (S_i D_i)^{-1} (S_j D_j) = D_i^{-1} (S_i^{-1} S_j) D_j
+        M = S_i_inv @ S_j
+        M[:3, :3] *= (inv_si * sj)
+        M[:3, 3] *= inv_si
+        return _sim3_log_fast(Z_inv @ M)
 
     def _huber_weight(self, r_norm: float) -> float:
         d = self.huber_delta
@@ -86,100 +148,134 @@ class Sim3PoseGraph:
         return d / max(r_norm, 1e-12)
 
     def optimize(self, max_iters: int = 12, tol: float = 1e-5) -> float:
-        """Run sparse Huber-weighted Levenberg-Marquardt optimization."""
+        """Run fast Huber-weighted Levenberg-Marquardt optimization."""
         kf_ids = sorted(self.poses.keys())
         if len(kf_ids) <= 1 or not self.edges:
             self.pending_updates = 0
             return 0.0
 
-        # Active inference IDs actually referenced by edges
         inf_ids = sorted({e.inference_id for e in self.edges})
         kf_to_idx = {kid: idx for idx, kid in enumerate(kf_ids)}
         inf_to_idx = {wid: idx for idx, wid in enumerate(inf_ids)}
 
         n_kf = len(kf_ids)
         n_inf = len(inf_ids)
-        # Anchor first keyframe S_0 (prior) -> optimize kf 1..n_kf-1 (7 DoF each) + log_beta_w (1 DoF each)
-        # Include kf 0 with strong prior so index arithmetic stays uniform and simple
         n_pose_vars = 7 * n_kf
         n_vars = n_pose_vars + n_inf
 
-        lam = 1e-3
+        # Precompute constant Z_ij^{-1} and the 7 constant right-perturbation basis transforms once
         eps_fd = 1e-5
+        inv_eps = 1.0 / eps_fd
+        dT_pos = []
+        dT_inv = []
+        for d in range(7):
+            delta = np.zeros(7, dtype=np.float64)
+            delta[d] = eps_fd
+            dt = sim3_exp(delta)
+            dT_pos.append(dt)
+            dT_inv.append(_sim3_inv_fast(dt))
+
+        active_edges = []
+        for e in self.edges:
+            if e.i in kf_to_idx and e.j in kf_to_idx:
+                active_edges.append((
+                    e.i, e.j, e.inference_id,
+                    7 * kf_to_idx[e.i], 7 * kf_to_idx[e.j], n_pose_vars + inf_to_idx[e.inference_id],
+                    _sim3_inv_fast(e.Z_ij), e.gamma_wi, e.gamma_wj, e.weight,
+                ))
+
+        use_dense = n_vars <= 1500
+        lam = 1e-3
         prev_cost = float("inf")
 
         for _it in range(max_iters):
-            rows: List[int] = []
-            cols: List[int] = []
-            vals: List[float] = []
+            pose_invs = {kid: _sim3_inv_fast(self.poses[kid]) for kid in kf_ids}
             b = np.zeros(n_vars, dtype=np.float64)
             total_cost = 0.0
 
-            def _accumulate(var_blocks: List[Tuple[int, np.ndarray]], r: np.ndarray, w_eff: float) -> None:
-                # var_blocks: list of (start_col, J_block of shape (m, d))
-                for c1, J1 in var_blocks:
-                    # RHS: -J1^T (w_eff * r)
-                    b[c1 : c1 + J1.shape[1]] -= w_eff * (J1.T @ r)
-                    for c2, J2 in var_blocks:
-                        H12 = w_eff * (J1.T @ J2)
-                        m1, m2 = H12.shape
-                        for a in range(m1):
-                            for bb in range(m2):
-                                v = float(H12[a, bb])
-                                if abs(v) > 1e-15:
-                                    rows.append(c1 + a)
-                                    cols.append(c2 + bb)
-                                    vals.append(v)
+            if use_dense:
+                H_dense = np.zeros((n_vars, n_vars), dtype=np.float64)
+                H_dense[:7, :7] += 1e6 * np.eye(7, dtype=np.float64)
+                for wid in inf_ids:
+                    col_w = n_pose_vars + inf_to_idx[wid]
+                    lb = self.log_betas[wid]
+                    H_dense[col_w, col_w] += 0.1
+                    b[col_w] -= 0.1 * lb
+                    total_cost += 0.05 * (lb * lb)
+            else:
+                rows_l: List[np.ndarray] = []
+                cols_l: List[np.ndarray] = []
+                vals_l: List[np.ndarray] = []
+                idx7 = np.arange(7)
+                rows_l.append(idx7); cols_l.append(idx7); vals_l.append(np.full(7, 1e6))
+                for wid in inf_ids:
+                    col_w = n_pose_vars + inf_to_idx[wid]
+                    lb = self.log_betas[wid]
+                    rows_l.append(np.array([col_w])); cols_l.append(np.array([col_w])); vals_l.append(np.array([0.1]))
+                    b[col_w] -= 0.1 * lb
+                    total_cost += 0.05 * (lb * lb)
 
-            # 1. Strong prior on first keyframe S_0 to fix gauge freedom
-            J_prior = np.eye(7, dtype=np.float64)
-            _accumulate([(0, J_prior)], np.zeros(7, dtype=np.float64), 1e6)
-
-            # 2. Regularization priors on log(beta_w) -> 0
-            for wid in inf_ids:
-                col_w = n_pose_vars + inf_to_idx[wid]
+            for ei, ej, wid, ci, cj, cw, Z_inv, g_wi, g_wj, w_edge in active_edges:
+                S_i_inv = pose_invs[ei]
+                S_j = self.poses[ej]
                 lb = self.log_betas[wid]
-                _accumulate([(col_w, np.array([[1.0]], dtype=np.float64))], np.array([lb], dtype=np.float64), 0.1)
-                total_cost += 0.05 * (lb * lb)
 
-            # 3. Relative-pose Sim(3) factors (Eq. 8)
-            for edge in self.edges:
-                if edge.i not in kf_to_idx or edge.j not in kf_to_idx:
-                    continue
-                ci = 7 * kf_to_idx[edge.i]
-                cj = 7 * kf_to_idx[edge.j]
-                cw = n_pose_vars + inf_to_idx[edge.inference_id]
-
-                S_i = self.poses[edge.i]
-                S_j = self.poses[edge.j]
-                lb = self.log_betas[edge.inference_id]
-
-                r0 = self._edge_residual(edge, S_i, S_j, lb)
+                r0 = self._edge_residual_fast(Z_inv, g_wi, g_wj, S_i_inv, S_j, lb)
                 r_norm = float(np.linalg.norm(r0))
-                w_huber = self._huber_weight(r_norm)
-                w_eff = edge.weight * w_huber
+                w_eff = w_edge * self._huber_weight(r_norm)
                 total_cost += 0.5 * w_eff * (r_norm * r_norm)
 
-                # Right-perturbation numerical Jacobians on Sim(3) manifold: S <- S * exp(dxi)
-                Ji = np.zeros((7, 7), dtype=np.float64)
-                Jj = np.zeros((7, 7), dtype=np.float64)
+                Ji = np.empty((7, 7), dtype=np.float64)
+                Jj = np.empty((7, 7), dtype=np.float64)
                 for d in range(7):
-                    delta = np.zeros(7, dtype=np.float64)
-                    delta[d] = eps_fd
-                    dT = sim3_exp(delta)
-                    Ji[:, d] = (self._edge_residual(edge, S_i @ dT, S_j, lb) - r0) / eps_fd
-                    Jj[:, d] = (self._edge_residual(edge, S_i, S_j @ dT, lb) - r0) / eps_fd
+                    # (S_i * dT)^{-1} = dT^{-1} * S_i^{-1}
+                    Ji[:, d] = (self._edge_residual_fast(Z_inv, g_wi, g_wj, dT_inv[d] @ S_i_inv, S_j, lb) - r0) * inv_eps
+                    Jj[:, d] = (self._edge_residual_fast(Z_inv, g_wi, g_wj, S_i_inv, S_j @ dT_pos[d], lb) - r0) * inv_eps
+                Jw = (self._edge_residual_fast(Z_inv, g_wi, g_wj, S_i_inv, S_j, lb + eps_fd) - r0) * inv_eps
 
-                Jw = ((self._edge_residual(edge, S_i, S_j, lb + eps_fd) - r0) / eps_fd).reshape(7, 1)
-                _accumulate([(ci, Ji), (cj, Jj), (cw, Jw)], r0, w_eff)
+                wr = w_eff * r0
+                b[ci : ci + 7] -= Ji.T @ wr
+                b[cj : cj + 7] -= Jj.T @ wr
+                b[cw] -= float(Jw @ wr)
 
-            H = sparse.coo_matrix((vals, (rows, cols)), shape=(n_vars, n_vars)).tocsc()
-            diag = H.diagonal().copy()
-            diag = np.maximum(diag, 1e-6)
-            H_damped = H + sparse.diags(lam * diag, format="csc")
+                wJiT = w_eff * Ji.T
+                wJjT = w_eff * Jj.T
+                Hii = wJiT @ Ji
+                Hjj = wJjT @ Jj
+                Hij = wJiT @ Jj
+                Hiw = wJiT @ Jw
+                Hjw = wJjT @ Jw
+                Hww = w_eff * float(Jw @ Jw)
+
+                if use_dense:
+                    H_dense[ci : ci + 7, ci : ci + 7] += Hii
+                    H_dense[cj : cj + 7, cj : cj + 7] += Hjj
+                    H_dense[ci : ci + 7, cj : cj + 7] += Hij
+                    H_dense[cj : cj + 7, ci : ci + 7] += Hij.T
+                    H_dense[ci : ci + 7, cw] += Hiw
+                    H_dense[cw, ci : ci + 7] += Hiw
+                    H_dense[cj : cj + 7, cw] += Hjw
+                    H_dense[cw, cj : cj + 7] += Hjw
+                    H_dense[cw, cw] += Hww
+                else:
+                    ri, ci_g = np.meshgrid(np.arange(ci, ci + 7), np.arange(ci, ci + 7), indexing="ij")
+                    rj, cj_g = np.meshgrid(np.arange(cj, cj + 7), np.arange(cj, cj + 7), indexing="ij")
+                    rij_r, rij_c = np.meshgrid(np.arange(ci, ci + 7), np.arange(cj, cj + 7), indexing="ij")
+                    rows_l.extend([ri.ravel(), rj.ravel(), rij_r.ravel(), rij_c.ravel(), np.arange(ci, ci + 7), np.full(7, cw), np.arange(cj, cj + 7), np.full(7, cw), np.array([cw])])
+                    cols_l.extend([ci_g.ravel(), cj_g.ravel(), rij_c.ravel(), rij_r.ravel(), np.full(7, cw), np.arange(ci, ci + 7), np.full(7, cw), np.arange(cj, cj + 7), np.array([cw])])
+                    vals_l.extend([Hii.ravel(), Hjj.ravel(), Hij.ravel(), Hij.T.ravel(), Hiw, Hiw, Hjw, Hjw, np.array([Hww])])
 
             try:
-                dx = spsolve(H_damped, b)
+                if use_dense:
+                    diag = np.maximum(np.diag(H_dense), 1e-6)
+                    H_damped = H_dense.copy()
+                    H_damped[np.arange(n_vars), np.arange(n_vars)] += lam * diag
+                    dx = np.linalg.solve(H_damped, b)
+                else:
+                    H = sparse.coo_matrix((np.concatenate(vals_l), (np.concatenate(rows_l), np.concatenate(cols_l))), shape=(n_vars, n_vars)).tocsc()
+                    diag = np.maximum(H.diagonal().copy(), 1e-6)
+                    H_damped = H + sparse.diags(lam * diag, format="csc")
+                    dx = spsolve(H_damped, b)
             except Exception:
                 lam *= 10.0
                 continue
@@ -190,7 +286,6 @@ class Sim3PoseGraph:
 
             step_norm = float(np.linalg.norm(dx))
 
-            # Trial update
             new_poses = {}
             for idx, kid in enumerate(kf_ids):
                 if idx == 0:
@@ -202,17 +297,15 @@ class Sim3PoseGraph:
             for idx, wid in enumerate(inf_ids):
                 new_betas[wid] = float(np.clip(self.log_betas[wid] + dx[n_pose_vars + idx], -4.0, 4.0))
 
-            # Evaluate trial cost
+            new_invs = {kid: _sim3_inv_fast(new_poses[kid]) for kid in kf_ids}
             trial_cost = 0.0
             for wid in inf_ids:
                 lb = new_betas[wid]
                 trial_cost += 0.05 * (lb * lb)
-            for edge in self.edges:
-                if edge.i not in new_poses or edge.j not in new_poses:
-                    continue
-                r = self._edge_residual(edge, new_poses[edge.i], new_poses[edge.j], new_betas[edge.inference_id])
+            for ei, ej, wid, _ci, _cj, _cw, Z_inv, g_wi, g_wj, w_edge in active_edges:
+                r = self._edge_residual_fast(Z_inv, g_wi, g_wj, new_invs[ei], new_poses[ej], new_betas[wid])
                 rn = float(np.linalg.norm(r))
-                trial_cost += 0.5 * edge.weight * self._huber_weight(rn) * (rn * rn)
+                trial_cost += 0.5 * w_edge * self._huber_weight(rn) * (rn * rn)
 
             if trial_cost < total_cost:
                 self.poses = new_poses

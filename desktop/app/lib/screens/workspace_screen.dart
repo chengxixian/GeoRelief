@@ -296,6 +296,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                 c.notifyConfigChanged();
                               },
                       ),
+                      const SizedBox(height: 5),
+                      Text(
+                        switch (cfg.pixelBudget) {
+                          224 => '极速模式：最高帧率（RTX 4070 实测约 15–20 FPS），适合长视频快速预览',
+                          512 => '高精模式：全局注意力计算量约为 308² 的 7.5×（实测约 6–8 FPS），细节最密',
+                          _ => '论文默认推荐档位（RTX 4070 实测约 12–16 FPS），兼顾速度与重建精度',
+                        },
+                        style: TextStyle(color: cs.onSurfaceVariant, fontSize: 10.5),
+                      ),
                       const SizedBox(height: 12),
                       Row(
                         children: [

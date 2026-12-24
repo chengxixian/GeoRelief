@@ -38,6 +38,8 @@ class AppController extends ChangeNotifier {
   final List<double> _streamXyz = [];
   final List<int> _streamRgb = [];
   final List<List<double>> _streamTraj = [];
+  final List<List<double>> _streamKfs = [];
+  int _streamAccumulatedPoints = 0;
 
   AppController() {
     engine = EngineManager(api);
@@ -220,6 +222,8 @@ class AppController extends ChangeNotifier {
       _streamXyz.clear();
       _streamRgb.clear();
       _streamTraj.clear();
+      _streamKfs.clear();
+      _streamAccumulatedPoints = 0;
       pointCloud = PointCloudBuffer.empty();
       progress = const SlamProgress(stage: 'loading', trackingStatus: 'INIT', message: '正在提交重建任务...');
       notifyListeners();
@@ -263,6 +267,8 @@ class AppController extends ChangeNotifier {
           final type = j['type']?.toString();
           if (type == 'progress') {
             progress = SlamProgress.fromJson(j);
+            bool cloudUpdated = false;
+
             final pose = j['latest_pose'] as List?;
             if (pose != null && pose.length >= 3) {
               _streamTraj.add([
@@ -270,10 +276,45 @@ class AppController extends ChangeNotifier {
                 (pose[1] as num).toDouble(),
                 (pose[2] as num).toDouble(),
               ]);
+              cloudUpdated = true;
             }
+            final kfPose = j['keyframe_pose'] as List?;
+            if (kfPose != null && kfPose.length >= 3) {
+              _streamKfs.add([
+                (kfPose[0] as num).toDouble(),
+                (kfPose[1] as num).toDouble(),
+                (kfPose[2] as num).toDouble(),
+              ]);
+              cloudUpdated = true;
+            }
+
             final px = j['point_batch_xyz'] as List?;
             final pr = j['point_batch_rgb'] as List?;
-            if (px != null && pr != null && px.isNotEmpty && _streamXyz.length < 240000) {
+            if (px != null && pr != null && px.isNotEmpty) {
+              const int maxStreamFloats = 180000; // 60,000 live display points
+              _streamAccumulatedPoints += px.length ~/ 3;
+
+              // Reservoir-style 2x thinning when approaching live display cap so new keyframes
+              // ALWAYS keep rendering continuously instead of freezing mid-sequence!
+              while (_streamXyz.length + px.length > maxStreamFloats && _streamXyz.length >= 6) {
+                final thinnedXyz = <double>[];
+                final thinnedRgb = <int>[];
+                for (int i = 0; i + 2 < _streamXyz.length; i += 6) {
+                  thinnedXyz.add(_streamXyz[i]);
+                  thinnedXyz.add(_streamXyz[i + 1]);
+                  thinnedXyz.add(_streamXyz[i + 2]);
+                  thinnedRgb.add(_streamRgb[i]);
+                  thinnedRgb.add(_streamRgb[i + 1]);
+                  thinnedRgb.add(_streamRgb[i + 2]);
+                }
+                _streamXyz
+                  ..clear()
+                  ..addAll(thinnedXyz);
+                _streamRgb
+                  ..clear()
+                  ..addAll(thinnedRgb);
+              }
+
               for (final v in px) {
                 _streamXyz.add((v as num).toDouble());
               }
@@ -284,8 +325,20 @@ class AppController extends ChangeNotifier {
                 xyz: Float32List.fromList(_streamXyz),
                 rgb: Uint8List.fromList(_streamRgb),
                 trajectory: List.of(_streamTraj),
-                keyframes: const [],
-                totalOriginalPoints: _streamXyz.length ~/ 3,
+                keyframes: List.of(_streamKfs),
+                totalOriginalPoints: _streamAccumulatedPoints,
+              );
+            } else if (cloudUpdated) {
+              // O(1) trajectory & keyframe update on tracking frames without copying point buffers
+              pointCloud = PointCloudBuffer(
+                xyz: pointCloud.xyz,
+                rgb: pointCloud.rgb,
+                trajectory: List.of(_streamTraj),
+                keyframes: List.of(_streamKfs),
+                georefAligned: pointCloud.georefAligned,
+                totalOriginalPoints: _streamAccumulatedPoints > 0
+                    ? _streamAccumulatedPoints
+                    : pointCloud.totalOriginalPoints,
               );
             }
             notifyListeners();

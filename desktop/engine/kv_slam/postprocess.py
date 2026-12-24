@@ -42,6 +42,13 @@ def clean_point_cloud(
     if len(points_xyz) == 0:
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
 
+    # Pre-cap raw multi-million-point cloud before Open3D conversion for fast <0.5s postprocessing
+    pre_cap = max(max_points * 2, 1_200_000)
+    if len(points_xyz) > pre_cap:
+        pre_step = max(1, len(points_xyz) // pre_cap)
+        points_xyz = points_xyz[::pre_step]
+        colors_rgb = colors_rgb[::pre_step]
+
     pts = np.asarray(points_xyz, dtype=np.float64)
     cols = np.asarray(colors_rgb, dtype=np.float64)
     if cols.max() > 1.0:

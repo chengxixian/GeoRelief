@@ -30,7 +30,7 @@ class KVSlamConfig:
     tau_cov: float = 0.80
     tau_pair: float = 0.25
     match_dist_rel_thresh: float = 0.05   # 3D relative distance threshold for valid match
-    match_gn_iters: int = 6               # Iterative Gauss-Newton ray projection steps
+    match_gn_iters: int = 4               # Iterative Gauss-Newton ray projection steps (precomputed Jacobian)
 
     # Sec. 3.3 Historical support view selection
     k: int = 16                      # Max active views in local mapping (incl. current frame)

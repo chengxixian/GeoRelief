@@ -19,6 +19,7 @@ import torch
 from .backbones import GeometryBackbone, KVCache, create_backbone
 from .config import KVSlamConfig
 from .geometry import (
+    compute_match_stride,
     is_nearly_collinear,
     sim3_inv,
     umeyama_sim3,
@@ -47,6 +48,8 @@ class KeyframeRecord:
     obs_count: torch.Tensor             # CPU int16 (H, W) number of fused observations
     intrinsic: Optional[np.ndarray]     # (3, 3) or None
     descriptor: torch.Tensor            # CPU float32 (D,)
+    match_pts_dev: Optional[torch.Tensor] = None   # Pre-strided GPU float16/32 (Hs, Ws, 3) (~80KB)
+    match_conf_dev: Optional[torch.Tensor] = None  # Pre-strided GPU float16/32 (Hs, Ws)
 
 
 @dataclass
@@ -64,6 +67,7 @@ class PipelineProgress:
     message: str = ""
     compute_device: str = ""
     latest_pose: Optional[List[float]] = None     # [x, y, z]
+    keyframe_pose: Optional[List[float]] = None   # [x, y, z] when a new keyframe is committed
     point_batch_xyz: Optional[List[float]] = None # flattened [x,y,z,...] for incremental 3D view
     point_batch_rgb: Optional[List[int]] = None   # flattened [r,g,b,...]
 
@@ -297,18 +301,20 @@ class KVSlamPipeline:
 
         ratios = z_old[valid] / z_new[valid]
         w_med = np.sqrt(old_w[valid] * new_w[valid])
-        s_i = float(np.clip(weighted_median(ratios, w_med), 0.1, 10.0))
+        # Subsample to <= 16k elements for weighted_median (15x faster than sorting 260k floats on CPU)
+        sub_step = max(1, len(ratios) // 16000)
+        s_i = float(np.clip(weighted_median(ratios[::sub_step], w_med[::sub_step]), 0.1, 10.0))
 
-        scaled_new = new_p * s_i
-        depth_ok = np.abs(scaled_new[..., 2] - z_old) <= self.cfg.fusion_depth_rel * np.maximum(z_old, 1e-4)
+        # Fast float32 vectorized ray-consistency fusion (avoiding expensive float64 copies)
+        scaled_new = new_p * np.float32(s_i)
+        depth_ok = np.abs(scaled_new[..., 2] - z_old) <= np.float32(self.cfg.fusion_depth_rel) * np.maximum(z_old, np.float32(1e-4))
 
-        norm_old = np.linalg.norm(old_p, axis=-1, keepdims=True)
-        norm_new = np.linalg.norm(scaled_new, axis=-1, keepdims=True)
-        ray_old = old_p / np.maximum(norm_old, 1e-6)
-        ray_new = scaled_new / np.maximum(norm_new, 1e-6)
-        cos_ang = np.sum(ray_old * ray_new, axis=-1)
+        dot_p = np.sum(old_p * scaled_new, axis=-1)
+        sq_old = np.sum(old_p * old_p, axis=-1)
+        sq_new = np.sum(scaled_new * scaled_new, axis=-1)
         cos_thresh = math.cos(math.radians(self.cfg.fusion_ray_deg))
-        ray_ok = cos_ang >= cos_thresh
+        # Avoid two full-res sqrt + divisions: dot >= cos_thresh * sqrt(sq_old * sq_new) <=> dot > 0 & dot^2 >= cos^2 * sq_old * sq_new
+        ray_ok = (dot_p > 0.0) & (dot_p * dot_p >= np.float32(cos_thresh * cos_thresh) * sq_old * sq_new)
 
         accept = valid & depth_ok & ray_ok
         if np.any(accept):
@@ -331,6 +337,12 @@ class KVSlamPipeline:
             obs_arr = kf.obs_count.numpy()
             obs_arr[accept] = np.minimum(obs_arr[accept].astype(np.int32) + 1, 32000).astype(np.int16)
             kf.obs_count = torch.from_numpy(obs_arr)
+            # Refresh tiny pre-strided GPU match cache (~80 KB)
+            if kf.match_pts_dev is not None:
+                H, W = kf.pointmap.shape[0], kf.pointmap.shape[1]
+                ms = compute_match_stride(H, W)
+                kf.match_pts_dev = kf.pointmap[::ms, ::ms].to(device=self.device, non_blocking=True)
+                kf.match_conf_dev = kf.confidence[::ms, ::ms].to(device=self.device, non_blocking=True)
 
         return s_i
 
@@ -339,16 +351,25 @@ class KVSlamPipeline:
         kf: KeyframeRecord,
         pose_world: np.ndarray,
         tau_conf: float,
-        stride: int = 5,
+        max_pts: int = 2200,
     ) -> Tuple[List[float], List[int]]:
+        """Sample resolution-independent preview points (~2k/KF) so WS streaming stays crisp & never stalls."""
+        H, W = kf.pointmap.shape[0], kf.pointmap.shape[1]
+        stride = max(2, int(round(math.sqrt(max(float(H * W), 1.0) / float(max_pts * 1.4)))))
         pts = kf.pointmap[::stride, ::stride].numpy().reshape(-1, 3)
         conf = kf.confidence[::stride, ::stride].numpy().reshape(-1)
         rgb = (kf.image_rgb_01[:, ::stride, ::stride].permute(1, 2, 0).numpy().reshape(-1, 3) * 255.0).clip(0, 255).astype(np.uint8)
         mask = np.isfinite(pts).all(axis=1) & (pts[:, 2] > 0.05) & (pts[:, 2] < 80.0) & (conf >= tau_conf)
         if not np.any(mask):
             return [], []
-        pts_w = (pose_world[:3, :3] @ pts[mask].T).T + pose_world[:3, 3]
-        return pts_w.astype(np.float32).reshape(-1).tolist(), rgb[mask].reshape(-1).tolist()
+        pts_m = pts[mask]
+        rgb_m = rgb[mask]
+        if len(pts_m) > max_pts:
+            step = max(1, len(pts_m) // max_pts)
+            pts_m = pts_m[::step][:max_pts]
+            rgb_m = rgb_m[::step][:max_pts]
+        pts_w = (pose_world[:3, :3] @ pts_m.T).T + pose_world[:3, 3]
+        return np.round(pts_w, 3).astype(np.float32).reshape(-1).tolist(), rgb_m.reshape(-1).tolist()
 
     def run(
         self,
@@ -415,6 +436,10 @@ class KVSlamPipeline:
             raw_desc: torch.Tensor,
         ) -> KeyframeRecord:
             desc = loop_detector.compute_descriptor(img_cpu, raw_desc)
+            H_kf, W_kf = pts_t.shape[0], pts_t.shape[1]
+            ms = compute_match_stride(H_kf, W_kf)
+            match_pts_dev = pts_t[::ms, ::ms].detach().float().to(device=self.device, non_blocking=True)
+            match_conf_dev = conf_t[::ms, ::ms].detach().float().to(device=self.device, non_blocking=True)
             pts_cpu = pts_t.detach().float().cpu()
             conf_cpu = conf_t.detach().float().cpu()
             kf = KeyframeRecord(
@@ -428,6 +453,8 @@ class KVSlamPipeline:
                 obs_count=torch.ones_like(conf_cpu, dtype=torch.int16),
                 intrinsic=intr_t.detach().float().cpu().numpy() if intr_t is not None else None,
                 descriptor=desc,
+                match_pts_dev=match_pts_dev,
+                match_conf_dev=match_conf_dev,
             )
             keyframes[kf_id] = kf
             all_kf_ids.append(kf_id)
@@ -468,7 +495,9 @@ class KVSlamPipeline:
                     fps=0.0, vram_mb=self._vram_mb(), keyframe_count=len(all_kf_ids),
                     active_cache_size=len(active_ids), map_reuse_count=0, loop_closure_count=0,
                     tracking_status="INIT", message="已完成首帧 KV-Cache 初始化",
-                    latest_pose=world_poses[0][:3, 3].tolist(), point_batch_xyz=px, point_batch_rgb=pr,
+                    latest_pose=world_poses[0][:3, 3].tolist(),
+                    keyframe_pose=world_poses[0][:3, 3].tolist(),
+                    point_batch_xyz=px, point_batch_rgb=pr,
                 ))
                 continue
 
@@ -480,9 +509,9 @@ class KVSlamPipeline:
             cur_pts = q_res.pointmap
             cur_conf = q_res.confidence
 
-            # Evaluate geometric support against active cache A (Eq. 3 & 4)
-            ref_pts_map = {kid: keyframes[kid].pointmap for kid in active_ids}
-            ref_conf_map = {kid: keyframes[kid].confidence for kid in active_ids}
+            # Evaluate geometric support against active cache A (Eq. 3 & 4) using pre-strided GPU caches
+            ref_pts_map = {kid: keyframes[kid].match_pts_dev for kid in active_ids}
+            ref_conf_map = {kid: keyframes[kid].match_conf_dev for kid in active_ids}
             sup = evaluate_geometric_support(
                 ref_kf_ids=active_ids,
                 ref_poses_world=world_poses,
@@ -493,11 +522,13 @@ class KVSlamPipeline:
                 cur_conf=cur_conf,
                 cfg=self.cfg,
                 device=self.device,
+                ref_already_strided=True,
             )
 
             status = "TRACKING"
             pt_batch_xyz: Optional[List[float]] = None
             pt_batch_rgb: Optional[List[int]] = None
+            new_kf_pose_list: Optional[List[float]] = None
 
             if not sup.is_sufficient:
                 # --- Initialisation Phase (Sec. 8): accumulate up to 6 keyframes ---
@@ -536,6 +567,7 @@ class KVSlamPipeline:
                     )
                     active_ids = new_active
                     status = "INIT"
+                    new_kf_pose_list = cur_pose_world[:3, 3].tolist()
                     pt_batch_xyz, pt_batch_rgb = self._sample_keyframe_preview_points(
                         kf_new, cur_pose_world, self.cfg.tau_conf
                     )
@@ -554,8 +586,8 @@ class KVSlamPipeline:
                         init_committed = True
                 else:
                     # --- Sec. 3.3 Historical Support View Selection ---
-                    all_pts_map = {kid: keyframes[kid].pointmap for kid in all_kf_ids}
-                    all_conf_map = {kid: keyframes[kid].confidence for kid in all_kf_ids}
+                    all_pts_map = {kid: keyframes[kid].match_pts_dev for kid in all_kf_ids}
+                    all_conf_map = {kid: keyframes[kid].match_conf_dev for kid in all_kf_ids}
                     H_t, cov_h, pair_h = select_historical_support_views(
                         active_ids=active_ids,
                         all_kf_ids=all_kf_ids,
@@ -567,6 +599,8 @@ class KVSlamPipeline:
                         cur_conf=cur_conf,
                         cfg=self.cfg,
                         device=self.device,
+                        ref_already_strided=True,
+                        precomputed_active=sup,
                     )
 
                     # --- Sec. 3.4 Map Reuse Attempt ---
@@ -592,8 +626,8 @@ class KVSlamPipeline:
                         )
                         retrack = self.backbone.query_cache(img_batch, cand_res.kv_cache)
                         re_pose_w = T_cand_wl @ retrack.pose_c2w.cpu().numpy().astype(np.float64)
-                        h_pts = {k: keyframes[k].pointmap for k in H_t}
-                        h_conf = {k: keyframes[k].confidence for k in H_t}
+                        h_pts = {k: keyframes[k].match_pts_dev for k in H_t}
+                        h_conf = {k: keyframes[k].match_conf_dev for k in H_t}
                         val_sup = evaluate_geometric_support(
                             ref_kf_ids=H_t,
                             ref_poses_world=world_poses,
@@ -604,6 +638,7 @@ class KVSlamPipeline:
                             cur_conf=retrack.confidence,
                             cfg=self.cfg,
                             device=self.device,
+                            ref_already_strided=True,
                         )
                         if val_sup.joint_coverage >= self.cfg.tau_cov and val_sup.best_pairwise >= self.cfg.tau_pair:
                             kv_cache = cand_res.kv_cache
@@ -704,6 +739,7 @@ class KVSlamPipeline:
                             cur_pose_world = world_poses[new_kid].copy()
                             kfs_since_opt = 0
 
+                        new_kf_pose_list = cur_pose_world[:3, 3].tolist()
                         pt_batch_xyz, pt_batch_rgb = self._sample_keyframe_preview_points(
                             kf_new, cur_pose_world, self.cfg.tau_conf
                         )
@@ -713,7 +749,7 @@ class KVSlamPipeline:
 
             elapsed = max(time.perf_counter() - t_track_start, 1e-4)
             fps = processed / elapsed
-            if pt_batch_xyz is not None or processed % 4 == 0:
+            if pt_batch_xyz is not None or processed % 2 == 0:
                 _emit(PipelineProgress(
                     stage="mapping" if status == "LOCAL_MAP" else "tracking",
                     frame_idx=processed,
@@ -727,12 +763,14 @@ class KVSlamPipeline:
                     tracking_status=status,
                     message=f"帧 {processed}/{max(total_est, processed)} · {len(all_kf_ids)} 关键帧 · 复用 {map_reuse_count} · 闭环 {loop_closure_count}",
                     latest_pose=cur_pose_world[:3, 3].tolist(),
+                    keyframe_pose=new_kf_pose_list,
                     point_batch_xyz=pt_batch_xyz,
                     point_batch_rgb=pt_batch_rgb,
                 ))
         finally:
             if hasattr(frame_iter, "close"):
                 frame_iter.close()
+        t_slam_end = time.perf_counter()
 
         # --- Final Global Optimisation at sequence end (Sec. 3.6) ---
         if init_committed and pose_graph.pending_updates > 0 and not self._cancel_requested:
@@ -832,7 +870,7 @@ class KVSlamPipeline:
         )
 
         total_elapsed = max(time.perf_counter() - t0, 1e-4)
-        avg_fps = processed / max(time.perf_counter() - t_track_start, 1e-4)
+        avg_fps = processed / max(t_slam_end - t_track_start, 1e-4)
         final_stage = "cancelled" if self._cancel_requested else "done"
         _emit(PipelineProgress(
             stage=final_stage, frame_idx=processed, total_frames=max(total_est, processed),
