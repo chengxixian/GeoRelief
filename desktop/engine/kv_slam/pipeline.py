@@ -524,6 +524,16 @@ class KVSlamPipeline:
                 allow_noncommercial=self.cfg.allow_noncommercial_models,
             )
 
+        qmode = getattr(self.backbone, "quantization_mode", None)
+        if qmode == "fp8_e4m3fn" and "FP8" not in self.device_label:
+            self.device_label = f"{self.device_label} · FP8"
+
+        # Heavy 1B+ 72-layer ViT backbones: bound active KV window to k=6 so 8 GB GPUs
+        # never spill into WDDM Shared Memory and multi-view global attention stays fast.
+        if self.cfg.backbone in ("vggt-1b", "pi3x") and self.cfg.k > 6:
+            self.cfg.k = 6
+            self.cfg.n_pool = min(self.cfg.n_pool, 12)
+
         total_est, image_size, frame_iter = _iter_input_frames(input_info, self.cfg)
         pose_graph = Sim3PoseGraph(huber_delta=self.cfg.huber_delta)
         loop_detector = LoopClosureDetector(self.cfg, self.device)

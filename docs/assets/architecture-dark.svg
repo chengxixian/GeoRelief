@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="440" viewBox="0 0 1200 440" role="img" aria-label="GeoRelief End-to-End Architecture Pipeline">
+  <defs>
+    <clipPath id="arch-clip"><rect x="1" y="1" width="1198" height="438" rx="18" ry="18"/></clipPath>
+    <linearGradient id="arch-bg" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#071014"/><stop offset="50%" stop-color="#0B161C"/><stop offset="100%" stop-color="#0D1A21"/></linearGradient>
+    <linearGradient id="grad-s1" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#2DD4BF"/><stop offset="100%" stop-color="#14B8A6"/></linearGradient>
+    <linearGradient id="grad-s2" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#14B8A6"/><stop offset="100%" stop-color="#38BDF8"/></linearGradient>
+    <linearGradient id="grad-s3" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#FB923C"/><stop offset="100%" stop-color="#F59E0B"/></linearGradient>
+    <linearGradient id="grad-s4" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#A78BFA"/></linearGradient>
+    <pattern id="arch-grid" width="28" height="28" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="0.9" fill="#2DD4BF" fill-opacity="0.055"/></pattern>
+    <filter id="card-shadow" x="-8%" y="-8%" width="116%" height="122%"><feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.28"/></filter>
+  </defs>
+  <g clip-path="url(#arch-clip)">
+    <rect x="0" y="0" width="1200" height="440" fill="url(#arch-bg)"/>
+    <rect x="0" y="0" width="1200" height="440" fill="url(#arch-grid)"/>
+    <g id="arch-header">
+      <rect x="30" y="22" width="174" height="24" rx="12" fill="#0D2E2A" stroke="#1D685E" stroke-width="1"/>
+      <text x="117" y="37.8" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#5EEAD4">SYSTEM ARCHITECTURE</text>
+      <text x="216" y="40" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="18.5" font-weight="800" fill="#F0FDF9">End-to-End Mobile Surveying → KV-SLAM 3D Pipeline</text>
+      <text x="32" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12" fill="#8AA8A2">手机端多传感器同步采集 · 桌面端训练无关实时重建 · 真实米制地理配准 · 多格式 GIS / 3DGS 交付</text>
+      <rect x="836" y="24" width="334" height="28" rx="14" fill="#0F222C" stroke="#1F4457" stroke-width="1"/>
+      <circle cx="852" cy="38" r="3.5" fill="#38BDF8"/>
+      <text x="863" y="41.8" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="600" fill="#7DD3FC">FastAPI + WS Sidecar (:18765) · Offline-First</text>
+    </g>
+    <g id="card-s1" filter="url(#card-shadow)">
+      <rect x="30" y="82" width="254" height="286" rx="15" fill="#0F1D23" stroke="#1F363E" stroke-width="1.1"/>
+      <rect x="44" y="82" width="226" height="3.2" rx="1.6" fill="url(#grad-s1)"/>
+      <rect x="44" y="96" width="72" height="20" rx="10" fill="#0D2E2A"/>
+      <text x="80" y="109.6" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#2DD4BF">STAGE 01</text>
+      <rect x="250" y="94" width="24" height="24" rx="7" fill="#0D2E2A"/>
+      <rect x="257" y="98" width="10" height="16" rx="2" fill="none" stroke="#2DD4BF" stroke-width="1.5"/>
+      <circle cx="262" cy="104" r="2.2" fill="#2DD4BF"/>
+      <text x="44" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="15.2" font-weight="800" fill="#F8FAFC">Android Field Capture</text>
+      <text x="44" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="500" fill="#7E9E98">Kotlin · Compose M3E · API 26+</text>
+      <rect x="44" y="166" width="226" height="52" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="54" y="183" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">Camera2 Dual-Mode Capture</text>
+      <text x="54" y="198" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.3" fill="#97B4AE">30fps H.264 MP4 (EIS Off, Video AF)</text>
+      <text x="54" y="211" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.2" fill="#97B4AE">Oriented Photo + SLAM Scan Toggle</text>
+      <rect x="44" y="225" width="226" height="52" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="54" y="242" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">15 Hz Multi-Sensor Fusion</text>
+      <text x="54" y="257" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.3" fill="#97B4AE">GNSS + Baro Kalman · EGM2008 MSL</text>
+      <text x="54" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.2" fill="#97B4AE">Stationary Lock · Camera Intrinsics</text>
+      <rect x="44" y="284" width="226" height="42" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="54" y="301" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">Archive &amp; Persistence</text>
+      <text x="54" y="316" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.3" fill="#97B4AE">SQLite v4 · Survey ZIP v2 (slam/)</text>
+      <rect x="44" y="334" width="226" height="24" rx="12" fill="#0C181D" stroke="#1D353C" stroke-width="0.9"/>
+      <circle cx="57" cy="346" r="3.2" fill="#2DD4BF"/>
+      <text x="67" y="349.6" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.2" font-weight="600" fill="#A6CBC3">SQLite v4 → Survey ZIP v2</text>
+    </g>
+    <g id="card-s2" filter="url(#card-shadow)">
+      <rect x="314" y="82" width="286" height="286" rx="15" fill="#102229" stroke="#226562" stroke-width="1.5"/>
+      <rect x="328" y="82" width="258" height="3.2" rx="1.6" fill="url(#grad-s2)"/>
+      <rect x="328" y="96" width="72" height="20" rx="10" fill="#0E283B"/>
+      <text x="364" y="109.6" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#38BDF8">STAGE 02</text>
+      <rect x="566" y="94" width="24" height="24" rx="7" fill="#0E283B"/>
+      <path d="M571,104 L578,100 L585,104 L578,108 Z" fill="none" stroke="#38BDF8" stroke-width="1.5" stroke-linejoin="round"/>
+      <path d="M571,108.5 L578,112.5 L585,108.5" fill="none" stroke="#38BDF8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="328" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="15.2" font-weight="800" fill="#F8FAFC">KV-SLAM Core Engine</text>
+      <text x="328" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="500" fill="#7E9E98">Training-Free · PyTorch CUDA / FP8</text>
+      <rect x="328" y="166" width="258" height="52" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="338" y="183" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">Alternating Global KV-Cache</text>
+      <text x="338" y="198" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.3" fill="#97B4AE">Zero-Sync GPU Pointmap Matching</text>
+      <text x="338" y="211" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.2" fill="#97B4AE">Submodular Selector · Map Reuse</text>
+      <rect x="328" y="225" width="258" height="52" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="338" y="242" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">Pluggable Geometry Backbones</text>
+      <rect x="338" y="250" width="72" height="20" rx="6" fill="#11363A" stroke="#287C7D" stroke-width="0.9"/>
+      <text x="374.0" y="263.6" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#7DF3DF">DA3-Base</text>
+      <rect x="416" y="250" width="102" height="20" rx="6" fill="#11363A" stroke="#287C7D" stroke-width="0.9"/>
+      <text x="467.0" y="263.6" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#7DF3DF">VGGT-1B FP8</text>
+      <rect x="524" y="250" width="52" height="20" rx="6" fill="#19303A" stroke="#2A4B58" stroke-width="0.9"/>
+      <text x="550.0" y="263.6" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#D1F0E9">π³X</text>
+      <rect x="328" y="284" width="258" height="42" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="338" y="301" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">O(1) Sliding PGO &amp; Sim(3)</text>
+      <text x="338" y="317" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.2" fill="#97B4AE">Unbiased Huber IRLS · DINOv2-GeM Loop</text>
+      <rect x="328" y="334" width="258" height="24" rx="12" fill="#0C181D" stroke="#1D353C" stroke-width="0.9"/>
+      <circle cx="341" cy="346" r="3.2" fill="#38BDF8"/>
+      <text x="351" y="349.6" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.2" font-weight="600" fill="#A6CBC3">Constant VRAM · O(1) Long-Seq</text>
+    </g>
+    <g id="card-s3" filter="url(#card-shadow)">
+      <rect x="630" y="82" width="236" height="286" rx="15" fill="#0F1D23" stroke="#1F363E" stroke-width="1.1"/>
+      <rect x="644" y="82" width="208" height="3.2" rx="1.6" fill="url(#grad-s3)"/>
+      <rect x="644" y="96" width="72" height="20" rx="10" fill="#2E1C10"/>
+      <text x="680" y="109.6" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#FB923C">STAGE 03</text>
+      <rect x="832" y="94" width="24" height="24" rx="7" fill="#2E1C10"/>
+      <circle cx="844" cy="106" r="6.5" fill="none" stroke="#FB923C" stroke-width="1.4"/>
+      <line x1="844" y1="98" x2="844" y2="114" stroke="#FB923C" stroke-width="1.2"/>
+      <line x1="836" y1="106" x2="852" y2="106" stroke="#FB923C" stroke-width="1.2"/>
+      <text x="644" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="15.2" font-weight="800" fill="#F8FAFC">Metric Georeferencing</text>
+      <text x="644" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="500" fill="#7E9E98">GeoRelief Datum Alignment</text>
+      <rect x="644" y="166" width="208" height="52" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="654" y="183" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">RANSAC-Umeyama Sim(3)</text>
+      <text x="654" y="198" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.2" fill="#97B4AE">Accuracy-Weighted Fit to GNSS</text>
+      <text x="654" y="211" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.2" fill="#97B4AE">Scale &amp; Outlier Rejection Guard</text>
+      <rect x="644" y="225" width="208" height="52" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="654" y="242" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">Metric Coordinate Frame</text>
+      <text x="654" y="257" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.2" fill="#97B4AE">Local Metric ENU &amp; WGS84</text>
+      <text x="654" y="270" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.2" fill="#97B4AE">Orthometric MSL Elevation</text>
+      <rect x="644" y="284" width="208" height="42" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="654" y="301" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">Open3D Surface Postprocess</text>
+      <text x="654" y="316" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.2" fill="#97B4AE">SOR · Poisson Mesh · 0.25m DEM</text>
+      <rect x="644" y="334" width="208" height="24" rx="12" fill="#0C181D" stroke="#1D353C" stroke-width="0.9"/>
+      <circle cx="657" cy="346" r="3.2" fill="#FB923C"/>
+      <text x="667" y="349.6" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.2" font-weight="600" fill="#A6CBC3">Real-World ENU / WGS84 / MSL</text>
+    </g>
+    <g id="card-s4" filter="url(#card-shadow)">
+      <rect x="896" y="82" width="274" height="286" rx="15" fill="#0F1D23" stroke="#1F363E" stroke-width="1.1"/>
+      <rect x="910" y="82" width="246" height="3.2" rx="1.6" fill="url(#grad-s4)"/>
+      <rect x="910" y="96" width="72" height="20" rx="10" fill="#201938"/>
+      <text x="946" y="109.6" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#A78BFA">STAGE 04</text>
+      <rect x="1136" y="94" width="24" height="24" rx="7" fill="#201938"/>
+      <rect x="1140.5" y="99.5" width="15" height="10.5" rx="1.8" fill="none" stroke="#A78BFA" stroke-width="1.5"/>
+      <path d="M1145,113 L1151,113 M1148,110 L1148,113" stroke="#A78BFA" stroke-width="1.5" stroke-linecap="round"/>
+      <text x="910" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="15.2" font-weight="800" fill="#F8FAFC">Flutter M3E Workstation</text>
+      <text x="910" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="500" fill="#7E9E98">Windows x64 · 60 FPS · 9 Exports</text>
+      <rect x="910" y="166" width="246" height="48" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="920" y="183" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">Live 60 FPS 3D Cloud &amp; 2D DEM</text>
+      <text x="920" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.2" fill="#97B4AE">RGB / Elev / Contours · GPU/CPU Switch</text>
+      <rect x="910" y="221" width="246" height="105" rx="9" fill="#14262E" stroke="#213B44" stroke-width="0.9"/>
+      <text x="920" y="239" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#E6F7F3">9-Format Export Ecosystem</text>
+      <rect x="920" y="249" width="40" height="21" rx="6" fill="#19303A" stroke="#2A4B58" stroke-width="0.9"/>
+      <text x="940.0" y="263" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#D1F0E9">PLY</text>
+      <rect x="966" y="249" width="40" height="21" rx="6" fill="#19303A" stroke="#2A4B58" stroke-width="0.9"/>
+      <text x="986.0" y="263" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#D1F0E9">XYZ</text>
+      <rect x="1012" y="249" width="40" height="21" rx="6" fill="#19303A" stroke="#2A4B58" stroke-width="0.9"/>
+      <text x="1032.0" y="263" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#D1F0E9">OBJ</text>
+      <rect x="1058" y="249" width="40" height="21" rx="6" fill="#19303A" stroke="#2A4B58" stroke-width="0.9"/>
+      <text x="1078.0" y="263" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#D1F0E9">GLB</text>
+      <rect x="1104" y="249" width="42" height="21" rx="6" fill="#19303A" stroke="#2A4B58" stroke-width="0.9"/>
+      <text x="1125.0" y="263" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="700" fill="#D1F0E9">ASC</text>
+      <rect x="920" y="276" width="60" height="21" rx="6" fill="#19303A" stroke="#2A4B58" stroke-width="0.9"/>
+      <text x="950.0" y="290" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="9.8" font-weight="700" fill="#D1F0E9">GeoJSON</text>
+      <rect x="986" y="276" width="38" height="21" rx="6" fill="#19303A" stroke="#2A4B58" stroke-width="0.9"/>
+      <text x="1005.0" y="290" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="9.8" font-weight="700" fill="#D1F0E9">TUM</text>
+      <rect x="1030" y="276" width="58" height="21" rx="6" fill="#11363A" stroke="#287C7D" stroke-width="0.9"/>
+      <text x="1059.0" y="290" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="9.8" font-weight="700" fill="#7DF3DF">COLMAP</text>
+      <rect x="1094" y="276" width="52" height="21" rx="6" fill="#11363A" stroke="#287C7D" stroke-width="0.9"/>
+      <text x="1120.0" y="290" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="9.8" font-weight="700" fill="#7DF3DF">.kvmap</text>
+      <text x="920" y="315" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="9.8" fill="#97B4AE">QGIS · CloudCompare · Blender · 3DGS</text>
+      <rect x="910" y="334" width="246" height="24" rx="12" fill="#0C181D" stroke="#1D353C" stroke-width="0.9"/>
+      <circle cx="923" cy="346" r="3.2" fill="#A78BFA"/>
+      <text x="933" y="349.6" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.2" font-weight="600" fill="#A6CBC3">NSIS 3 · Overwrite-Safe Setup</text>
+    </g>
+    <g id="stage-arrow-1">
+      <line x1="288" y1="225" x2="306" y2="225" stroke="#2DD4BF" stroke-width="2.2" stroke-linecap="round"/>
+      <polyline points="300,219 307,225 300,231" fill="none" stroke="#2DD4BF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g id="stage-arrow-2">
+      <line x1="604" y1="225" x2="622" y2="225" stroke="#2DD4BF" stroke-width="2.2" stroke-linecap="round"/>
+      <polyline points="616,219 623,225 616,231" fill="none" stroke="#2DD4BF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g id="stage-arrow-3">
+      <line x1="870" y1="225" x2="888" y2="225" stroke="#2DD4BF" stroke-width="2.2" stroke-linecap="round"/>
+      <polyline points="882,219 889,225 882,231" fill="none" stroke="#2DD4BF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g id="data-bus">
+      <rect x="30" y="382" width="1140" height="40" rx="12" fill="#0D1A20" stroke="#1E363E" stroke-width="1"/>
+      <text x="48" y="406" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="700" fill="#5EEAD4">DATA FLOW</text>
+      <rect x="132" y="390" width="198" height="24" rx="12" fill="#13262E" stroke="#24434E" stroke-width="0.9"/>
+      <text x="231.0" y="405.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.8" font-weight="600" fill="#C6DFD9">MP4 + 15Hz JSONL + Intrinsics</text>
+      <path d="M336,402 L346,402 M342,398 L347,402 L342,406" fill="none" stroke="#2DD4BF" stroke-opacity="0.82" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="354" y="390" width="196" height="24" rx="12" fill="#13262E" stroke="#24434E" stroke-width="0.9"/>
+      <text x="452.0" y="405.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.8" font-weight="600" fill="#C6DFD9">FastAPI / WebSocket (:18765)</text>
+      <path d="M556,402 L566,402 M562,398 L567,402 L562,406" fill="none" stroke="#2DD4BF" stroke-opacity="0.82" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="574" y="390" width="212" height="24" rx="12" fill="#13262E" stroke="#24434E" stroke-width="0.9"/>
+      <text x="680.0" y="405.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.8" font-weight="600" fill="#C6DFD9">Streaming KFs + Sim(3) Graph</text>
+      <path d="M792,402 L802,402 M798,398 L803,402 L798,406" fill="none" stroke="#2DD4BF" stroke-opacity="0.82" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="810" y="390" width="178" height="24" rx="12" fill="#13262E" stroke="#24434E" stroke-width="0.9"/>
+      <text x="899.0" y="405.6" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.8" font-weight="600" fill="#C6DFD9">Metric GIS / 3DGS Files</text>
+      <rect x="1004" y="390" width="152" height="24" rx="12" fill="#0D2E2A" stroke="#1D685E" stroke-width="0.9"/>
+      <text x="1080" y="405.6" text-anchor="middle" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.2" font-weight="700" fill="#5EEAD4">GPL-3.0 · Apache-2.0</text>
+    </g>
+  </g>
+  <rect x="1" y="1" width="1198" height="438" rx="18" ry="18" fill="none" stroke="#1F363B" stroke-width="1.2"/>
+</svg>

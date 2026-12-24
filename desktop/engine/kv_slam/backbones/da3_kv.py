@@ -131,10 +131,12 @@ class DA3KVBackbone(GeometryBackbone):
         if len(missing) > 10:
             raise RuntimeError(f"DA3 checkpoint mismatch: {len(missing)} missing keys (e.g. {missing[:3]})")
 
-        # Enable TF32 Tensor Cores for DualDPT FP32 ops on Ampere/Ada+ GPUs (zero accuracy loss)
+        # Enable TF32 Tensor Cores & cuDNN FlashAttention SDPA on Ampere/Ada+ GPUs (zero accuracy loss)
         if self._device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
+            if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+                torch.backends.cuda.enable_cudnn_sdp(True)
 
         # Keep DualDPT/cam_dec in FP32 to avoid internal dtype mismatches,
         # and cast ViT directly to BF16/FP16 on CUDA to eliminate per-call weight casting overhead!

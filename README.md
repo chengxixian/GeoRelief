@@ -1,172 +1,345 @@
-# 智绘地形 GeoRelief
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-banner-light.svg" />
+    <img alt="GeoRelief · 智绘地形 — 移动多传感器地形测绘 × 实时 KV-SLAM 三维重建" src="docs/assets/hero-banner-light.svg" width="100%" />
+  </picture>
+</p>
 
-基于 **Kotlin + Jetpack Compose (Material 3 Expressive) + Camera2 + OpenGL ES 2.0 + Flutter Windows Desktop (M3E) + KV-SLAM** 的开源全链路移动地形测绘与实时三维重建套件（**GNU GPL v3.0**）。
+<p align="center">
+  <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README_EN.md">English</a>
+</p>
 
-手机端融合多星座 GNSS、NMEA/EGM2008 大地水准面高程改正、气压计锚定解耦滤波、静止抗漂移检测与原生 Camera2 测绘相机，支持传统测点走测、定向拍照与 **KV-SLAM 视频 + 15 Hz 遥测同步扫描**；电脑端提供 **Flutter M3E 一键安装包**，将手机采集的测区 ZIP 或手持视频实时重建为高精度真实米制点云、三维网格与高分辨率 DEM。
+<p align="center">
+  <strong>开源全链路移动地形测绘 × 实时 KV-SLAM 三维重建套件</strong><br />
+  集多传感器融合野外采集、<code>O(1)</code> 长序列 / 硬件 FP8 实时三维重建与真实米制地理配准、以及 9 种专业 GIS / 3D / 3DGS 导出于一体
+</p>
 
-> 安装包下载：[Releases v1.6.0（Android 正式签名 APK + Windows 一键安装包）](https://github.com/chengxixian/GeoRelief/releases/tag/v1.6.0)
->
-> 开源协议：[GNU General Public License v3.0 (GPL-3.0)](LICENSE)
+<p align="center">
+  <a href="https://github.com/chengxixian/GeoRelief/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/Release-v1.6.0-0F766E?style=flat-square&logo=github" alt="Release v1.6.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-0D9488?style=flat-square&logo=gnu&logoColor=white" alt="License GPL-3.0" /></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+" /></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/Windows-x64-0284C7?style=flat-square" alt="Windows x64" /></a>
+  <a href="#系统架构"><img src="https://img.shields.io/badge/Flutter-M3E-02569B?style=flat-square&logo=flutter&logoColor=white" alt="Flutter M3E" /></a>
+  <a href="#性能实测"><img src="https://img.shields.io/badge/PyTorch-CUDA%20%2F%20FP8-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch CUDA/FP8" /></a>
+  <a href="https://arxiv.org/abs/2612.00050"><img src="https://img.shields.io/badge/arXiv-2612.00050-B31B1B?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv:2612.00050" /></a>
+</p>
 
----
-
-## v1.6.0 重大更新：KV-SLAM 手机端采集整合 & GeoRelief Desktop 电脑端工作站
-
-全面整合论文 **[KV-SLAM: Real-Time SLAM via Flexible KV Caching](https://arxiv.org/abs/2612.00050)**，打通「**手机端多传感器 SLAM 扫描采集 → 电脑端一键三维重建与地理配准 → 多格式 GIS / 3D / 3DGS 导出**」完整工作流：
-
-### 1. 手机端（Android）KV-SLAM 同步采集与测区打包 v2
-- **原生 Camera2 相机双模式切换**：在 `SurveyCameraScreen` 中新增 M3E 风格「**定向拍照 / SLAM 扫描**」胶囊切换开关。
-- **几何一致性视频 + 15 Hz 同步遥测**：SLAM 扫描时自动关闭电子防抖（EIS）、锁定焦距并录制 30fps MP4 视频，同时以 15 Hz 写入 `telemetry.jsonl`（融合 ENU 坐标、绝对海拔正高、水平/垂向精度、静止标记、三维相机姿态）及 `camera_intrinsics.json`（Camera2 物理焦距、主点与畸变系数）和 `manifest.json`。
-- **SQLite v4 与测区 ZIP v2 打包**：新增 `slam_captures` 数据表；导出测区 ZIP 时自动打包 `slam/<capture_id>/` 与 `survey.slam.csv`，并完全向后兼容旧版测区归档。
-- **沿用正式发行签名**：保持与 `v1.5.1` 完全一致的正式发行证书（SHA-256 `599491f8…8eab`，`versionCode = 8`），可直接覆盖升级不丢数据。
-
-### 2. 电脑端（GeoRelief Desktop · Windows x64）
-- **Flutter Material 3 Expressive 桌面前端（`desktop/app/`）**：
-  - 完整继承手机端 4 套自然地貌主题配色（森野青 / 松石蓝 / 落日赭 / 暮山紫）与浅色/深色/跟随系统切换。
-  - **支持自由切换计算设备（`自动` / `GPU CUDA` / `CPU`）**：工作台与设置页实时同步并自动记住偏好；在有 NVIDIA 显卡的电脑上默认启用 CUDA `bfloat16` 加速，也支持随时切至纯 CPU 模式（0 显存占用）或在无独显电脑上自动回退 CPU。
-  - **设置页内置 PyTorch 与运行时一键安装/切换**：新电脑首次启动自动弹出引导页一键安装；在「设置」中也可随时选择安装/切换 **CUDA 12.6 GPU 版** 或 **纯 CPU 轻量版** PyTorch、自定义虚拟环境目录、开启国内镜像加速并实时查看安装日志。
-  - 内置 60 FPS 三维点云与相机轨迹实时交互视口、二维高分辨率 DEM 热力图/等高线预览、模型管理器与批量导出中心。
-- **训练无关（Training-Free）KV-SLAM 重建引擎（`desktop/engine/`）**：
-  - 实现交替全局注意力层 KV-Cache 实时追踪、零同步批量 GPU 点图匹配、子模贪心历史支持帧选择、Map Reuse 地图复用校验、无偏对称尺度 3D Huber IRLS `Sim(3)` 配准、运动模糊/坏关键帧质量门控、深度边缘飞点滤除、均值中心化防误闭环检测与 `O(1)` 滑动窗口 / 闭环回滚保护位姿图优化（长序列全程稳速不退化）。
-  - 支持多种几何基础模型：默认 Apache-2.0 的 **`DA3-Small` / `DA3-Base`**，并可选接入第三方自下载模型 **`VGGT-1B` (`facebook/VGGT-1B`)** 与 **`π³X` (`yyfz233/Pi3X`)**。
-  - 通过 **RANSAC-Umeyama** 自动将视觉三维重建配准至 GeoRelief 真实米制 ENU / WGS84 / 正高坐标系。
-  - 一键导出 **`.ply` / `.xyz` 彩色点云**、**`.obj` / `.glb` 泊松去重影网格**、**`.asc` 高分辨率 DEM**、**`.geojson` / `.tum` 三维轨迹**、**COLMAP 稀疏重建（可直接导入 3D Gaussian Splatting）** 与 **`.kvmap` 工程归档**。
-- **可覆盖升级的一键 Windows 安装程序（`desktop/installer/`）**：
-  - 基于 100% 开源的 **NSIS 3** 打包 `GeoRelief-Desktop-Setup-x64.exe`（轻量在线引导版，约 18 MB），无需管理员提权即可安装。
-  - **支持直接选择已有安装文件夹进行覆盖升级**：安装/升级时自动关闭运行中的旧版主程序与本地 KV-SLAM Sidecar 进程，无文件占用报错，并完整保留用户偏好、本地模型缓存以及文件夹内的个人文件。
-  - 首次启动内置 M3E 引导向导，自动检测 NVIDIA CUDA / CPU 并支持国内镜像（上海交大 PyTorch 镜像 + 清华 PyPI + `hf-mirror`）一键配置本地 Python 运行时；打包脚本同时支持 `-OfflineBundle` 参数生成全离线安装包。
-
----
-
-## 历史版本亮点
-
-### v1.5.0 / v1.5.1 丝滑性能优化、单色图标与物理动效
-- **单色黑白等高棱柱体图标**：支持 Android Adaptive Icon 与 `<monochrome>` 主题图标。
-- **全应用重组风暴与切页卡顿根治**：将高频旋转矢量姿态流与 GNSS/气压遥测流解耦，主界面采用 Keep-Alive 保活页签容器与弹簧物理转场（`GeoMotion`）。
-- **二维地形图后台预计算 + 三维 `TextureView` GPU 引擎**：高程热力图预烘焙为 GPU 纹理、等高线与纵断面异步构建；三维地形采用独立 EGL14 线程渲染，支持轻滑惯性、高程夸张 Uniform 实时调节与自动休眠省电。
-
-### v1.4.0 测区 ZIP 打包与静态控制点平差
-- 在「记录」页支持「保存 ZIP」与「分享 ZIP」，打包原始照片（`photos/`）、测点表（`survey.csv`）、照片方位表（`survey.photos.csv`）、`survey.geojson`、`survey.xyz`、`survey.asc` 与 `survey.obj`。
-- 静态控制点积累 ≥5 次观测后，按水平与高程偏差中位数筛除野值并执行逆方差加权平差。
+<p align="center">
+  <a href="#特性亮点">特性亮点</a> &nbsp;·&nbsp;
+  <a href="#系统架构">系统架构</a> &nbsp;·&nbsp;
+  <a href="#性能实测">性能实测</a> &nbsp;·&nbsp;
+  <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
+  <a href="#模型矩阵">模型矩阵</a> &nbsp;·&nbsp;
+  <a href="#导出生态">导出生态</a> &nbsp;·&nbsp;
+  <a href="#开源协议">开源协议</a>
+</p>
 
 ---
 
-## 核心测绘技术亮点（手机端）
-
-### 1. 无漂移多传感器高精度定位与高程融合
-- **气压锚定解耦卡尔曼高程滤波（`ElevationKalmanFilter`）**：支持 5 秒卫星 + 气压抗差联合校准（MAD 剔除 + 逆方差加权），以短中期高重复性的气压高度为主锚点，垂向移动不向气压偏置泄漏误差；GNSS 仅在静止/低动态下通过慢环解耦跟踪天气气压变化。
-- **纯 GNSS + 静止锁定水平卡尔曼滤波（`HorizontalKalmanFilter`）**：加速度传感器（`AccelerometerDriftGuard`）仅用于静止判定与漂移锁定，绝不积分加速度或计步。
-- **椭球高 → 海拔正高转换**：优先解析 NMEA `$G*GGA` 正高与大地水准面差距 $N$（兼容差分/RTK 与 `$G*GST`）；Android 14+ 自动调用本地 EGM2008 `AltitudeConverter`。
-
-### 2. 应用内 Camera2 定向测绘相机
-- 前台不中断定位的原生 Camera2 取景器，基于后置光轴与地磁偏角真北修正解算无万向节锁的方位角、俯仰角、横滚角及 35mm 等效焦距与 FOV。
-- 拍照时用融合高精度坐标覆盖写入 EXIF，按 `纬度_经度.jpg` 命名并同步至系统相册，自动在二维图绘制视场角扇形、在三维图绘制视线标柱。
-
-### 3. 几何建模与 Material 3 Expressive 视觉
-- 支持平地/坡面最小二乘拟合（`SurfacePatchEngine`）约束 DEM 栅格与三维渲染。
-- 手机端与电脑端统一采用 M3E 设计语言，支持浅色/深色/跟随系统与多套自然地貌配色。
+**GeoRelief（智绘地形）** 是一套基于 **GNU GPL v3.0** 协议的端到端开源地形测绘与三维重建系统。它将 **Android 多传感器外业采集端**（Kotlin + Jetpack Compose M3E + Camera2 + OpenGL ES 2.0）与 **Windows 桌面重建工作站**（Flutter M3E + 训练无关 KV-SLAM 引擎）无缝串联：外业只需一部手机即可同步采集多星座 GNSS、正高、气压、姿态与 30fps 无防抖 SLAM 视频；内业在普通 8 GB 消费级显卡（或纯 CPU）上即可一键输出真实米制三维点云、泊松去重影网格、高分辨率 DEM 以及 3D Gaussian Splatting 可用的 COLMAP 工程。
 
 ---
 
-## 项目结构
+## 特性亮点
 
-```text
-GeoRelief/
-├── LICENSE                                 # GNU GPL v3.0 开源协议
-├── app/                                    # Android 手机端 (Kotlin + Jetpack Compose M3E)
-│   └── src/main/java/com/georelief/survey/
-│       ├── MainActivity.kt                 # 权限管理、弹簧页签转场与相机浮层
-│       ├── domain/                         # 遥测模型、ENU 投影、卡尔曼融合、地形/面片引擎
-│       ├── sensor/                         # GNSS、气压计、静止守卫与相机姿态追踪
-│       ├── service/                        # 息屏持续测绘前台服务
-│       ├── data/
-│       │   ├── SurveyDatabase.kt           # SQLite v4（测区、测点、面片、照片、SLAM 扫描）
-│       │   ├── SlamCaptureWriter.kt        # KV-SLAM 15Hz 遥测 JSONL、内参与清单写入器
-│       │   ├── SurveyExporter.kt           # ZIP v2（含 slam/）与 6 种标准 GIS/3D 导出
-│       │   └── PhotoMetadataHelper.kt      # 软件坐标覆盖 EXIF 与相册同步
-│       └── ui/                             # M3E 界面（含定向拍照 / SLAM 扫描双模式相机）
-├── desktop/
-│   ├── app/                                # Flutter Windows Desktop M3E 工作站
-│   │   ├── lib/
-│   │   │   ├── main.dart                   # 主壳层、导航栏与首次配置引导切换
-│   │   │   ├── theme/georelief_theme.dart  # 与手机端同步的 4 套 M3E 地貌配色
-│   │   │   ├── state/app_controller.dart   # 重建任务、WebSocket 流、CPU/GPU 与主题偏好
-│   │   │   ├── services/                   # FastAPI 客户端、Sidecar 进程管理、Win32 原生对话框
-│   │   │   ├── widgets/                    # 60 FPS 三维点云视口与二维 DEM 热力图/等高线视图
-│   │   │   └── screens/                    # 工作台、模型与导出中心、首次引导向导、设置页
-│   │   └── test/widget_test.dart           # 桌面端 UI 与配置序列化测试
-│   ├── engine/                             # KV-SLAM + GeoRelief 地理配准 Python 引擎
-│   │   ├── kv_slam/
-│   │   │   ├── config.py                   # KV-SLAM 论文默认参数与 auto/cuda/cpu 设备配置
-│   │   │   ├── pipeline.py                 # 完整 KV-SLAM 追踪/局部建图/复用/融合/配准流水线
-│   │   │   ├── geometry.py                 # Sim(3) 李代数、RANSAC-Umeyama、迭代点图匹配
-│   │   │   ├── selector.py                 # 几何支撑度评估与子模贪心历史视角选择
-│   │   │   ├── pose_graph.py               # 稀疏 Huber LM 全局 Sim(3) + log(β_w) 位姿图优化
-│   │   │   ├── loop_closure.py             # DINOv2-GeM / SALAD 闭环检索与双向校验
-│   │   │   ├── georef.py                   # GeoRelief ZIP v2 读取与 GNSS/气压 ENU 地理配准
-│   │   │   ├── postprocess.py              # Open3D 去噪、泊松网格、DEM、COLMAP/3DGS/.kvmap 导出
-│   │   │   └── backbones/                  # DA3-Small/Base (Apache-2.0) 与可选 π³X KV-Cache 适配
-│   │   ├── server/app.py                   # FastAPI + WebSocket 本地 Sidecar 服务
-│   │   ├── setup_runtime.ps1               # 首次运行自动配置 CUDA/CPU Python 运行时脚本
-│   │   └── tests/test_kv_slam_e2e.py       # 几何/PGO/KV-Cache/地理配准端到端测试
-│   └── installer/
-│       ├── georelief_desktop.nsi           # NSIS 3 可覆盖升级中文安装脚本（GPL v3 兼容）
-│       └── build_installer.ps1             # 一键编译 Flutter Release 与安装包（支持 -OfflineBundle）
-└── scripts/
-    └── env_georelief.ps1                   # 本地工具链与缓存隔离加载脚本
-```
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>1. 移动端多传感器融合测绘（Android 8.0+）</strong><br /><br />
+      <ul>
+        <li><strong>无漂移多源定位与高程融合</strong>：气压锚定解耦卡尔曼高程滤波（5 秒 MAD + 逆方差联合校准）、纯 GNSS + 静止锁定水平滤波（绝不积分加速度），原生解析 NMEA <code>$G*GGA</code> / <code>$G*GST</code> 与 Android 14+ EGM2008 <code>AltitudeConverter</code>。</li>
+        <li><strong>Camera2 双模式测绘相机</strong>：M3E 胶囊一键切换<strong>定向拍照</strong>（融合坐标 EXIF 覆盖与真北视场扇形）与 <strong>SLAM 扫描</strong>（30fps H.264、自动关闭 EIS 防抖、15 Hz 同步遥测 <code>telemetry.jsonl</code> 与物理内参 <code>camera_intrinsics.json</code>）。</li>
+        <li><strong>SQLite v4 与测区 ZIP v2</strong>：静置控制点抗差平差、平/坡面最小二乘约束、异步预烘焙二维地形图与独立 EGL14 线程三维地形渲染，向后兼容旧版归档。</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <strong>2. 训练无关 KV-SLAM 核心引擎（<code>O(1)</code> + 硬件 FP8）</strong><br /><br />
+      <ul>
+        <li><strong>灵活交替全局注意力 KV-Cache</strong>：完整工程实现论文 <a href="https://arxiv.org/abs/2612.00050">KV-SLAM (arXiv:2612.00050)</a>，结合零同步批量 GPU 点图匹配、子模贪心历史支持帧选择、Map Reuse 复用校验与无偏对称尺度 Huber IRLS <code>Sim(3)</code> 配准。</li>
+        <li><strong>长序列恒定显存与零退化</strong>：<code>O(1)</code> 36 关键帧滑动窗口局部优化 + 闭环触发全局 PGO 与异常回滚保护，1,500 帧实测 <code>8.94 → 9.74 FPS</code>、恒定 <code>514–681 MB</code> 显存、<code>0</code> 跳变。</li>
+        <li><strong>RTX 40/50 系原生硬件 FP8 量化</strong>：在 <code>SM ≥ 8.9</code> GPU 上自动启用 <code>float8_e4m3fn</code>（<code>torch._scaled_mm</code>），将 12.6 亿参数 <code>VGGT-1B</code> 权重压缩至 <strong>1.28 GB</strong>（<code>-48%</code>），8 GB 显存流畅跑通 <code>224² / 308² / 512²</code>。</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>3. Flutter M3E 桌面工作站（Windows x64）</strong><br /><br />
+      <ul>
+        <li><strong>跨端一致的 Material 3 Expressive 视觉</strong>：工作台 / 三维 / 地形图 / 导出模型 / 设置 5 大视图，完整同步手机端 4 套自然地貌配色（森野青 · 松石蓝 · 落日赭 · 暮山紫）与浅色/深色/跟随系统主题。</li>
+        <li><strong>零门槛计算设备与 PyTorch 管理</strong>：工作台与设置页实时同步切换 <code>自动 / GPU CUDA / CPU</code>；首次启动向导与设置页内置一键安装/切换 <strong>CUDA 12.6 GPU</strong> 或 <strong>纯 CPU</strong> PyTorch，支持国内镜像（上海交大 / 清华 PyPI / <code>hf-mirror</code>）与自定义 venv 目录。</li>
+        <li><strong>60 FPS 实时交互视口</strong>：本地 FastAPI + WebSocket Sidecar（<code>127.0.0.1:18765</code>）实时推送点云（RGB / 高程热力 / 等高带）与 12 级等高线二维 DEM 预览。</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <strong>4. 米制地理配准与 9 格式 GIS / 3DGS 生态</strong><br /><br />
+      <ul>
+        <li><strong>RANSAC-Umeyama 自动地理配准</strong>：基于定位精度加权，将纯视觉无尺度轨迹自动对齐至 GeoRelief 真实米制 ENU、WGS84 经纬度与海拔正高坐标系。</li>
+        <li><strong>9 种行业标准一键导出</strong>：覆盖 <code>PLY</code> / <code>XYZ</code> 稠密点云、<code>OBJ</code> / <code>GLB</code> 泊松去重影网格、<code>0.25 m</code> 分辨率 <code>ASC</code> DEM、<code>GeoJSON</code> / <code>TUM</code> 三维轨迹、可直接训练 3D Gaussian Splatting 的 <strong>COLMAP 稀疏重建</strong> 以及 <code>.kvmap</code> 工程包。</li>
+        <li><strong>无提权可覆盖升级安装包</strong>：纯开源 NSIS 3 打包（约 18.45 MB），自动优雅关闭旧版进程与 Sidecar，完整保留配置、模型缓存与 Python 环境。</li>
+      </ul>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## 构建与测试
+## 系统架构
 
-### 1. 手机端（Android）
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
+    <img alt="GeoRelief × KV-SLAM 端到端四阶段系统架构图" src="docs/assets/architecture-light.svg" width="100%" />
+  </picture>
+</p>
+
+| 阶段 | 核心模块 | 关键输入 / 输出与机制 |
+| :--- | :--- | :--- |
+| **Stage 1 · 野外采集** | Android 客户端（`app/`） | Camera2 30fps 无防抖视频 + 15 Hz 多源融合遥测（GNSS / 气压 / IMU / 物理内参）→ SQLite v4 & 测区 ZIP v2 |
+| **Stage 2 · KV-SLAM 重建** | Python 推理引擎（`desktop/engine/kv_slam/`） | 交替全局注意力 KV-Cache（`DA3` / `VGGT-1B FP8` / `π³X`）· GPU 迭代点图匹配 · 子模视角选择 · `O(1)` 滑窗 PGO · 均值中心化闭环检测 |
+| **Stage 3 · 地理配准** | `georef.py` + `postprocess.py` | RANSAC + 精度加权 Umeyama `Sim(3)` 对齐真实米制 ENU / WGS84 / 正高；统计滤波、泊松网格（`depth=8`）与 `0.25 m` DEM 生成 |
+| **Stage 4 · 工作站与导出** | Flutter M3E 客户端 + FastAPI Sidecar (`:18765`) | WebSocket 流式推送 60 FPS 三维点云（最高 60k 实时 / 80k 终版）与二维 DEM，并一键导出 9 种 GIS / 3D / 3DGS 格式 |
+
+---
+
+## 性能实测
+
+以下全部数据均在 **NVIDIA RTX 4070 Laptop GPU（8 GB VRAM，Ada Lovelace SM 8.9）** 上基于真实外业手持视频端到端实测获得，未作任何估算或合成。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks-light.svg" />
+    <img alt="GeoRelief 1,500 帧长序列稳定性与 VGGT-1B 硬件 FP8 端到端性能实测图" src="docs/assets/benchmarks-light.svg" width="100%" />
+  </picture>
+</p>
+
+### 1. 1,500 帧长序列稳定性对比（`DA3-Base @ 308²`）
+
+| 指标 | 优化前基线 | 优化后 `O(1)` KV-SLAM | 提升 / 说明 |
+| :--- | :---: | :---: | :--- |
+| 总耗时（1,500 帧） | `231.0 s` | **`160.6 s`** | **耗时降低 30.5%** |
+| 全程平均帧率 | `7.20 FPS` | **`9.53 FPS`** | **吞吐提升 +32.4%** |
+| 分段帧率（`1→300` 至 `1200→1500`） | 后期衰减 | **`8.94 → 9.74 FPS`** | 长序列全程平直稳升，零退化 |
+| 显存占用（GPU VRAM） | 随帧增长 | **`514–681 MB`** | 历史帧卸载 CPU，显存恒定 `O(1)` |
+| 尺度中位数 / 关键帧跳变 | — | **`1.000` / `0` 次跳变** | 滑窗 PGO + 回滚保护保障几何稳定 |
+
+### 2. 多模型与 VGGT-1B 原生硬件 FP8 端到端实测（RTX 4070 8 GB, `target_fps = 10.0`）
+
+> 硬件 FP8（`float8_e4m3fn` via `torch._scaled_mm`）在 Ada / Hopper / Blackwell 架构（`SM ≥ 8.9`，如 RTX 40/50 系）上自动启用：将 `aggregator` 与 `camera_head` 全部线性层量化为 FP8（权重显存由 `2.48 GB` 降至 **`1.28 GB`，-48%**），并在 `CameraHead` KV-Cache 中保留参考相机 token（`ref_cam_tokens`，~24 KB）消除 `S = 1` 姿态退化，配合 cuDNN FlashAttention 与预计算 RoPE，在 `308²`（`N = 6`）下实现 `build_cache = 374 ms`、纯 `query_cache` 追踪 **`90 ms`（~11.1 FPS）**。
+
+| 模型与精度 | 分辨率（有效像素） | 测试帧数 | 端到端 SLAM FPS | 关键帧数 | 峰值分配显存（Reserved） | 跳变数 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`DA3-Base`**（BF16，默认） | `308²` | 1,500 帧 | **`9.53 FPS`** | 长序列 | **`0.67 GB`** (`514–681 MB`) | **`0`** |
+| **`VGGT-1B`**（**硬件 FP8**） | `224²` (`168×294`) | 200 帧 | **`5.27 FPS`** (`49.6 s`) | `50 / 200` | **`1.93 GB`** (`2.13 GB`) | **`0`** |
+| **`VGGT-1B`**（**硬件 FP8**） | `308²` (`238×406`) | 200 帧 | **`4.64 FPS`** (`56.1 s`, **+6.7%**) | `45 / 200` | **`2.65 GB`** (`3.07 GB`, **-25.9%**) | **`0`** |
+| `VGGT-1B`（原生 BF16 对照） | `308²` (`238×406`) | 200 帧 | `4.35 FPS` (`58.1 s`) | `42 / 200` | `3.58 GB` (`3.89 GB`) | `0` |
+| **`VGGT-1B`**（**硬件 FP8**） | `512²` (`378×686`) | 30 帧 | **`1.91 FPS`** (`27.1 s`) | `8 / 30` | **`4.93 GB`** (`6.31 GB`)<sup>†</sup> | **`0`** |
+
+<sup>†</sup> `VGGT-1B FP8 @ 512²` 输出 139,873 点，尺度中位数 `1.000`，峰值显存完整容纳于 8 GB 显卡内且无共享内存溢出。
+
+---
+
+## 快速开始
+
+### 一键下载安装（推荐普通用户）
+
+前往 **[GitHub Releases v1.6.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.6.0)** 直接下载官方预编译安装包：
+
+| 平台 | 安装包直链 | 体积 | 核心特性 |
+| :--- | :--- | :---: | :--- |
+| **Android 手机端**<br />(Android 8.0+, API 26+) | [**`GeoRelief-v1.6.0-release.apk`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.6.0/GeoRelief-v1.6.0-release.apk) | `13.25 MB` | 正式 V2+V3 发行签名（`versionCode = 8`，签名证书 SHA-256 `599491f8…8eab`），可直接覆盖升级 `v1.5.x` 保留全部测区数据 |
+| **Windows 电脑端**<br />(Windows 10/11 x64) | [**`GeoRelief-Desktop-Setup-x64.exe`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.6.0/GeoRelief-Desktop-Setup-x64.exe) | `18.45 MB` | 开源 NSIS 3 单用户安装包，**无需管理员 UAC**；支持**直接选择已有安装目录覆盖升级**（自动退出旧程序与 `:18765` Sidecar，保留偏好、模型与虚拟环境） |
+
+**三步上手工作流：**
+1. **外业采集**：打开 Android 端 GeoRelief，进入相机切换至 **「SLAM 扫描」**，围绕目标地貌匀速移动拍摄，随后在「记录」页导出 **测区 ZIP v2**（也可直接导入任意手持 MP4/MOV 视频）。
+2. **首次环境配置**：安装并启动 **GeoRelief Desktop**，内置 M3E 引导向导会自动检测 NVIDIA GPU，一键配置 **CUDA 12.6 GPU**（约 2.6 GB）或 **纯 CPU 轻量版**（约 300 MB）PyTorch 运行时，支持国内镜像加速；后续也可在「设置」页随时切换 `自动 / GPU CUDA / CPU` 或重新安装 PyTorch。
+3. **实时重建与导出**：拖入测区 ZIP 或视频，选择模型与分辨率（默认 `DA3-Base @ 308²`），实时预览 60 FPS 三维点云与二维 DEM，完成后在「导出模型」页一键导出 9 种行业格式。
+
+### 开发者源码构建
+
+<details>
+<summary><strong>Android 移动端（Kotlin + Jetpack Compose M3E）</strong></summary>
+
+前置要求：JDK 17、Android SDK（`compileSdk = 37`, `targetSdk = 35`, `minSdk = 26`）。
 
 ```bash
-# 运行全部单元测试（含 KV-SLAM 采集与 ZIP v2 归档测试）
+# 运行全部单元测试（含多传感器融合、KV-SLAM 采集与 ZIP v2 归档测试）
 ./gradlew :app:testDebugUnitTest
 
 # 构建未签名 Release APK
 ./gradlew :app:assembleRelease
 ```
 
-如需正式签名打包，可通过环境变量（或本地被 `.gitignore` 忽略的 `keystore.properties`）传入密钥库信息，密码不写入仓库：
+如需构建正式签名 APK，请通过环境变量（或本地 `.gitignore` 忽略的 `keystore.properties`）提供签名信息，切勿将任何密码写入仓库：
 
 ```powershell
-$env:GEORELIEF_KEYSTORE_FILE = "path\to\georelief-release.jks"
-$env:GEORELIEF_KEYSTORE_PASSWORD = "<password>"
-$env:GEORELIEF_KEY_ALIAS = "georelief"
-$env:GEORELIEF_KEY_PASSWORD = "<password>"
+$env:GEORELIEF_KEYSTORE_FILE = "path/to/your-release.jks"
+$env:GEORELIEF_KEYSTORE_PASSWORD = "<your-keystore-password>"
+$env:GEORELIEF_KEY_ALIAS = "<your-key-alias>"
+$env:GEORELIEF_KEY_PASSWORD = "<your-key-password>"
 ./gradlew :app:assembleRelease
 ```
 
-### 2. 电脑端（Flutter Desktop + KV-SLAM 引擎 + 一键安装包）
+</details>
 
-```powershell
-# 运行 KV-SLAM Python 引擎端到端测试
+<details>
+<summary><strong>Python KV-SLAM 重建引擎（FastAPI Sidecar + 端到端测试）</strong></summary>
+
+前置要求：Python 3.11+，可选 NVIDIA CUDA 12.6 GPU（RTX 40/50 系自动启用硬件 FP8）。
+
+```bash
+# 创建并激活独立虚拟环境
+python -m venv .venv
+
+# 安装 PyTorch（GPU CUDA 12.6 示例；纯 CPU 请改用 --index-url https://download.pytorch.org/whl/cpu）
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+
+# 安装引擎核心依赖与默认 Depth Anything 3 (Apache-2.0) 骨干包
+pip install -r desktop/engine/requirements.txt
+pip install --no-deps https://github.com/ByteDance-Seed/Depth-Anything-3/archive/refs/heads/main.zip
+
+# 运行几何 / PGO / KV-Cache / 地理配准端到端验证测试
 python desktop/engine/tests/test_kv_slam_e2e.py
 
-# 静态检查、单元测试并构建 Flutter Windows Release
+# 手动启动本地 Sidecar 服务（默认监听 127.0.0.1:18765）
+cd desktop/engine
+python -m uvicorn server.app:app --host 127.0.0.1 --port 18765
+```
+
+</details>
+
+<details>
+<summary><strong>Flutter Windows 工作站 &amp; NSIS 3 一键安装包</strong></summary>
+
+前置要求：Flutter SDK（Dart `^3.10.0`）、Visual Studio 2022（C++ 桌面开发组件）、NSIS 3.x。
+
+```powershell
+# 1. 静态分析、单元测试与构建 Windows x64 Release
 cd desktop/app
+flutter pub get
 flutter analyze
 flutter test
 flutter build windows --release
 
-# 编译轻量在线引导版一键安装包（dist/GeoRelief-Desktop-Setup-x64.exe）
+# 2. 返回仓库根目录，编译轻量在线引导版安装包（输出至 desktop/installer/dist/GeoRelief-Desktop-Setup-x64.exe）
+cd ../..
 powershell -ExecutionPolicy Bypass -File desktop/installer/build_installer.ps1
 
-# 可选：构建全离线安装包（将本地 CUDA venv 一并打包）
-powershell -ExecutionPolicy Bypass -File desktop/installer/build_installer.ps1 -OfflineBundle
+# 可选：附加 -SkipFlutterBuild 复用已有构建，或附加 -OfflineBundle 打包全离线安装包（GeoRelief-Desktop-Offline-Setup-x64.exe）
+powershell -ExecutionPolicy Bypass -File desktop/installer/build_installer.ps1 -SkipFlutterBuild -OfflineBundle
 ```
+
+</details>
+
+<details>
+<summary><strong>移动端核心测绘算法与版本演进（v1.4.0 – v1.6.0）</strong></summary>
+
+- **v1.6.0**：全面整合 KV-SLAM 手机端同步采集（Camera2 双模式、30fps 无防抖视频 + 15 Hz 遥测 + 物理内参、SQLite v4、ZIP v2）与 GeoRelief Desktop（Flutter M3E 工作站、设备自由切换、设置页 PyTorch 管理、RTX 40/50 原生 FP8 加速、9 格式导出与可覆盖升级 NSIS 安装包）。
+- **v1.5.0 / v1.5.1**：单色黑白等高棱柱体自适应图标；高频姿态流与 GNSS/气压流彻底解耦，Keep-Alive 保活页签与 `GeoMotion` 弹簧动效；后台异步预烘焙二维地形图与独立 EGL14 `TextureView` GPU 三维地形渲染（支持实时高程夸张与休眠省电）。
+- **v1.4.0**：测区 ZIP 一键归档与分享，以及 ≥5 次观测静态控制点 MAD 剔除与逆方差加权平差。
+
+</details>
 
 ---
 
-## 开源协议与模型合规声明（GNU GPL v3.0）
+## 模型矩阵
 
-- 本仓库全部原创与整合源码（Android 端、Flutter 桌面端、KV-SLAM 处理引擎与 NSIS 打包脚本）均遵循 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源发布。
-- **默认几何基础模型**：采用 ByteDance Seed 开源的 **Depth Anything 3 (`DA3-Small` / `DA3-Base`)**，协议为 **Apache-2.0**（允许商用，与 GPL v3 完全兼容）；闭环检索支持零开销 **DINOv2-GeM** 与 **GPL-3.0** 的 **SALAD**。
-- **可选第三方高精度模型（不随安装包分发）**：
-  - **`VGGT-1B` (`facebook/VGGT-1B`)** 遵循 Meta **VGGT License** 与可接受使用政策；
-  - **`π³X` (`yyfz233/Pi3X`)** 权重遵循 **CC BY-NC 4.0（非商用）** 协议。
-  - 以上第三方模型代码包与权重均**不随本仓库或安装包分发**；桌面端内置协议确认守卫，仅在用户主动阅读并确认遵守上游协议后，由用户自行从 HuggingFace 拉取至本地使用。
-- **学术致谢**：核心实时重建方法参考论文 Zhang, Cheng, Taher, Davison (Imperial College London), *"KV-SLAM: Real-Time SLAM via Flexible KV Caching"* ([arXiv:2612.00050](https://arxiv.org/abs/2612.00050), 2026)。
+GeoRelief 严格恪守 **GNU GPL v3.0 协议边界**：本仓库与所有预编译安装包**绝不捆绑任何非商用或受限许可的模型代码与权重**。默认推荐使用与 GPL v3 完全兼容的 Apache-2.0 模型；所有第三方受限模型均内置桌面端协议确认守卫，仅在用户主动阅读并确认上游协议后，由用户自行从 HuggingFace 拉取至本地缓存使用。
+
+| 几何基础模型 / 组件 | 上游仓库 | 开源协议 | 允许商用 | 随包分发 | 权重体积 / 推荐显存 | 适用场景与技术特性 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`DA3-Small`** | `depth-anything/DA3-SMALL` | `Apache-2.0` | 是 | 按需下载 | `~131 MB` / ≥ 4 GB | 极速轻量预览，与 GPL v3 完全兼容，适合低显存或超长视频初筛 |
+| **`DA3-Base`**（**默认**） | `depth-anything/DA3-BASE` | `Apache-2.0` | 是 | 按需下载 | `~516 MB` / ≥ 6 GB | **默认均衡推荐**：GPL v3 兼容，8 GB 显存下实测 `9.53 FPS` 且仅占 `~0.67 GB` 显存 |
+| **`VGGT-1B`** | `facebook/VGGT-1B` | `Meta VGGT-License` | 否（AUP） | **否** | `~4.8 GB` 下载 / ≥ 6 GB | 1.26B 72 层 ViT-L；**RTX 40/50 (`SM ≥ 8.9`) 自动 FP8（权重 `1.28 GB`）**，确认协议后按需拉取 |
+| **`π³X`**（`pi3x`） | `yyfz233/Pi3X` | `CC-BY-NC-4.0` | **否** | **否** | `~5.19 GB` / ≥ 8 GB | KV-SLAM 论文原版高精度模型；严禁商用，确认协议后由用户自行下载 |
+| **闭环检索（VPR）** | `DINOv2-GeM` / `serizba/salad` | 内置 / `GPL-3.0` | 是（GPL v3） | 内置 / 可选 | `0 MB` / 可选 | 默认零额外开销均值中心化 `DINOv2-GeM`，可选挂载 GPL-3.0 `SALAD` |
+
+---
+
+## 导出生态
+
+桌面端「导出模型」中心支持一次重建、全链路一键输出 **9 种标准测绘、三维建模与神经渲染格式**：
+
+| # | 格式 | 输出文件名 | 内容与核心规格 | 典型下游生态 |
+| :-: | :--- | :--- | :--- | :--- |
+| 1 | **PLY** | `*_cloud.ply` | 二进制小端 RGB 稠密三维点云（经 Open3D 统计离群点滤除与体素下采样） | CloudCompare · MeshLab · Blender |
+| 2 | **XYZ** | `*_cloud.xyz` | 纯文本真实米制 ENU `X Y Z R G B` 坐标表 | GIS 批处理 · CAD · 自定义脚本 |
+| 3 | **OBJ** | `*_mesh.obj` | Open3D Screened Poisson（`depth=8`，5% 密度裁剪）去重影带顶点色三维网格 | Blender · MeshLab · 工程 CAD |
+| 4 | **GLB** | `*_mesh.glb` | Trimesh 封装的单文件 glTF 2.0 二进制三维网格 | Web 3D · 移动端看图 · 汇报演示 |
+| 5 | **ASC DEM** | `*_dem.asc` | ESRI ASCII Grid 高分辨率数字高程模型（默认 `0.25 m` 格网，最大 `320×320`） | QGIS · ArcGIS · Global Mapper |
+| 6 | **GeoJSON** | `*_trajectory.geojson` | WGS84 三维轨迹 `LineString` 与地理配准 RMSE 属性 | GeoRelief Android · QGIS · WebGIS |
+| 7 | **TUM** | `*_trajectory.tum` | 标准 TUM 相机位姿序列（`timestamp tx ty tz qx qy qz qw`） | `evo` 精度评测 · SLAM 学术对比 |
+| 8 | **COLMAP 3DGS** | `*_colmap/{cameras,images,points3D}.txt` | 标准 COLMAP 稀疏重建目录（最高 20 万点） | **3D Gaussian Splatting** · Nerfstudio |
+| 9 | **`.kvmap`** | `*.kvmap` | 压缩工程归档（含 `manifest.json`、`keyframe_poses.json`、`cloud.npz`，支持 Windows 文件关联） | GeoRelief Desktop 二次加载与归档 |
+
+---
+
+## 项目结构
+
+<details>
+<summary><strong>展开完整仓库目录树（Android 客户端 + Flutter M3E 桌面端 + KV-SLAM 引擎 + NSIS 打包）</strong></summary>
+
+```text
+GeoRelief/
+├── LICENSE                                 # GNU GPL v3.0 开源协议
+├── README.md / README_EN.md                # 中英双语文档
+├── docs/assets/                            # 自适应深浅色 SVG 架构与实测图表
+├── app/                                    # Android 手机端 (Kotlin + Jetpack Compose M3E + Camera2 + GLES2)
+│   ├── build.gradle.kts                    # v1.6.0 (versionCode 8), minSdk 26, targetSdk 35
+│   └── src/main/java/com/georelief/survey/
+│       ├── MainActivity.kt                 # 权限管理、Keep-Alive 弹簧页签转场与相机浮层
+│       ├── data/                           # SurveyDatabase (SQLite v4), SlamCaptureWriter, SurveyExporter (ZIP v2), PhotoMetadataHelper
+│       ├── domain/                         # fusion/ (Kalman / NMEA / StaticAvg), geo/ (WGS84 ENU), model/, terrain/ (DEM / SurfacePatch)
+│       ├── sensor/                         # GnssSurveyManager, BarometerManager, AccelerometerDriftGuard, CameraOrientationTracker
+│       ├── service/                        # SurveyForegroundService (息屏持续测绘前台服务)
+│       └── ui/                             # screens/ (Survey, Topo2D, Terrain3D, Records, SurveyCamera), components/, theme/ (4 套 M3E 配色)
+├── desktop/
+│   ├── app/                                # Flutter Windows x64 M3E 工作站 (1.6.0+1)
+│   │   ├── pubspec.yaml
+│   │   └── lib/                            # main.dart, models/, screens/ (workspace, models_export, setup_wizard, settings), services/, state/, theme/, widgets/ (3D 视口, 2D DEM)
+│   ├── engine/                             # Python KV-SLAM + GeoRelief 地理配准引擎
+│   │   ├── requirements.txt & setup_runtime.ps1
+│   │   ├── kv_slam/                        # config, pipeline, geometry, selector, pose_graph, loop_closure, georef, postprocess, backbones/{base,registry,da3_kv,vggt_kv,pi3x_kv}.py
+│   │   ├── server/app.py                   # FastAPI + WebSocket 本地 Sidecar 服务 (port 18765)
+│   │   └── tests/test_kv_slam_e2e.py       # 几何 / PGO / KV-Cache / 地理配准端到端验证测试
+│   └── installer/                          # georelief_desktop.nsi (NSIS 3) & build_installer.ps1
+└── scripts/
+    └── env_georelief.ps1                   # 本地开发工具链环境辅助脚本
+```
+
+</details>
+
+---
+
+## 开源协议
+
+- **核心源码**：本仓库全部原创与整合源码（Android 端、Flutter 桌面工作站、KV-SLAM 重建引擎与 NSIS 安装脚本）均遵循 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源发布。
+- **第三方模型独立合规**：`DA3-Small` / `DA3-Base` 遵循 ByteDance Seed `Apache-2.0` 协议；`VGGT-1B` 遵循 Meta `VGGT-License`；`π³X` 权重遵循 `CC-BY-NC-4.0`（非商用）。所有第三方模型权重及上游受限代码包均独立于本 GPL v3 仓库，不随源码或安装包分发。
+
+### 学术引用
+
+如果本项目或其中的 KV-SLAM 工程实现为您的研究或工程带来了帮助，欢迎引用原始 KV-SLAM 论文及 GeoRelief 项目：
+
+```bibtex
+@article{zhang2026kvslam,
+  title         = {KV-SLAM: Real-Time SLAM via Flexible KV Caching},
+  author        = {Zhang, Shuyuan and Cheng, Yuzhou and Taher, Marwan and Davison, Andrew J.},
+  journal       = {arXiv preprint arXiv:2612.00050},
+  eprint        = {2612.00050},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV},
+  year          = {2026},
+  url           = {https://arxiv.org/abs/2612.00050}
+}
+
+@software{georelief_suite,
+  title   = {GeoRelief: Open-Source Mobile Multi-Sensor Terrain Surveying and Real-Time KV-SLAM 3D Reconstruction Suite},
+  author  = {GeoRelief Contributors},
+  version = {1.6.0},
+  year    = {2026},
+  license = {GPL-3.0},
+  url     = {https://github.com/chengxixian/GeoRelief}
+}
+```
