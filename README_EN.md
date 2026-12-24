@@ -252,6 +252,7 @@ GeoRelief maintains strict **GNU GPL v3.0 license separation**: **zero non-comme
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`DA3-Small`** | `depth-anything/DA3-SMALL` | `Apache-2.0` | Yes | Opt-in DL | `~131 MB` / ≥ 4 GB | Ultra-fast preview, 100% GPL v3 compatible, ideal for 4–8 GB GPUs or rapid screening |
 | **`DA3-Base`** (**Default**) | `depth-anything/DA3-BASE` | `Apache-2.0` | Yes | Opt-in DL | `~516 MB` / ≥ 6 GB | **Default balanced model**: GPL v3 compatible, `9.53 FPS` at `~0.67 GB` VRAM on 8 GB GPUs |
+| **`VGGT-Ω`** (`vggt-omega`) | `wincentIsMe/VGGT-Omega` | `FAIR-Noncommercial-v1` | **No** | **No** | `~4.58 GB` DL / ≥ 6 GB | Next-gen `patch_size=16` + Register Attention + dynamic scenes; **auto FP8 on RTX 40/50 (`1.22 GB` weights)**; consent-gated pull |
 | **`VGGT-1B`** | `facebook/VGGT-1B` | `Meta VGGT-License` | No (AUP) | **No** | `~4.8 GB` DL / ≥ 6 GB | 1.26B 72-layer ViT-L; **auto FP8 on RTX 40/50 (`SM ≥ 8.9`, `1.28 GB` weights)**; consent-gated on-demand pull |
 | **`π³X`** (`pi3x`) | `yyfz233/Pi3X` | `CC-BY-NC-4.0` | **No** | **No** | `~5.19 GB` / ≥ 8 GB | Paper-original SOTA backbone; strictly non-commercial, consent-gated user download from HF |
 | **VPR Loop Closure** | `DINOv2-GeM` / `serizba/salad` | Built-in / `GPL-3.0` | Yes (GPL v3) | Built-in / Opt | `0 MB` / Opt | Zero-overhead mean-centered `DINOv2-GeM` default; optional GPL-3.0 `SALAD` |

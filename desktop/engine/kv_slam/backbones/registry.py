@@ -55,6 +55,19 @@ MODEL_CATALOG: Dict[str, ModelSpec] = {
         accuracy_tier="高",
         description="默认推荐模型：Apache-2.0 协议与 GPL v3 完全兼容，在 8GB 显存上兼顾高精度与实时重建。",
     ),
+    "vggt-omega": ModelSpec(
+        id="vggt-omega",
+        display_name="VGGT-Ω (Meta 新一代 Register Attention / FAIR 非商用协议)",
+        repo_id="wincentIsMe/VGGT-Omega",
+        license="FAIR-Noncommercial-v1",
+        commercial_ok=False,
+        gpl_bundle_allowed=False,
+        size_mb=4577,
+        recommended_vram_gb=6.0,
+        speed_tier="FP8 硬件量化 + Register Attention",
+        accuracy_tier="极高 (CVPR 2026 新一代 1B)",
+        description="Meta AI 与牛津 VGG 推出的新一代 VGGT-Ω（patch_size=16 + Register Attention + 动态场景增强）；RTX 40/50 系自动启用原生 FP8 量化，遵循 FAIR 非商用协议，需确认协议后自行拉取。",
+    ),
     "vggt-1b": ModelSpec(
         id="vggt-1b",
         display_name="VGGT-1B (Meta 1.26B / RTX 40/50 系自动 FP8 量化)",
@@ -98,20 +111,35 @@ def get_local_model_dir(model_id: str) -> Path:
     return get_hf_cache_dir() / "weights" / model_id
 
 
+def _find_model_weight_file(model_dir: Path, model_id: str) -> Optional[Path]:
+    candidates = (
+        ("vggt_omega_1b_512.pt", "model.pt", "model.safetensors", "vggt_omega_1b_416_reproduce.pt")
+        if model_id == "vggt-omega"
+        else ("model.safetensors", "model.pt")
+    )
+    for name in candidates:
+        p = model_dir / name
+        if p.is_file():
+            return p
+    return None
+
+
 def is_model_downloaded(model_id: str) -> bool:
     d = get_local_model_dir(model_id)
-    has_wt = (d / "model.safetensors").is_file() or (d / "model.pt").is_file()
-    return has_wt and (d / "config.json").is_file()
+    wt = _find_model_weight_file(d, model_id)
+    if wt is None:
+        return False
+    if model_id == "vggt-omega":
+        return True
+    return (d / "config.json").is_file()
 
 
 def get_model_status(model_id: str) -> dict:
     spec = MODEL_CATALOG[model_id]
     local_dir = get_local_model_dir(model_id)
-    wt = local_dir / "model.safetensors"
-    if not wt.is_file():
-        wt = local_dir / "model.pt"
-    downloaded = wt.is_file() and (local_dir / "config.json").is_file()
-    actual_mb = round(wt.stat().st_size / (1024 * 1024), 1) if wt.is_file() else 0.0
+    wt = _find_model_weight_file(local_dir, model_id)
+    downloaded = (wt is not None) and (model_id == "vggt-omega" or (local_dir / "config.json").is_file())
+    actual_mb = round(wt.stat().st_size / (1024 * 1024), 1) if (wt is not None and wt.is_file()) else 0.0
     data = asdict(spec)
     data["downloaded"] = downloaded
     data["local_path"] = str(local_dir)
@@ -157,6 +185,40 @@ def _ensure_vggt_package(progress_cb: Optional[Callable[[float, str], None]] = N
         )
 
 
+def _ensure_vggt_omega_package(progress_cb: Optional[Callable[[float, str], None]] = None) -> None:
+    """Install upstream facebookresearch/vggt-omega package on demand (never bundled in GPL-3.0 repo)."""
+    try:
+        import vggt_omega  # noqa: F401
+        return
+    except ImportError:
+        pass
+    import subprocess
+    import sys
+
+    if progress_cb:
+        progress_cb(0.92, "正在安装 VGGT-Omega 模型代码包 (facebookresearch/vggt-omega)...")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-deps",
+            "https://github.com/facebookresearch/vggt-omega/archive/refs/heads/main.zip",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        raise RuntimeError(
+            "VGGT-Omega 权重已下载，但自动安装 facebookresearch/vggt-omega 代码包失败（请检查网络/GitHub 连接，或手动执行 "
+            "pip install --no-deps https://github.com/facebookresearch/vggt-omega/archive/refs/heads/main.zip）。\n"
+            f"详情: {err_tail}"
+        )
+
+
 def download_model(
     model_id: str,
     hf_endpoint: Optional[str] = None,
@@ -178,7 +240,7 @@ def download_model(
     target_dir.mkdir(parents=True, exist_ok=True)
     endpoint = hf_endpoint or os.environ.get("HF_ENDPOINT") or None
 
-    files = ["config.json", "model.safetensors"]
+    files = ["vggt_omega_1b_512.pt"] if model_id == "vggt-omega" else ["config.json", "model.safetensors"]
     for idx, fname in enumerate(files):
         if progress_cb:
             progress_cb(idx / len(files), f"正在下载 {spec.repo_id}/{fname} ...")
@@ -192,6 +254,8 @@ def download_model(
     # Auto-install optional upstream model definition package (not bundled in GPL-3.0 repo)
     if model_id == "vggt-1b":
         _ensure_vggt_package(progress_cb)
+    elif model_id == "vggt-omega":
+        _ensure_vggt_omega_package(progress_cb)
 
     if progress_cb:
         progress_cb(1.0, f"{spec.display_name} 下载完成")
@@ -241,6 +305,13 @@ def create_backbone(
         from .da3_kv import DA3KVBackbone
 
         return DA3KVBackbone(model_id=model_id, model_dir=local_dir, device=device, dtype=dtype)
+    if model_id == "vggt-omega":
+        if not allow_noncommercial:
+            raise PermissionError("VGGT-Omega 遵循 FAIR 非商用研究协议，必须显式确认第三方协议开关。")
+        _ensure_vggt_omega_package()
+        from .vggt_omega_kv import VGGTOmegaKVBackbone
+
+        return VGGTOmegaKVBackbone(model_dir=local_dir, device=device, dtype=dtype)
     if model_id == "vggt-1b":
         if not allow_noncommercial:
             raise PermissionError("VGGT-1B 遵循 Meta VGGT 协议，必须显式确认第三方协议开关。")

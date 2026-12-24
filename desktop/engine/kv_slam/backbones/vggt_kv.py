@@ -69,6 +69,8 @@ class FP8Linear(nn.Module):
 
     def __init__(self, linear: nn.Linear, out_dtype: torch.dtype = torch.bfloat16) -> None:
         super().__init__()
+        self.in_features = linear.in_features
+        self.out_features = linear.out_features
         self._out_dtype = out_dtype
         self._calibrating = True
         self._has_scale = False
@@ -80,7 +82,11 @@ class FP8Linear(nn.Module):
         self.register_buffer("w_f8", w_f8)
         self.register_buffer("w_scale", w_scale)
         if linear.bias is not None:
-            self.register_buffer("bias", linear.bias.detach().to(dtype=out_dtype))
+            eff_bias = linear.bias.detach()
+            # Preserve DINOv3 / VGGT-Omega LinearKMaskedBias zeroed K-bias slice exactly
+            if hasattr(linear, "bias_mask") and linear.bias_mask is not None:
+                eff_bias = eff_bias * linear.bias_mask.detach().to(dtype=eff_bias.dtype)
+            self.register_buffer("bias", eff_bias.to(dtype=out_dtype))
         else:
             self.bias = None
         self.register_buffer("x_scale", torch.tensor(1.0 / 448.0, dtype=torch.float32))

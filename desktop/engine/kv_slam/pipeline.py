@@ -21,13 +21,17 @@ from .config import KVSlamConfig
 from .geometry import (
     compute_match_stride,
     is_nearly_collinear,
+    sim3_from_sRt,
     sim3_inv,
     sim3_to_sRt,
+    so3_exp,
+    so3_log,
     umeyama_sim3,
     weighted_median,
 )
 from .georef import (
     GeorefAlignmentResult,
+    ImuAttitudeModel,
     SurveyInputInfo,
     align_slam_to_georelief_enu,
 )
@@ -277,11 +281,27 @@ class KVSlamPipeline:
             if int(valid.sum()) < 8:
                 continue
 
+            # Glass / mirror / specular reflection guard:
+            # Transparent glass & mirrors yield low confidence AND flip depth between reflection and
+            # transmission across consecutive views. Keep top-60% confident pixels whose per-pixel
+            # cross-view depth ratio stays within [0.72, 1.38] of the frame median!
+            z_ratio_all = z_sto / np.maximum(z_loc, 1e-4)
+            z_ratio = float(np.median(z_ratio_all[valid]))
+            conf_floor = max(self.cfg.tau_conf, float(np.percentile(conf[valid], 40)))
+            rigid_valid = (
+                valid
+                & (conf >= conf_floor)
+                & (z_ratio_all >= 0.72 * z_ratio)
+                & (z_ratio_all <= 1.38 * z_ratio)
+            )
+            if int(rigid_valid.sum()) >= 12:
+                valid = rigid_valid
+                z_ratio = float(np.median(z_ratio_all[valid]))
+
             T_loc = local_poses[kid]
             T_w = world_poses[kid]
             s_w, _, _ = sim3_to_sRt(T_w)
             s_loc, _, _ = sim3_to_sRt(T_loc)
-            z_ratio = float(np.median(z_sto[valid] / z_loc[valid]))
             expected_scales.append(float(np.clip((s_w / max(s_loc, 1e-6)) * z_ratio, 1e-3, 1e3)))
 
             p_loc_g = (T_loc[:3, :3] @ p_loc[valid].T).T + T_loc[:3, 3]
@@ -316,6 +336,40 @@ class KVSlamPipeline:
                         T_se3 = umeyama_sim3(X * s_safe, Y, weights=W, with_scale=False)
                         T_se3[:3, :3] *= s_safe
                         T_est = T_se3
+
+                # Staircase / planar-wall anti-tilt guard:
+                # On narrow 180-deg stairwell turns facing a close flat wall, pure 3D pointmap Umeyama
+                # is ill-conditioned in roll/pitch. Anchor rotation to the Procrustes SO(3) consensus
+                # of historical keyframes' camera orientations R_w[k] @ R_loc[k]^T!
+                M_rot = np.zeros((3, 3), dtype=np.float64)
+                for kid in active_ids:
+                    _, R_w, _ = sim3_to_sRt(world_poses[kid])
+                    _, R_l, _ = sim3_to_sRt(local_poses[kid])
+                    M_rot += R_w @ R_l.T
+                U_r, _, Vt_r = np.linalg.svd(M_rot)
+                R_cam = U_r @ Vt_r
+                if np.linalg.det(R_cam) < 0:
+                    U_r[:, -1] *= -1.0
+                    R_cam = U_r @ Vt_r
+
+                s_cur, R_pts, _ = sim3_to_sRt(T_est)
+                d_rot_vec = so3_log(R_pts.T @ R_cam)
+                ang_deg = math.degrees(float(np.linalg.norm(d_rot_vec)))
+
+                # Measure 3D planarity of centered overlap points X (small ratio => planar wall)
+                X_c = X - np.mean(X, axis=0, keepdims=True)
+                sv = np.linalg.svd(X_c[:: max(1, len(X_c) // 400)], compute_uv=False)
+                planarity = float(sv[-1] / max(sv[0], 1e-6)) if len(sv) == 3 else 1.0
+
+                if planarity < 0.22 or ang_deg > 2.5:
+                    alpha = 0.85 if (planarity < 0.18 or ang_deg > 4.0) else 0.55
+                    R_stab = R_pts @ so3_exp(alpha * d_rot_vec)
+                    w_sum = max(float(np.sum(W)), 1e-9)
+                    w_n = (W / w_sum)[:, None]
+                    mu_x = np.sum(w_n * X, axis=0)
+                    mu_y = np.sum(w_n * Y, axis=0)
+                    t_stab = mu_y - s_cur * (R_stab @ mu_x)
+                    T_est = sim3_from_sRt(s_cur, R_stab, t_stab)
 
                 X_final = (T_est[:3, :3] @ X.T).T + T_est[:3, 3]
                 rel_err = float(np.median(np.linalg.norm(X_final - Y, axis=1) / DW))
@@ -398,6 +452,81 @@ class KVSlamPipeline:
                 kf.match_conf_dev = kf.confidence[::ms, ::ms].to(device=self.device, non_blocking=True)
 
         return s_i
+
+    @staticmethod
+    def _estimate_dominant_up_normal(
+        pts_hw3: np.ndarray,
+        conf_hw: np.ndarray,
+        expected_up_cam: np.ndarray,
+        tau_conf: float,
+    ) -> Optional[Tuple[np.ndarray, float]]:
+        """Detect a sharp horizontal plane (floor/stair tread/landing/ceiling) normal in camera space.
+
+        Returns `(u_cam, weight)` only when a tight normal cluster (>=8% valid pixels within 10 deg,
+        angular std < 7.5 deg) exists near `expected_up_cam` (within 22 deg), so sloped outdoor
+        hillsides are never falsely flattened while multi-floor staircases stay level!
+        """
+        H, W = pts_hw3.shape[0], pts_hw3.shape[1]
+        step = max(2, int(round(math.sqrt(max(float(H * W), 1.0) / 3600.0))))
+        P = pts_hw3[::step, ::step].astype(np.float64)
+        C = conf_hw[::step, ::step].astype(np.float64)
+        if P.shape[0] < 6 or P.shape[1] < 6:
+            return None
+
+        p00 = P[:-2, :-2]
+        dx = P[:-2, 2:] - p00
+        dy = P[2:, :-2] - p00
+        n = np.cross(dx, dy)
+        nn = np.linalg.norm(n, axis=-1)
+        z = p00[..., 2]
+        valid = (
+            np.isfinite(p00).all(axis=-1)
+            & np.isfinite(nn)
+            & (z > 0.1)
+            & (z < 20.0)
+            & (C[:-2, :-2] >= tau_conf)
+            & (nn > 1e-7)
+            & (np.linalg.norm(dx, axis=-1) < z * 0.25)
+            & (np.linalg.norm(dy, axis=-1) < z * 0.25)
+        )
+        n_valid = int(np.sum(valid))
+        if n_valid < 80:
+            return None
+
+        normals = n[valid] / nn[valid, None]
+        exp_u = expected_up_cam / max(float(np.linalg.norm(expected_up_cam)), 1e-9)
+        dots = normals @ exp_u
+        # Flip normals to the same hemisphere as expected_up_cam (handles both floor & ceiling!)
+        sign = np.where(dots >= 0.0, 1.0, -1.0)
+        normals = normals * sign[:, None]
+        dots = np.abs(dots)
+
+        # Coarse cone: within 22 deg (cos(22 deg) ~ 0.927)
+        coarse = dots >= 0.927
+        if int(np.sum(coarse)) < max(30, int(0.10 * n_valid)):
+            return None
+
+        u_est = np.mean(normals[coarse], axis=0)
+        u_norm = float(np.linalg.norm(u_est))
+        if u_norm < 1e-6:
+            return None
+        u_est /= u_norm
+
+        # Tight cone: within 10 deg (cos(10 deg) ~ 0.9848)
+        d_tight = normals @ u_est
+        tight = d_tight >= 0.9848
+        frac = float(np.sum(tight)) / float(n_valid)
+        if frac < 0.08:
+            return None
+
+        u_final = np.mean(normals[tight], axis=0)
+        u_final /= max(float(np.linalg.norm(u_final)), 1e-9)
+        ang_std_deg = math.degrees(float(np.sqrt(np.mean(np.arccos(np.clip(normals[tight] @ u_final, -1.0, 1.0)) ** 2))))
+        if ang_std_deg > 7.5:
+            return None
+
+        weight = float(np.clip(0.45 + 1.2 * frac, 0.5, 0.95))
+        return u_final, weight
 
     @staticmethod
     def _clean_pointmap_mask(pts_hw3: np.ndarray, conf_hw: np.ndarray, tau_conf: float) -> np.ndarray:
@@ -622,9 +751,12 @@ class KVSlamPipeline:
 
         # Heavy 1B+ 72-layer ViT backbones: bound active KV window to k=6 so 8 GB GPUs
         # never spill into WDDM Shared Memory and multi-view global attention stays fast.
-        if self.cfg.backbone in ("vggt-1b", "pi3x") and self.cfg.k > 6:
+        if self.cfg.backbone in ("vggt-omega", "vggt-1b", "pi3x") and self.cfg.k > 6:
             self.cfg.k = 6
             self.cfg.n_pool = min(self.cfg.n_pool, 12)
+        # VGGT-Omega uses DINOv3 patch_size=16 (unlike DA3/VGGT-1B patch_size=14)
+        if self.cfg.backbone == "vggt-omega":
+            self.cfg.patch_size = 16
 
         total_est, image_size, frame_iter = _iter_input_frames(input_info, self.cfg)
         pose_graph = Sim3PoseGraph(huber_delta=self.cfg.huber_delta)
@@ -650,6 +782,17 @@ class KVSlamPipeline:
         recent_sharpness: List[float] = []
         recent_kf_steps: List[float] = []
         last_valid_pose = np.eye(4, dtype=np.float64)
+        gravity_world: Optional[np.ndarray] = None
+        imu_attitude = ImuAttitudeModel(input_info.telemetry) if input_info.telemetry else None
+        is_8gb_gpu = (
+            self.device.type == "cuda"
+            and torch.cuda.get_device_properties(self.device).total_memory <= 9.0 * (1024 ** 3)
+        )
+
+        def _maybe_defrag_vram() -> None:
+            # Prevent Windows WDDM Shared GPU Memory thrashing on 8 GB cards over long 700+ frame runs
+            if is_8gb_gpu and torch.cuda.memory_reserved(self.device) > 4.2 * (1024 ** 3):
+                torch.cuda.empty_cache()
 
         frame_timestamps_ms: List[float] = []
         frame_poses_world: List[np.ndarray] = []
@@ -847,6 +990,42 @@ class KVSlamPipeline:
                             pose_graph.add_edge(Sim3FactorEdge(
                                 i=k1, j=k2, inference_id=wid, Z_ij=Z_12, gamma_wi=1.0, gamma_wj=1.0
                             ))
+                        # Establish scene gravity vertical g_world:
+                        # Priority 1: Calibrated GeoRelief Android 15 Hz IMU (azimuth/pitch/roll + gravity)
+                        # Priority 2: Dominant horizontal surface normals (floor/treads/ceiling) -> camera -Y fallback
+                        imu_ready = False
+                        if imu_attitude is not None and imu_attitude.has_data:
+                            init_ts = [keyframes[kid].timestamp_ms for kid in active_ids]
+                            init_Rs = [sim3_to_sRt(world_poses[kid])[1] for kid in active_ids]
+                            if imu_attitude.calibrate(init_ts, init_Rs):
+                                gravity_world = imu_attitude.g_world.copy()
+                                imu_ready = True
+                                for kid in active_ids[1:]:
+                                    g_cam = imu_attitude.query_cam_gravity(keyframes[kid].timestamp_ms)
+                                    if g_cam is not None:
+                                        pose_graph.add_gravity_prior(kid, g_cam, gravity_world, weight=1.4)
+                                    R_imu_k = imu_attitude.query_world_rot(keyframes[kid].timestamp_ms)
+                                    if R_imu_k is not None:
+                                        pose_graph.add_orientation_prior(kid, R_imu_k, weight=0.30)
+                        if not imu_ready:
+                            init_ups: List[np.ndarray] = []
+                            cam_ups: List[np.ndarray] = []
+                            for kid in active_ids:
+                                _, R_k, _ = sim3_to_sRt(world_poses[kid])
+                                cam_up_w = R_k @ np.array([0.0, -1.0, 0.0], dtype=np.float64)
+                                cam_ups.append(cam_up_w)
+                                dom = self._estimate_dominant_up_normal(
+                                    keyframes[kid].pointmap.numpy(),
+                                    keyframes[kid].confidence.numpy(),
+                                    np.array([0.0, -1.0, 0.0], dtype=np.float64),
+                                    self.cfg.tau_conf,
+                                )
+                                if dom is not None:
+                                    init_ups.append(R_k @ dom[0])
+                            g_raw = np.mean(init_ups if len(init_ups) >= 2 else cam_ups, axis=0)
+                            g_n = float(np.linalg.norm(g_raw))
+                            if g_n > 1e-6:
+                                gravity_world = g_raw / g_n
                         init_committed = True
                 else:
                     # --- Sec. 3.3 Historical Support View Selection ---
@@ -1002,6 +1181,32 @@ class KVSlamPipeline:
 
                             # Add relative-pose Sim(3) factors (reject any outlier edge with large initial residual)
                             wid = pose_graph.allocate_inference_id()
+                            # If calibrated GeoRelief IMU attitude is available and visual rotation jumps >15 deg
+                            # (e.g., glass/mirror reflection hallucination), pull rotation cleanly toward IMU!
+                            if imu_attitude is not None and imu_attitude.calibrated:
+                                R_imu_new = imu_attitude.query_world_rot(t_ms)
+                                if R_imu_new is not None:
+                                    s_nw, R_nw, t_nw = sim3_to_sRt(world_poses[new_kid])
+                                    d_imu_vec = so3_log(R_nw.T @ R_imu_new)
+                                    if math.degrees(float(np.linalg.norm(d_imu_vec))) > 15.0:
+                                        R_fixed = R_nw @ so3_exp(0.65 * d_imu_vec)
+                                        world_poses[new_kid] = sim3_from_sRt(s_nw, R_fixed, t_nw)
+                                        cur_pose_world = world_poses[new_kid].copy()
+                                    pose_graph.add_orientation_prior(new_kid, R_imu_new, weight=0.30)
+                                g_cam_imu = imu_attitude.query_cam_gravity(t_ms)
+                                if g_cam_imu is not None and gravity_world is not None:
+                                    pose_graph.add_gravity_prior(new_kid, g_cam_imu, gravity_world, weight=1.4)
+                            elif gravity_world is not None:
+                                _, R_new_w, _ = sim3_to_sRt(world_poses[new_kid])
+                                exp_up_cam = R_new_w.T @ gravity_world
+                                dom_up = self._estimate_dominant_up_normal(
+                                    kf_new.pointmap.numpy(),
+                                    kf_new.confidence.numpy(),
+                                    exp_up_cam,
+                                    self.cfg.tau_conf,
+                                )
+                                if dom_up is not None:
+                                    pose_graph.add_gravity_prior(new_kid, dom_up[0], gravity_world, weight=dom_up[1])
                             pose_graph.add_keyframe(new_kid, world_poses[new_kid])
                             for k in H_t:
                                 Z_kt = sim3_inv(h_loc_poses[k]) @ p_new_loc
@@ -1060,7 +1265,7 @@ class KVSlamPipeline:
                                     if ratio < 0.65 or ratio > 1.55:
                                         pgo_sane = False
                                         break
-                                    if loop_found is None and float(np.linalg.norm(t_new - t_old)) > 0.45:
+                                    if loop_found is None and float(np.linalg.norm(t_new - t_old)) > 0.65:
                                         pgo_sane = False
                                         break
 
@@ -1077,6 +1282,7 @@ class KVSlamPipeline:
                                     pose_graph.poses = backup_poses
                                     pose_graph.log_betas = backup_betas
                                 kfs_since_opt = 0
+                            _maybe_defrag_vram()
 
                             if did_global_pgo:
                                 pt_batch_xyz, pt_batch_rgb = self._build_live_cloud_snapshot(

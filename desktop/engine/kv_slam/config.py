@@ -7,7 +7,7 @@ from dataclasses import dataclass, asdict
 from typing import Literal, Optional
 
 
-BackboneId = Literal["da3-small", "da3-base", "vggt-1b", "pi3x"]
+BackboneId = Literal["da3-small", "da3-base", "vggt-omega", "vggt-1b", "pi3x"]
 ComputeDevice = Literal["auto", "cuda", "cpu"]
 
 

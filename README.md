@@ -252,6 +252,7 @@ GeoRelief 严格恪守 **GNU GPL v3.0 协议边界**：本仓库与所有预编�
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`DA3-Small`** | `depth-anything/DA3-SMALL` | `Apache-2.0` | 是 | 按需下载 | `~131 MB` / ≥ 4 GB | 极速轻量预览，与 GPL v3 完全兼容，适合低显存或超长视频初筛 |
 | **`DA3-Base`**（**默认**） | `depth-anything/DA3-BASE` | `Apache-2.0` | 是 | 按需下载 | `~516 MB` / ≥ 6 GB | **默认均衡推荐**：GPL v3 兼容，8 GB 显存下实测 `9.53 FPS` 且仅占 `~0.67 GB` 显存 |
+| **`VGGT-Ω`**（`vggt-omega`） | `wincentIsMe/VGGT-Omega` | `FAIR-Noncommercial-v1` | **否** | **否** | `~4.58 GB` 下载 / ≥ 6 GB | 新一代 `patch_size=16` + Register Attention + 动态场景增强；**RTX 40/50 自动 FP8（权重 `1.22 GB`）**，确认协议后按需拉取 |
 | **`VGGT-1B`** | `facebook/VGGT-1B` | `Meta VGGT-License` | 否（AUP） | **否** | `~4.8 GB` 下载 / ≥ 6 GB | 1.26B 72 层 ViT-L；**RTX 40/50 (`SM ≥ 8.9`) 自动 FP8（权重 `1.28 GB`）**，确认协议后按需拉取 |
 | **`π³X`**（`pi3x`） | `yyfz233/Pi3X` | `CC-BY-NC-4.0` | **否** | **否** | `~5.19 GB` / ≥ 8 GB | KV-SLAM 论文原版高精度模型；严禁商用，确认协议后由用户自行下载 |
 | **闭环检索（VPR）** | `DINOv2-GeM` / `serizba/salad` | 内置 / `GPL-3.0` | 是（GPL v3） | 内置 / 可选 | `0 MB` / 可选 | 默认零额外开销均值中心化 `DINOv2-GeM`，可选挂载 GPL-3.0 `SALAD` |

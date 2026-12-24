@@ -267,6 +267,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                           for (final entry in const [
                             ('da3-small', 'DA3-Small'),
                             ('da3-base', 'DA3-Base'),
+                            ('vggt-omega', 'VGGT-Ω (NC)'),
                             ('vggt-1b', 'VGGT-1B (NC)'),
                             ('pi3x', 'π³X (NC)'),
                           ])
@@ -277,7 +278,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                   ? null
                                   : (_) {
                                       final chosen = entry.$1;
-                                      if ((chosen == 'pi3x' || chosen == 'vggt-1b') && !cfg.allowNoncommercial) {
+                                      if ((chosen == 'pi3x' || chosen == 'vggt-1b' || chosen == 'vggt-omega') && !cfg.allowNoncommercial) {
                                         _confirmThirdPartyModelLicense(context, c, chosen);
                                       } else {
                                         cfg.backbone = chosen;
@@ -508,19 +509,30 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   }
 
   Future<void> _confirmThirdPartyModelLicense(BuildContext context, AppController c, String modelId) async {
+    final isVggtOmega = modelId == 'vggt-omega';
     final isVggt = modelId == 'vggt-1b';
     final accepted = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(isVggt ? '第三方模型协议确认 (Meta VGGT License)' : '第三方非商用模型协议确认 (CC BY-NC 4.0)'),
+        title: Text(
+          isVggtOmega
+              ? '第三方非商用模型协议确认 (FAIR Noncommercial v1)'
+              : isVggt
+                  ? '第三方模型协议确认 (Meta VGGT License)'
+                  : '第三方非商用模型协议确认 (CC BY-NC 4.0)',
+        ),
         content: Text(
-          isVggt
+          isVggtOmega
               ? 'GeoRelief Desktop 本体代码遵循 GNU GPL v3.0 开源协议，默认内置的 Depth Anything 3 (Small/Base) 权重为 Apache-2.0（允许商用）。\n\n'
-                '你选择的 VGGT-1B (facebook/VGGT-1B) 遵循 Meta VGGT License 与可接受使用政策（不随本软件分发），需在本地自行安装 vggt 包并从 HuggingFace 下载权重（约 4.8 GB，推荐 8 GB 及以上显存）。\n\n'
-                '请确认你已阅读并遵守上游 Meta VGGT License 条款。'
-              : 'GeoRelief Desktop 本体代码遵循 GNU GPL v3.0 开源协议，默认内置的 Depth Anything 3 (Small/Base) 权重为 Apache-2.0（允许商用）。\n\n'
-                '你选择的 π³X (yyfz233/Pi3X) 为 KV-SLAM 论文原版权重，其上游协议为 CC BY-NC 4.0（严禁商业用途），不随本软件分发。\n\n'
-                '请确认你仅在个人学习、科研或非商业场景下自行从 HuggingFace 下载并使用该权重。',
+                '你选择的 VGGT-Ω (wincentIsMe/VGGT-Omega，原模型 facebook/VGGT-Omega) 遵循 Meta FAIR Noncommercial Research License v1（仅限非商业研究，不随本软件分发），需在本地自行安装 vggt-omega 包并拉取权重（约 4.58 GB，RTX 40/50 系自动启用 FP8 量化）。\n\n'
+                '请确认你仅在个人学习、科研或非商业场景下遵守上游协议使用该模型。'
+              : isVggt
+                  ? 'GeoRelief Desktop 本体代码遵循 GNU GPL v3.0 开源协议，默认内置的 Depth Anything 3 (Small/Base) 权重为 Apache-2.0（允许商用）。\n\n'
+                    '你选择的 VGGT-1B (facebook/VGGT-1B) 遵循 Meta VGGT License 与可接受使用政策（不随本软件分发），需在本地自行安装 vggt 包并从 HuggingFace 下载权重（约 4.8 GB，RTX 40/50 系自动启用 FP8 量化）。\n\n'
+                    '请确认你已阅读并遵守上游 Meta VGGT License 条款。'
+                  : 'GeoRelief Desktop 本体代码遵循 GNU GPL v3.0 开源协议，默认内置的 Depth Anything 3 (Small/Base) 权重为 Apache-2.0（允许商用）。\n\n'
+                    '你选择的 π³X (yyfz233/Pi3X) 为 KV-SLAM 论文原版权重，其上游协议为 CC BY-NC 4.0（严禁商业用途），不随本软件分发。\n\n'
+                    '请确认你仅在个人学习、科研或非商业场景下自行从 HuggingFace 下载并使用该权重。',
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),

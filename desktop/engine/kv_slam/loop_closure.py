@@ -100,6 +100,12 @@ class LoopClosureDetector:
         if not self.cfg.enable_loop_closure:
             return None
 
+        # Heavy 1B+ models: check loop closure every 2nd keyframe (adjacent KFs overlap >75%)
+        # so repetitive indoor corridors/staircases don't cut FPS in half with redundant infer_pair calls.
+        is_heavy_1b = self.cfg.backbone in ("vggt-omega", "vggt-1b", "pi3x")
+        if is_heavy_1b and (cur_kf_id % 2 == 1):
+            return None
+
         use_salad = self._salad_model is not None
         min_gap = self.cfg.k if use_salad else max(self.cfg.k * 2, 32)
 
@@ -146,7 +152,15 @@ class LoopClosureDetector:
             return None
 
         candidates.sort(key=lambda x: x[0])
-        top_cands = candidates[: self.cfg.loop_top_k]
+        # Temporal NMS within k keyframes so we never waste infer_pair on adjacent duplicate KFs
+        nms_radius = max(self.cfg.k, 6)
+        max_cands = 1 if is_heavy_1b else self.cfg.loop_top_k
+        top_cands: List[Tuple[float, int]] = []
+        for d_val, kid in candidates:
+            if all(abs(kid - sel_id) >= nms_radius for _, sel_id in top_cands):
+                top_cands.append((d_val, kid))
+                if len(top_cands) >= max_cands:
+                    break
 
         for _dist, cand_id in top_cands:
             img_i = kf_images[cand_id].unsqueeze(0)
@@ -162,6 +176,7 @@ class LoopClosureDetector:
             conf_i_new = pair_res.confidences[0]
             pts_j_new = pair_res.pointmaps[1]
             conf_j_new = pair_res.confidences[1]
+            del pair_res
 
             T_ji_t = torch.from_numpy(Z_ji).to(device=self.device, dtype=torch.float32)
             T_ij_t = torch.from_numpy(Z_ij).to(device=self.device, dtype=torch.float32)

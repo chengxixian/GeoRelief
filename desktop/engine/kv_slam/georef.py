@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from .geometry import ransac_umeyama_sim3, sim3_to_sRt
+from .geometry import ransac_umeyama_sim3, sim3_to_sRt, so3_exp, so3_log
 
 
 # Exact WGS84 local ENU projection matching GeoRelief Android GeoProjection.kt
@@ -50,6 +50,7 @@ class TelemetryRecord:
     azimuth_deg: float
     pitch_deg: float
     roll_deg: float
+    orientation_valid: bool = True
 
 
 @dataclass
@@ -117,6 +118,7 @@ def _parse_telemetry_jsonl(path: Path) -> List[TelemetryRecord]:
                         azimuth_deg=float(obj.get("azimuth_deg", 0.0)),
                         pitch_deg=float(obj.get("pitch_deg", 0.0)),
                         roll_deg=float(obj.get("roll_deg", 0.0)),
+                        orientation_valid=bool(obj.get("orientation_valid", True)),
                     )
                 )
             except Exception:
@@ -263,8 +265,17 @@ def inspect_and_load_input(
     # Case 2: Standalone video file
     if p.is_file() and p.suffix.lower() in (".mp4", ".mov", ".mkv", ".avi", ".webm"):
         w, h, fps, n_fr = _probe_video(p)
-        # Also detect sibling telemetry.jsonl & camera_intrinsics.json if opened directly from a slam/ folder
-        telemetry = _parse_telemetry_jsonl(p.parent / "telemetry.jsonl")
+        # Also detect sibling telemetry.jsonl, <stem>.telemetry.jsonl, or <stem>.jsonl
+        telemetry: List[TelemetryRecord] = []
+        for t_cand in (
+            p.parent / f"{p.stem}.telemetry.jsonl",
+            p.parent / f"{p.stem}.jsonl",
+            p.parent / "telemetry.jsonl",
+        ):
+            if t_cand.is_file():
+                telemetry = _parse_telemetry_jsonl(t_cand)
+                if telemetry:
+                    break
         intr_path = p.parent / "camera_intrinsics.json"
         intr = json.loads(intr_path.read_text(encoding="utf-8")) if intr_path.is_file() else None
         return SurveyInputInfo(
@@ -420,3 +431,142 @@ def align_slam_to_georelief_enu(
         origin_lon=origin_lon,
         message=f"已配准至 GeoRelief ENU/WGS84 (内点 {int(inliers.sum())}/{len(src_pts)}, RMSE={rmse:.2f}m, 尺度={s:.3f}m/u)",
     )
+
+
+
+def attitude_to_enu_rot(azimuth_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
+    """Convert GeoRelief Android (azimuth, pitch, roll) to OpenCV camera-to-ENU 3x3 rotation.
+
+    Exact geometric inverse of Android `OrientationMath.computeCameraAttitude`:
+      +Z_cam = back-camera optical axis in ENU [E, N, U]
+      +X_cam = horizon right rotated by rollDeg around +Z_cam
+      +Y_cam = +Z_cam x +X_cam (OpenCV image-down axis)
+    """
+    az = math.radians(azimuth_deg)
+    pt = math.radians(max(-89.0, min(89.0, pitch_deg)))
+    rl = math.radians(roll_deg)
+
+    cp, sp = math.cos(pt), math.sin(pt)
+    sa, ca = math.sin(az), math.cos(az)
+    cr, sr = math.cos(rl), math.sin(rl)
+
+    z_enu = np.array([cp * sa, cp * ca, sp], dtype=np.float64)
+    h_right = np.array([ca, -sa, 0.0], dtype=np.float64)
+    h_up = np.array([-sa * sp, -ca * sp, cp], dtype=np.float64)
+
+    x_enu = cr * h_right + sr * h_up
+    x_enu /= max(float(np.linalg.norm(x_enu)), 1e-9)
+    y_enu = np.cross(z_enu, x_enu)
+    y_enu /= max(float(np.linalg.norm(y_enu)), 1e-9)
+
+    return np.stack([x_enu, y_enu, z_enu], axis=1)
+
+
+class ImuAttitudeModel:
+    """15 Hz GeoRelief IMU orientation (azimuth/pitch/roll + gravity) interpolator & SLAM calibrator."""
+
+    def __init__(self, telemetry: List[TelemetryRecord]) -> None:
+        valid = [r for r in telemetry if r.orientation_valid]
+        self._times = np.array([r.t_rel_ms for r in valid], dtype=np.float64)
+        self._rots = [attitude_to_enu_rot(r.azimuth_deg, r.pitch_deg, r.roll_deg) for r in valid]
+        self._stationary = np.array([r.is_stationary for r in valid], dtype=bool)
+        self.calibrated: bool = False
+        self.R_world_enu: np.ndarray = np.eye(3, dtype=np.float64)
+        self.R_mount: np.ndarray = np.eye(3, dtype=np.float64)
+        self.g_world: np.ndarray = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+        self.init_error_deg: float = 999.0
+
+    @property
+    def has_data(self) -> bool:
+        return len(self._times) >= 5
+
+    def query_enu_rot(self, t_ms: float) -> Optional[np.ndarray]:
+        if len(self._times) == 0:
+            return None
+        idx = int(np.searchsorted(self._times, t_ms))
+        if idx <= 0:
+            if abs(self._times[0] - t_ms) > 500.0:
+                return None
+            return self._rots[0].copy()
+        if idx >= len(self._times):
+            if abs(self._times[-1] - t_ms) > 500.0:
+                return None
+            return self._rots[-1].copy()
+        t0, t1 = float(self._times[idx - 1]), float(self._times[idx])
+        if (t1 - t0) > 1000.0:
+            return None
+        alpha = (t_ms - t0) / max(t1 - t0, 1e-6)
+        R0, R1 = self._rots[idx - 1], self._rots[idx]
+        return R0 @ so3_exp(alpha * so3_log(R0.T @ R1))
+
+    def is_stationary(self, t_ms: float) -> bool:
+        if len(self._times) == 0:
+            return False
+        idx = int(np.clip(np.searchsorted(self._times, t_ms), 0, len(self._times) - 1))
+        return bool(self._stationary[idx])
+
+    def calibrate(self, kf_times_ms: List[float], kf_world_rots: List[np.ndarray]) -> bool:
+        """Self-calibrate (R_world_enu, R_mount) across 4 candidate 90-deg video rotations."""
+        if not self.has_data or len(kf_times_ms) < 2:
+            return False
+        pairs: List[Tuple[np.ndarray, np.ndarray]] = []
+        for t_ms, R_w in zip(kf_times_ms, kf_world_rots):
+            R_e = self.query_enu_rot(t_ms)
+            if R_e is not None:
+                pairs.append((R_e, R_w))
+        if len(pairs) < 2:
+            return False
+
+        # Test all 4 in-plane 90-deg mounts (handles portrait/landscape Android video rotation seamlessly)
+        best_err = float("inf")
+        best_Rw = np.eye(3, dtype=np.float64)
+        best_Rm = np.eye(3, dtype=np.float64)
+        for deg in (0.0, 90.0, 180.0, 270.0):
+            ang = math.radians(deg)
+            c, s = math.cos(ang), math.sin(ang)
+            R_m = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            M = np.zeros((3, 3), dtype=np.float64)
+            for R_e, R_w in pairs:
+                M += R_w @ (R_e @ R_m).T
+            U, _, Vt = np.linalg.svd(M)
+            R_we = U @ Vt
+            if np.linalg.det(R_we) < 0:
+                U[:, -1] *= -1.0
+                R_we = U @ Vt
+            errs = [
+                math.degrees(float(np.linalg.norm(so3_log((R_we @ R_e @ R_m).T @ R_w))))
+                for R_e, R_w in pairs
+            ]
+            med_err = float(np.median(errs))
+            if med_err < best_err:
+                best_err = med_err
+                best_Rw = R_we
+                best_Rm = R_m
+
+        if best_err > 22.0:
+            return False
+        self.R_world_enu = best_Rw
+        self.R_mount = best_Rm
+        g_w = best_Rw @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        self.g_world = g_w / max(float(np.linalg.norm(g_w)), 1e-9)
+        self.init_error_deg = best_err
+        self.calibrated = True
+        return True
+
+    def query_world_rot(self, t_ms: float) -> Optional[np.ndarray]:
+        if not self.calibrated:
+            return None
+        R_e = self.query_enu_rot(t_ms)
+        if R_e is None:
+            return None
+        return self.R_world_enu @ R_e @ self.R_mount
+
+    def query_cam_gravity(self, t_ms: float) -> Optional[np.ndarray]:
+        """Exact Earth-Up unit vector in camera frame from accelerometer/gyro (compass-free!)."""
+        if not self.calibrated:
+            return None
+        R_e = self.query_enu_rot(t_ms)
+        if R_e is None:
+            return None
+        u_cam = (R_e @ self.R_mount).T @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        return u_cam / max(float(np.linalg.norm(u_cam)), 1e-9)

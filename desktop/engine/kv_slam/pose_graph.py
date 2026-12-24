@@ -11,7 +11,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 
-from .geometry import sim3_exp, sim3_inv, sim3_log, sim3_scale_matrix
+from .geometry import sim3_exp, sim3_inv, sim3_log, sim3_scale_matrix, so3_log
 
 
 @dataclass
@@ -101,8 +101,37 @@ class Sim3PoseGraph:
         self.log_betas: Dict[int, float] = {}
         self.edges: List[Sim3FactorEdge] = []
         self._edge_pairs: set[Tuple[int, int]] = set()
+        self.gravity_priors: Dict[int, Tuple[np.ndarray, np.ndarray, float]] = {}
+        self.orientation_priors: Dict[int, Tuple[np.ndarray, float]] = {}
         self._next_inf_id: int = 0
         self.pending_updates: int = 0
+
+    def add_orientation_prior(
+        self,
+        kf_id: int,
+        R_target_world: np.ndarray,
+        weight: float = 0.30,
+    ) -> None:
+        """Soft 3-DoF SO(3) attitude prior (from IMU azimuth/pitch/roll) guarding against glass/mirror flips."""
+        R = np.asarray(R_target_world, dtype=np.float64)
+        if R.shape == (3, 3) and np.all(np.isfinite(R)):
+            self.orientation_priors[kf_id] = (R.copy(), float(weight))
+            self.pending_updates += 1
+
+    def add_gravity_prior(
+        self,
+        kf_id: int,
+        u_cam: np.ndarray,
+        g_world: np.ndarray,
+        weight: float = 0.65,
+    ) -> None:
+        """Constrain keyframe tilt (pitch/roll) so R_k @ u_cam aligns with g_world (leaves yaw/scale/xyz free)."""
+        u = np.asarray(u_cam, dtype=np.float64)
+        g = np.asarray(g_world, dtype=np.float64)
+        un, gn = float(np.linalg.norm(u)), float(np.linalg.norm(g))
+        if un > 1e-6 and gn > 1e-6:
+            self.gravity_priors[kf_id] = (u / un, g / gn, float(weight))
+            self.pending_updates += 1
 
     def allocate_inference_id(self) -> int:
         wid = self._next_inf_id
@@ -300,6 +329,54 @@ class Sim3PoseGraph:
                     cols_l.extend([ci_g.ravel(), cj_g.ravel(), rij_c.ravel(), rij_r.ravel(), np.full(7, cw), np.arange(ci, ci + 7), np.full(7, cw), np.arange(cj, cj + 7), np.array([cw])])
                     vals_l.extend([Hii.ravel(), Hjj.ravel(), Hij.ravel(), Hij.T.ravel(), Hiw, Hiw, Hjw, Hjw, np.array([Hww])])
 
+            # Optional 2-DoF horizontal-plane gravity tilt priors (prevents staircase multi-floor roll/pitch drift)
+            for idx_g, kid in enumerate(kf_ids):
+                if idx_g == 0 or kid not in self.gravity_priors:
+                    continue
+                u_cam, g_world, w_g = self.gravity_priors[kid]
+                A_k = self.poses[kid][:3, :3]
+                s_k = math.sqrt(max(float(np.sum(A_k * A_k)) / 3.0, 1e-18))
+                R_k = A_k / s_k
+                r_g = R_k @ u_cam - g_world
+                rn_g = float(np.linalg.norm(r_g))
+                # Huber delta = 0.12 (~7 deg) so true slopes/outliers cannot yank the graph
+                w_eff_g = w_g * (1.0 if rn_g <= 0.12 else 0.12 / max(rn_g, 1e-12))
+                total_cost += 0.5 * w_eff_g * (rn_g * rn_g)
+
+                # Right-perturbation Jacobian of R_k @ exp([dw]_x) @ u_cam = -R_k @ [u_cam]_x @ dw (only dims 3..5!)
+                ux, uy, uz = float(u_cam[0]), float(u_cam[1]), float(u_cam[2])
+                u_hat = np.array([[0.0, -uz, uy], [uz, 0.0, -ux], [-uy, ux, 0.0]], dtype=np.float64)
+                J_rot = -(R_k @ u_hat)  # (3, 3)
+                ci_r = 7 * idx_g + 3
+                b[ci_r : ci_r + 3] -= w_eff_g * (J_rot.T @ r_g)
+                H_rr = w_eff_g * (J_rot.T @ J_rot)
+                if use_dense:
+                    H_dense[ci_r : ci_r + 3, ci_r : ci_r + 3] += H_rr
+                else:
+                    rr, cc = np.meshgrid(np.arange(ci_r, ci_r + 3), np.arange(ci_r, ci_r + 3), indexing="ij")
+                    rows_l.append(rr.ravel()); cols_l.append(cc.ravel()); vals_l.append(H_rr.ravel())
+
+            # Optional soft 3-DoF IMU orientation priors (prevents glass/reflection yaw/direction flips)
+            for idx_o, kid in enumerate(kf_ids):
+                if idx_o == 0 or kid not in self.orientation_priors:
+                    continue
+                R_tgt, w_o = self.orientation_priors[kid]
+                A_k = self.poses[kid][:3, :3]
+                s_k = math.sqrt(max(float(np.sum(A_k * A_k)) / 3.0, 1e-18))
+                R_k = A_k / s_k
+                r_o = so3_log(R_tgt.T @ R_k)
+                rn_o = float(np.linalg.norm(r_o))
+                # Huber delta = 0.20 rad (~11.5 deg) so indoor compass bias cannot fight sharp visual constraints
+                w_eff_o = w_o * (1.0 if rn_o <= 0.20 else 0.20 / max(rn_o, 1e-12))
+                total_cost += 0.5 * w_eff_o * (rn_o * rn_o)
+                ci_r = 7 * idx_o + 3
+                b[ci_r : ci_r + 3] -= w_eff_o * r_o
+                if use_dense:
+                    H_dense[ci_r : ci_r + 3, ci_r : ci_r + 3] += w_eff_o * np.eye(3, dtype=np.float64)
+                else:
+                    idx3 = np.arange(ci_r, ci_r + 3)
+                    rows_l.append(idx3); cols_l.append(idx3); vals_l.append(np.full(3, w_eff_o))
+
             try:
                 if use_dense:
                     diag = np.maximum(np.diag(H_dense), 1e-6)
@@ -341,6 +418,24 @@ class Sim3PoseGraph:
                 r = self._edge_residual_fast(Z_inv, g_wi, g_wj, new_invs[ei], new_poses[ej], new_betas[wid])
                 rn = float(np.linalg.norm(r))
                 trial_cost += 0.5 * w_edge * self._huber_weight(rn) * (rn * rn)
+            for idx_g, kid in enumerate(kf_ids):
+                if idx_g == 0 or kid not in self.gravity_priors:
+                    continue
+                u_cam, g_world, w_g = self.gravity_priors[kid]
+                A_k = new_poses[kid][:3, :3]
+                s_k = math.sqrt(max(float(np.sum(A_k * A_k)) / 3.0, 1e-18))
+                rn_g = float(np.linalg.norm((A_k / s_k) @ u_cam - g_world))
+                w_eff_g = w_g * (1.0 if rn_g <= 0.12 else 0.12 / max(rn_g, 1e-12))
+                trial_cost += 0.5 * w_eff_g * (rn_g * rn_g)
+            for idx_o, kid in enumerate(kf_ids):
+                if idx_o == 0 or kid not in self.orientation_priors:
+                    continue
+                R_tgt, w_o = self.orientation_priors[kid]
+                A_k = new_poses[kid][:3, :3]
+                s_k = math.sqrt(max(float(np.sum(A_k * A_k)) / 3.0, 1e-18))
+                rn_o = float(np.linalg.norm(so3_log(R_tgt.T @ (A_k / s_k))))
+                w_eff_o = w_o * (1.0 if rn_o <= 0.20 else 0.20 / max(rn_o, 1e-12))
+                trial_cost += 0.5 * w_eff_o * (rn_o * rn_o)
 
             if trial_cost < total_cost:
                 for kid, pose in new_poses.items():
