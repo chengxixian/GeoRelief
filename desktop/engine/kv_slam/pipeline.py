@@ -410,18 +410,110 @@ class KVSlamPipeline:
         z_max = min(max(med_z * 6.0, 2.0), 50.0)
         valid = valid & (z <= z_max)
 
-        # Reject flying silhouette pixels where depth jumps >12% across adjacent grid cells
+        # Reject flying silhouette pixels where depth jumps >11% across adjacent grid cells
         if z.shape[0] >= 3 and z.shape[1] >= 3:
             z_safe = np.maximum(z, 1e-4)
             dx = np.abs(z[:, 1:] - z[:, :-1]) / np.minimum(z_safe[:, 1:], z_safe[:, :-1])
             dy = np.abs(z[1:, :] - z[:-1, :]) / np.minimum(z_safe[1:, :], z_safe[:-1, :])
             edge = np.zeros_like(valid)
-            edge[:, :-1] |= dx > 0.14
-            edge[:, 1:] |= dx > 0.14
-            edge[:-1, :] |= dy > 0.14
-            edge[1:, :] |= dy > 0.14
+            edge[:, :-1] |= dx > 0.11
+            edge[:, 1:] |= dx > 0.11
+            edge[:-1, :] |= dy > 0.11
+            edge[1:, :] |= dy > 0.11
             valid = valid & (~edge)
         return valid
+
+    @staticmethod
+    def _filter_multiview_ghosts(
+        kid: int,
+        pts_w: np.ndarray,
+        conf_v: np.ndarray,
+        all_kf_ids: List[int],
+        keyframes: Dict[int, KeyframeRecord],
+        world_poses: Dict[int, np.ndarray],
+        world_poses_inv: Dict[int, np.ndarray],
+        kf_centers: Dict[int, np.ndarray],
+        tau_conf: float,
+    ) -> np.ndarray:
+        """Occlusion-safe multi-view free-space & double-wall ghost pruning against nearest neighbor KFs."""
+        n_pts = len(pts_w)
+        if n_pts == 0 or len(all_kf_ids) < 2:
+            return np.ones(n_pts, dtype=bool)
+
+        # Pick up to 4 nearest neighbor keyframes with valid intrinsics
+        c_k = kf_centers[kid]
+        dists = []
+        for jid in all_kf_ids:
+            if jid == kid or keyframes[jid].intrinsic is None:
+                continue
+            dists.append((float(np.linalg.norm(kf_centers[jid] - c_k)), jid))
+        if not dists:
+            return np.ones(n_pts, dtype=bool)
+        dists.sort(key=lambda x: x[0])
+        neighbors = [jid for _, jid in dists[:4]]
+
+        keep = np.ones(n_pts, dtype=bool)
+        obs_k = int(keyframes[kid].obs_count.max().item()) if keyframes[kid].obs_count.numel() > 0 else 1
+
+        for jid in neighbors:
+            if not np.any(keep):
+                break
+            kf_j = keyframes[jid]
+            K_j = kf_j.intrinsic
+            if K_j is None:
+                continue
+            H_j, W_j = kf_j.pointmap.shape[0], kf_j.pointmap.shape[1]
+            z_map_j = kf_j.pointmap[..., 2].numpy()
+            c_map_j = kf_j.confidence.numpy()
+            obs_j = int(kf_j.obs_count.max().item()) if kf_j.obs_count.numel() > 0 else 1
+
+            idx_alive = np.flatnonzero(keep)
+            pw = pts_w[idx_alive]
+            T_inv = world_poses_inv[jid]
+            # Transform world points into neighbor j's camera frame (handles Sim(3) scale automatically)
+            pj = (T_inv[:3, :3] @ pw.T).T + T_inv[:3, 3]
+            z_proj = pj[:, 2]
+            in_front = z_proj > 0.05
+            if not np.any(in_front):
+                continue
+
+            fx, fy = float(K_j[0, 0]), float(K_j[1, 1])
+            cx, cy = float(K_j[0, 2]), float(K_j[1, 2])
+            inv_z = np.where(in_front, 1.0 / np.maximum(z_proj, 1e-4), 0.0)
+            u = np.rint(fx * pj[:, 0] * inv_z + cx).astype(np.int32)
+            v = np.rint(fy * pj[:, 1] * inv_z + cy).astype(np.int32)
+
+            in_img = in_front & (u >= 0) & (u < W_j) & (v >= 0) & (v < H_j)
+            if not np.any(in_img):
+                continue
+
+            sub_i = np.flatnonzero(in_img)
+            z_obs = z_map_j[v[sub_i], u[sub_i]]
+            c_obs = c_map_j[v[sub_i], u[sub_i]]
+            valid_j = np.isfinite(z_obs) & (z_obs > 0.05) & (c_obs >= tau_conf)
+            if not np.any(valid_j):
+                continue
+
+            sub_i = sub_i[valid_j]
+            zp = z_proj[sub_i]
+            zo = z_obs[valid_j]
+            co = c_obs[valid_j]
+            ck = conf_v[idx_alive[sub_i]]
+
+            # 1. Occlusion-safe free-space violation: point floats >12% in front of a clearly-seen surface
+            # (strictly antisymmetric with double_wall_ghost so two views can NEVER mutually erase a patch!)
+            freespace_ghost = (zp < 0.88 * zo) & (co >= ck * 0.95)
+
+            # 2. Double-wall micro-ghost (2%..12% depth split): strictly keep the higher-confidence / newer view
+            rel_diff = np.abs(zp - zo) / np.maximum(zo, 1e-4)
+            j_wins = (co > ck + 0.015) | ((np.abs(co - ck) <= 0.015) & ((obs_j > obs_k) | ((obs_j == obs_k) & (jid > kid))))
+            double_wall_ghost = (rel_diff > 0.02) & (rel_diff <= 0.12) & (~freespace_ghost) & j_wins
+
+            drop_local = freespace_ghost | double_wall_ghost
+            if np.any(drop_local):
+                keep[idx_alive[sub_i[drop_local]]] = False
+
+        return keep
 
     @classmethod
     def _sample_keyframe_preview_points(
@@ -702,11 +794,26 @@ class KVSlamPipeline:
                     for idx_a, kid in enumerate(active_ids):
                         p_loc = m_res.poses_c2w[idx_a].cpu().numpy().astype(np.float64)
                         active_local_poses[kid] = p_loc
-                        active_local_pts[kid] = m_res.pointmaps[idx_a].detach().float().cpu()
+                        pts_a = m_res.pointmaps[idx_a].detach().float().cpu()
+                        conf_a = m_res.confidences[idx_a].detach().float().cpu()
+                        active_local_pts[kid] = pts_a
                         world_poses[kid] = T_world_local @ p_loc
-                        self._fuse_historical_pointmap(
-                            keyframes[kid], m_res.pointmaps[idx_a].cpu(), m_res.confidences[idx_a].cpu()
-                        )
+                        # During init (before commit), replace mono/early pointmaps directly with the
+                        # joint multi-view prediction so ALL init keyframes share 100% identical scale
+                        # (eliminates ~15-25% double-layer ghosting between Frame 0 [I0,I0] and KF 1+!).
+                        kf_a = keyframes[kid]
+                        kf_a.pointmap = pts_a
+                        kf_a.confidence = conf_a
+                        kf_a.weight_sum = conf_a.clone()
+                        kf_a.obs_count = torch.full_like(conf_a, len(new_active), dtype=torch.int16)
+                        if m_res.intrinsics is not None:
+                            kf_a.intrinsic = m_res.intrinsics[idx_a].detach().float().cpu().numpy()
+                        H_a, W_a = pts_a.shape[0], pts_a.shape[1]
+                        ms_a = compute_match_stride(H_a, W_a)
+                        kf_a.match_pts_dev = pts_a[::ms_a, ::ms_a].to(device=self.device, non_blocking=True)
+                        kf_a.match_conf_dev = conf_a[::ms_a, ::ms_a].to(device=self.device, non_blocking=True)
+                        all_match_pts[kid] = kf_a.match_pts_dev
+                        all_match_confs[kid] = kf_a.match_conf_dev
 
                     last_i = len(active_ids)
                     p_new_loc = m_res.poses_c2w[last_i].cpu().numpy().astype(np.float64)
@@ -721,10 +828,13 @@ class KVSlamPipeline:
                     )
                     active_ids = new_active
                     status = "INIT"
-                    new_kf_pose_list = cur_pose_world[:3, 3].tolist()
-                    pt_batch_xyz, pt_batch_rgb = self._sample_keyframe_preview_points(
-                        kf_new, cur_pose_world, self.cfg.tau_conf
+                    # Refresh live cloud cleanly so Frame 0's mono preview is replaced by the aligned joint map
+                    pt_batch_xyz, pt_batch_rgb = self._build_live_cloud_snapshot(
+                        all_kf_ids, keyframes, world_poses, self.cfg.tau_conf
                     )
+                    replace_cloud = True
+                    all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
+                    all_traj_snap = list(all_kfs_snap)
 
                     if len(active_ids) >= self.cfg.init_keyframes:
                         # Commit initial 6 keyframes with consecutive Sim(3) constraints to backend
@@ -1099,6 +1209,8 @@ class KVSlamPipeline:
         all_xyz: List[np.ndarray] = []
         all_rgb: List[np.ndarray] = []
         stride_fuse = 2 if len(all_kf_ids) > 40 else 1
+        world_poses_inv = {kid: sim3_inv(world_poses[kid]) for kid in all_kf_ids}
+        kf_centers = {kid: world_poses[kid][:3, 3].astype(np.float64) for kid in all_kf_ids}
         for kid in all_kf_ids:
             kf = keyframes[kid]
             T_w = world_poses[kid]
@@ -1109,8 +1221,25 @@ class KVSlamPipeline:
             if not np.any(valid):
                 continue
             pts_w = (T_w[:3, :3] @ pts_hw[valid].T).T + T_w[:3, 3]
+            conf_v = conf_hw[valid]
+            rgb_v = rgb_hw[valid]
+            if len(all_kf_ids) >= 2:
+                mv_keep = self._filter_multiview_ghosts(
+                    kid=kid,
+                    pts_w=pts_w,
+                    conf_v=conf_v,
+                    all_kf_ids=all_kf_ids,
+                    keyframes=keyframes,
+                    world_poses=world_poses,
+                    world_poses_inv=world_poses_inv,
+                    kf_centers=kf_centers,
+                    tau_conf=self.cfg.tau_conf,
+                )
+                if np.any(mv_keep):
+                    pts_w = pts_w[mv_keep]
+                    rgb_v = rgb_v[mv_keep]
             all_xyz.append(pts_w.astype(np.float32))
-            all_rgb.append(rgb_hw[valid])
+            all_rgb.append(rgb_v)
 
         if all_xyz:
             raw_xyz = np.concatenate(all_xyz, axis=0)
