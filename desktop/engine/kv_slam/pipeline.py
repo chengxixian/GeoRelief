@@ -22,6 +22,7 @@ from .geometry import (
     compute_match_stride,
     is_nearly_collinear,
     sim3_inv,
+    sim3_to_sRt,
     umeyama_sim3,
     weighted_median,
 )
@@ -70,6 +71,9 @@ class PipelineProgress:
     keyframe_pose: Optional[List[float]] = None   # [x, y, z] when a new keyframe is committed
     point_batch_xyz: Optional[List[float]] = None # flattened [x,y,z,...] for incremental 3D view
     point_batch_rgb: Optional[List[int]] = None   # flattened [r,g,b,...]
+    replace_cloud: bool = False                   # True after global PGO so UI refreshes all poses/points cleanly
+    all_keyframes: Optional[List[List[float]]] = None
+    all_trajectory: Optional[List[List[float]]] = None
 
 
 @dataclass
@@ -222,8 +226,11 @@ class KVSlamPipeline:
         keyframes: Dict[int, KeyframeRecord],
     ) -> np.ndarray:
         """
-        Sec. 3.2: Estimate local-to-world Sim(3) via Umeyama on active keyframe camera centers.
-        Falls back to same-pixel 3D pointmap correspondences when centers are nearly collinear.
+        Robust Sim(3) local-to-world alignment using 3D scene pointmap correspondences across
+        active support views with 2-iteration Huber IRLS + depth-scale consistency guard.
+
+        Using 3D scene pointmaps instead of bare camera centers prevents catastrophic roll/scale
+        drift during straight-line walking, slow pans, or pure in-place rotations.
         """
         if not active_ids:
             return np.eye(4, dtype=np.float64)
@@ -231,32 +238,44 @@ class KVSlamPipeline:
             kid = active_ids[0]
             return world_poses[kid] @ sim3_inv(local_poses[kid])
 
-        src_centers = np.stack([local_poses[k][:3, 3] for k in active_ids], axis=0)
-        dst_centers = np.stack([world_poses[k][:3, 3] for k in active_ids], axis=0)
-
-        if not is_nearly_collinear(src_centers, ratio_thresh=0.02):
-            return umeyama_sim3(src_centers, dst_centers, with_scale=True)
-
-        # Collinear fallback: same-pixel 3D pointmap correspondences in local vs world frames
         src_3d: List[np.ndarray] = []
         dst_3d: List[np.ndarray] = []
         w_3d: List[np.ndarray] = []
+        expected_scales: List[float] = []
+
         for kid in active_ids:
             kf = keyframes[kid]
-            p_loc = local_pointmaps[kid][::6, ::6].reshape(-1, 3).cpu().numpy().astype(np.float64)
-            p_sto = kf.pointmap[::6, ::6].reshape(-1, 3).cpu().numpy().astype(np.float64)
-            conf = kf.confidence[::6, ::6].reshape(-1).cpu().numpy().astype(np.float64)
+            H_k, W_k = kf.pointmap.shape[0], kf.pointmap.shape[1]
+            step = max(4, int(round(math.sqrt(max(float(H_k * W_k), 1.0) / 220.0))))
+            p_loc = local_pointmaps[kid][::step, ::step].reshape(-1, 3).cpu().numpy().astype(np.float64)
+            p_sto = kf.pointmap[::step, ::step].reshape(-1, 3).cpu().numpy().astype(np.float64)
+            conf = kf.confidence[::step, ::step].reshape(-1).cpu().numpy().astype(np.float64)
+
+            z_loc = p_loc[:, 2]
+            z_sto = p_sto[:, 2]
             valid = (
                 np.isfinite(p_loc).all(axis=1)
                 & np.isfinite(p_sto).all(axis=1)
-                & (p_loc[:, 2] > 1e-3)
-                & (p_sto[:, 2] > 1e-3)
+                & (z_loc > 1e-3)
+                & (z_sto > 1e-3)
                 & (conf >= self.cfg.tau_conf)
             )
-            if not np.any(valid):
+            if int(valid.sum()) < 8:
                 continue
+
+            # Reject far sky/background outliers (> 4x median depth) before Sim(3) fit
+            med_z = float(np.median(z_sto[valid]))
+            valid = valid & (z_sto <= med_z * 4.0) & (z_loc <= float(np.median(z_loc[valid])) * 4.0)
+            if int(valid.sum()) < 8:
+                continue
+
             T_loc = local_poses[kid]
             T_w = world_poses[kid]
+            s_w, _, _ = sim3_to_sRt(T_w)
+            s_loc, _, _ = sim3_to_sRt(T_loc)
+            z_ratio = float(np.median(z_sto[valid] / z_loc[valid]))
+            expected_scales.append(float(np.clip((s_w / max(s_loc, 1e-6)) * z_ratio, 1e-3, 1e3)))
+
             p_loc_g = (T_loc[:3, :3] @ p_loc[valid].T).T + T_loc[:3, 3]
             p_sto_w = (T_w[:3, :3] @ p_sto[valid].T).T + T_w[:3, 3]
             src_3d.append(p_loc_g)
@@ -267,9 +286,28 @@ class KVSlamPipeline:
             X = np.concatenate(src_3d, axis=0)
             Y = np.concatenate(dst_3d, axis=0)
             W = np.concatenate(w_3d, axis=0)
-            if len(X) >= 6:
-                return umeyama_sim3(X, Y, weights=W, with_scale=True)
+            if len(X) >= 12:
+                # 2-iteration Huber IRLS Umeyama to reject moving objects & depth-edge outliers
+                T_est = umeyama_sim3(X, Y, weights=W, with_scale=True)
+                for _ in range(2):
+                    X_proj = (T_est[:3, :3] @ X.T).T + T_est[:3, 3]
+                    res = np.linalg.norm(X_proj - Y, axis=1)
+                    med_res = max(float(np.median(res)), 1e-3)
+                    huber_w = np.where(res <= 2.0 * med_res, 1.0, (2.0 * med_res) / np.maximum(res, 1e-6))
+                    T_est = umeyama_sim3(X, Y, weights=W * huber_w, with_scale=True)
 
+                # Scale consistency guard: prevent sudden single-frame scale explosion/collapse
+                if expected_scales:
+                    s_exp = float(np.median(expected_scales))
+                    s_est, _, _ = sim3_to_sRt(T_est)
+                    if not (0.50 * s_exp <= s_est <= 2.0 * s_exp):
+                        T_se3 = umeyama_sim3(X * s_exp, Y, weights=W, with_scale=False)
+                        T_se3[:3, :3] *= s_exp
+                        T_est = T_se3
+                return T_est
+
+        src_centers = np.stack([local_poses[k][:3, 3] for k in active_ids], axis=0)
+        dst_centers = np.stack([world_poses[k][:3, 3] for k in active_ids], axis=0)
         return umeyama_sim3(src_centers, dst_centers, with_scale=True)
 
     def _fuse_historical_pointmap(
@@ -347,29 +385,95 @@ class KVSlamPipeline:
         return s_i
 
     @staticmethod
+    def _clean_pointmap_mask(pts_hw3: np.ndarray, conf_hw: np.ndarray, tau_conf: float) -> np.ndarray:
+        """Filter invalid depths, far sky/background (>6x median z), and flying depth-edge discontinuities."""
+        z = pts_hw3[..., 2]
+        valid = np.isfinite(pts_hw3).all(axis=-1) & (z > 0.05) & (z < 60.0) & (conf_hw >= tau_conf)
+        if not np.any(valid):
+            return valid
+        med_z = float(np.median(z[valid]))
+        z_max = min(max(med_z * 6.0, 2.0), 50.0)
+        valid = valid & (z <= z_max)
+
+        # Reject flying silhouette pixels where depth jumps >12% across adjacent grid cells
+        if z.shape[0] >= 3 and z.shape[1] >= 3:
+            z_safe = np.maximum(z, 1e-4)
+            dx = np.abs(z[:, 1:] - z[:, :-1]) / np.minimum(z_safe[:, 1:], z_safe[:, :-1])
+            dy = np.abs(z[1:, :] - z[:-1, :]) / np.minimum(z_safe[1:, :], z_safe[:-1, :])
+            edge = np.zeros_like(valid)
+            edge[:, :-1] |= dx > 0.14
+            edge[:, 1:] |= dx > 0.14
+            edge[:-1, :] |= dy > 0.14
+            edge[1:, :] |= dy > 0.14
+            valid = valid & (~edge)
+        return valid
+
+    @classmethod
     def _sample_keyframe_preview_points(
+        cls,
         kf: KeyframeRecord,
         pose_world: np.ndarray,
         tau_conf: float,
-        max_pts: int = 2200,
+        max_pts: int = 2000,
     ) -> Tuple[List[float], List[int]]:
-        """Sample resolution-independent preview points (~2k/KF) so WS streaming stays crisp & never stalls."""
+        """Sample clean resolution-independent preview points (~2k/KF) without flying depth edges."""
         H, W = kf.pointmap.shape[0], kf.pointmap.shape[1]
-        stride = max(2, int(round(math.sqrt(max(float(H * W), 1.0) / float(max_pts * 1.4)))))
-        pts = kf.pointmap[::stride, ::stride].numpy().reshape(-1, 3)
-        conf = kf.confidence[::stride, ::stride].numpy().reshape(-1)
-        rgb = (kf.image_rgb_01[:, ::stride, ::stride].permute(1, 2, 0).numpy().reshape(-1, 3) * 255.0).clip(0, 255).astype(np.uint8)
-        mask = np.isfinite(pts).all(axis=1) & (pts[:, 2] > 0.05) & (pts[:, 2] < 80.0) & (conf >= tau_conf)
+        stride = max(2, int(round(math.sqrt(max(float(H * W), 1.0) / float(max_pts * 1.6)))))
+        pts_hw = kf.pointmap[::stride, ::stride].numpy()
+        conf_hw = kf.confidence[::stride, ::stride].numpy()
+        rgb_hw = (kf.image_rgb_01[:, ::stride, ::stride].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+        mask = cls._clean_pointmap_mask(pts_hw, conf_hw, tau_conf)
         if not np.any(mask):
             return [], []
-        pts_m = pts[mask]
-        rgb_m = rgb[mask]
+        pts_m = pts_hw[mask]
+        rgb_m = rgb_hw[mask]
         if len(pts_m) > max_pts:
             step = max(1, len(pts_m) // max_pts)
             pts_m = pts_m[::step][:max_pts]
             rgb_m = rgb_m[::step][:max_pts]
         pts_w = (pose_world[:3, :3] @ pts_m.T).T + pose_world[:3, 3]
         return np.round(pts_w, 3).astype(np.float32).reshape(-1).tolist(), rgb_m.reshape(-1).tolist()
+
+    @classmethod
+    def _build_live_cloud_snapshot(
+        cls,
+        all_kf_ids: List[int],
+        keyframes: Dict[int, KeyframeRecord],
+        world_poses: Dict[int, np.ndarray],
+        tau_conf: float,
+        max_total_pts: int = 36_000,
+    ) -> Tuple[List[float], List[int]]:
+        """Rebuild clean live preview point cloud from globally-optimized world poses after PGO."""
+        if not all_kf_ids:
+            return [], []
+        per_kf = max(120, max_total_pts // len(all_kf_ids))
+        xyz_parts: List[np.ndarray] = []
+        rgb_parts: List[np.ndarray] = []
+        for kid in all_kf_ids:
+            kf = keyframes[kid]
+            T_w = world_poses[kid]
+            H, W = kf.pointmap.shape[0], kf.pointmap.shape[1]
+            stride = max(2, int(round(math.sqrt(max(float(H * W), 1.0) / float(per_kf * 1.6)))))
+            pts_hw = kf.pointmap[::stride, ::stride].numpy()
+            conf_hw = kf.confidence[::stride, ::stride].numpy()
+            rgb_hw = (kf.image_rgb_01[:, ::stride, ::stride].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+            mask = cls._clean_pointmap_mask(pts_hw, conf_hw, tau_conf)
+            if not np.any(mask):
+                continue
+            pts_m = pts_hw[mask]
+            rgb_m = rgb_hw[mask]
+            if len(pts_m) > per_kf:
+                step = max(1, len(pts_m) // per_kf)
+                pts_m = pts_m[::step][:per_kf]
+                rgb_m = rgb_m[::step][:per_kf]
+            pts_w = (T_w[:3, :3] @ pts_m.T).T + T_w[:3, 3]
+            xyz_parts.append(pts_w.astype(np.float32))
+            rgb_parts.append(rgb_m)
+        if not xyz_parts:
+            return [], []
+        all_x = np.concatenate(xyz_parts, axis=0)
+        all_r = np.concatenate(rgb_parts, axis=0)
+        return np.round(all_x, 3).reshape(-1).tolist(), all_r.reshape(-1).tolist()
 
     def run(
         self,
@@ -529,6 +633,9 @@ class KVSlamPipeline:
             pt_batch_xyz: Optional[List[float]] = None
             pt_batch_rgb: Optional[List[int]] = None
             new_kf_pose_list: Optional[List[float]] = None
+            replace_cloud = False
+            all_kfs_snap: Optional[List[List[float]]] = None
+            all_traj_snap: Optional[List[List[float]]] = None
 
             if not sup.is_sufficient:
                 # --- Initialisation Phase (Sec. 8): accumulate up to 6 keyframes ---
@@ -738,11 +845,19 @@ class KVSlamPipeline:
                             )
                             cur_pose_world = world_poses[new_kid].copy()
                             kfs_since_opt = 0
-
-                        new_kf_pose_list = cur_pose_world[:3, 3].tolist()
-                        pt_batch_xyz, pt_batch_rgb = self._sample_keyframe_preview_points(
-                            kf_new, cur_pose_world, self.cfg.tau_conf
-                        )
+                            # Refresh full live preview cloud & keyframe poses so old pre-PGO points
+                            # never look scattered against newly optimized poses!
+                            pt_batch_xyz, pt_batch_rgb = self._build_live_cloud_snapshot(
+                                all_kf_ids, keyframes, world_poses, self.cfg.tau_conf
+                            )
+                            replace_cloud = True
+                            all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
+                            all_traj_snap = list(all_kfs_snap)
+                        else:
+                            new_kf_pose_list = cur_pose_world[:3, 3].tolist()
+                            pt_batch_xyz, pt_batch_rgb = self._sample_keyframe_preview_points(
+                                kf_new, cur_pose_world, self.cfg.tau_conf
+                            )
 
             frame_timestamps_ms.append(t_ms)
             frame_poses_world.append(cur_pose_world.copy())
@@ -766,6 +881,9 @@ class KVSlamPipeline:
                     keyframe_pose=new_kf_pose_list,
                     point_batch_xyz=pt_batch_xyz,
                     point_batch_rgb=pt_batch_rgb,
+                    replace_cloud=replace_cloud,
+                    all_keyframes=all_kfs_snap,
+                    all_trajectory=all_traj_snap,
                 ))
         finally:
             if hasattr(frame_iter, "close"):
@@ -845,15 +963,15 @@ class KVSlamPipeline:
         for kid in all_kf_ids:
             kf = keyframes[kid]
             T_w = world_poses[kid]
-            pts = kf.pointmap[::stride_fuse, ::stride_fuse].numpy().reshape(-1, 3)
-            conf = kf.confidence[::stride_fuse, ::stride_fuse].numpy().reshape(-1)
-            rgb = (kf.image_rgb_01[:, ::stride_fuse, ::stride_fuse].permute(1, 2, 0).numpy().reshape(-1, 3) * 255.0).clip(0, 255).astype(np.uint8)
-            valid = np.isfinite(pts).all(axis=1) & (pts[:, 2] > 0.05) & (pts[:, 2] < 100.0) & (conf >= self.cfg.tau_conf)
+            pts_hw = kf.pointmap[::stride_fuse, ::stride_fuse].numpy()
+            conf_hw = kf.confidence[::stride_fuse, ::stride_fuse].numpy()
+            rgb_hw = (kf.image_rgb_01[:, ::stride_fuse, ::stride_fuse].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+            valid = self._clean_pointmap_mask(pts_hw, conf_hw, self.cfg.tau_conf)
             if not np.any(valid):
                 continue
-            pts_w = (T_w[:3, :3] @ pts[valid].T).T + T_w[:3, 3]
+            pts_w = (T_w[:3, :3] @ pts_hw[valid].T).T + T_w[:3, 3]
             all_xyz.append(pts_w.astype(np.float32))
-            all_rgb.append(rgb[valid])
+            all_rgb.append(rgb_hw[valid])
 
         if all_xyz:
             raw_xyz = np.concatenate(all_xyz, axis=0)

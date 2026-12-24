@@ -270,31 +270,60 @@ class AppController extends ChangeNotifier {
           if (type == 'progress') {
             progress = SlamProgress.fromJson(j);
             bool cloudUpdated = false;
+            final replaceCloud = j['replace_cloud'] == true;
 
-            final pose = j['latest_pose'] as List?;
-            if (pose != null && pose.length >= 3) {
-              _streamTraj.add([
-                (pose[0] as num).toDouble(),
-                (pose[1] as num).toDouble(),
-                (pose[2] as num).toDouble(),
-              ]);
+            if (replaceCloud) {
+              _streamXyz.clear();
+              _streamRgb.clear();
+              final allKfs = j['all_keyframes'] as List?;
+              if (allKfs != null) {
+                _streamKfs
+                  ..clear()
+                  ..addAll(allKfs
+                      .whereType<List>()
+                      .where((p) => p.length >= 3)
+                      .map((p) => [(p[0] as num).toDouble(), (p[1] as num).toDouble(), (p[2] as num).toDouble()]));
+              }
+              final allTraj = j['all_trajectory'] as List?;
+              if (allTraj != null) {
+                _streamTraj
+                  ..clear()
+                  ..addAll(allTraj
+                      .whereType<List>()
+                      .where((p) => p.length >= 3)
+                      .map((p) => [(p[0] as num).toDouble(), (p[1] as num).toDouble(), (p[2] as num).toDouble()]));
+              }
               cloudUpdated = true;
-            }
-            final kfPose = j['keyframe_pose'] as List?;
-            if (kfPose != null && kfPose.length >= 3) {
-              _streamKfs.add([
-                (kfPose[0] as num).toDouble(),
-                (kfPose[1] as num).toDouble(),
-                (kfPose[2] as num).toDouble(),
-              ]);
-              cloudUpdated = true;
+            } else {
+              final pose = j['latest_pose'] as List?;
+              if (pose != null && pose.length >= 3) {
+                _streamTraj.add([
+                  (pose[0] as num).toDouble(),
+                  (pose[1] as num).toDouble(),
+                  (pose[2] as num).toDouble(),
+                ]);
+                cloudUpdated = true;
+              }
+              final kfPose = j['keyframe_pose'] as List?;
+              if (kfPose != null && kfPose.length >= 3) {
+                _streamKfs.add([
+                  (kfPose[0] as num).toDouble(),
+                  (kfPose[1] as num).toDouble(),
+                  (kfPose[2] as num).toDouble(),
+                ]);
+                cloudUpdated = true;
+              }
             }
 
             final px = j['point_batch_xyz'] as List?;
             final pr = j['point_batch_rgb'] as List?;
             if (px != null && pr != null && px.isNotEmpty) {
               const int maxStreamFloats = 180000; // 60,000 live display points
-              _streamAccumulatedPoints += px.length ~/ 3;
+              if (replaceCloud) {
+                _streamAccumulatedPoints = px.length ~/ 3;
+              } else {
+                _streamAccumulatedPoints += px.length ~/ 3;
+              }
 
               // Reservoir-style 2x thinning when approaching live display cap so new keyframes
               // ALWAYS keep rendering continuously instead of freezing mid-sequence!

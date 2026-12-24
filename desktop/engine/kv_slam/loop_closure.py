@@ -40,6 +40,8 @@ class LoopClosureDetector:
         self.cfg = cfg
         self.device = device
         self._descriptors: Dict[int, torch.Tensor] = {}
+        self._desc_sum: Optional[torch.Tensor] = None
+        self._desc_count: int = 0
         self._accepted_loop_j: List[int] = []
         self._salad_model: Optional[torch.nn.Module] = None
         self._salad_tried = False
@@ -73,7 +75,10 @@ class LoopClosureDetector:
         return F.normalize(backbone_desc.float(), dim=-1).cpu()
 
     def register_keyframe(self, kf_id: int, descriptor: torch.Tensor) -> None:
-        self._descriptors[kf_id] = F.normalize(descriptor.float().cpu(), dim=-1)
+        d = F.normalize(descriptor.float().cpu(), dim=-1)
+        self._descriptors[kf_id] = d
+        self._desc_sum = d.clone() if self._desc_sum is None else (self._desc_sum + d)
+        self._desc_count += 1
 
     def detect_and_verify(
         self,
@@ -91,20 +96,40 @@ class LoopClosureDetector:
         if not self.cfg.enable_loop_closure:
             return None
 
-        # Suppress loop attempts within k keyframes of a recently accepted loop
+        use_salad = self._salad_model is not None
+        min_gap = self.cfg.k if use_salad else max(self.cfg.k * 2, 32)
+
+        # Suppress loop attempts within min_gap keyframes of a recently accepted loop
         for prev_j in self._accepted_loop_j:
-            if abs(cur_kf_id - prev_j) < self.cfg.k:
+            if abs(cur_kf_id - prev_j) < min_gap:
                 return None
 
-        q = F.normalize(cur_desc.float().cpu(), dim=-1)
+        if self._desc_count < min_gap + 4:
+            return None
+
+        # For DINOv2-GeM, subtract running sequence mean before L2-normalizing to remove
+        # anisotropic lighting/road texture bias (otherwise unrelated frames sit at L2 ~ 0.55 < 1.0!)
+        q_raw = F.normalize(cur_desc.float().cpu(), dim=-1)
+        if not use_salad and self._desc_sum is not None and self._desc_count >= 8:
+            mean_d = self._desc_sum / float(self._desc_count)
+            q_cmp = F.normalize(q_raw - mean_d, dim=-1)
+            ret_thresh = min(self.cfg.tau_ret, 0.72)
+            loop_overlap_thresh = max(self.cfg.tau_loop, 0.28)
+        else:
+            mean_d = None
+            q_cmp = q_raw
+            ret_thresh = self.cfg.tau_ret
+            loop_overlap_thresh = self.cfg.tau_loop
+
         candidates: List[Tuple[float, int]] = []
         for kid, d_ref in self._descriptors.items():
-            if kid >= cur_kf_id - self.cfg.k:
+            if kid >= cur_kf_id - min_gap:
                 continue
             if has_edge_fn(kid, cur_kf_id):
                 continue
-            l2_dist = float(torch.linalg.norm(q - d_ref).item())
-            if l2_dist < self.cfg.tau_ret:
+            d_cmp = F.normalize(d_ref - mean_d, dim=-1) if mean_d is not None else d_ref
+            l2_dist = float(torch.linalg.norm(q_cmp - d_cmp).item())
+            if l2_dist < ret_thresh:
                 candidates.append((l2_dist, kid))
 
         if not candidates:
@@ -144,15 +169,20 @@ class LoopClosureDetector:
                 n_iters=self.cfg.match_gn_iters,
             )
 
-            fwd_ok = (p_ij >= self.cfg.tau_loop) and (q_ij >= self.cfg.tau_loop)
-            bwd_ok = (p_ji >= self.cfg.tau_loop) and (q_ji >= self.cfg.tau_loop)
+            fwd_ok = (p_ij >= loop_overlap_thresh) and (q_ij >= loop_overlap_thresh)
+            bwd_ok = (p_ji >= loop_overlap_thresh) and (q_ji >= loop_overlap_thresh)
             if fwd_ok and bwd_ok:
-                gamma_wi = self._depth_scale_ratio(
+                gamma_wi, inlier_i = self._depth_scale_and_consistency(
                     kf_pointmaps[cand_id], kf_confs[cand_id], pts_i_new.cpu(), conf_i_new.cpu()
                 )
-                gamma_wj = self._depth_scale_ratio(
+                gamma_wj, inlier_j = self._depth_scale_and_consistency(
                     cur_pts.cpu(), cur_conf.cpu(), pts_j_new.cpu(), conf_j_new.cpu()
                 )
+                # Reject hallucinated 2-view loops whose predicted depths disagree with already-mapped geometry
+                if not (0.50 <= gamma_wi <= 2.0 and 0.50 <= gamma_wj <= 2.0):
+                    continue
+                if inlier_i < 0.55 or inlier_j < 0.55:
+                    continue
                 self._accepted_loop_j.append(cur_kf_id)
                 return VerifiedLoop(
                     i=cand_id,
@@ -167,19 +197,22 @@ class LoopClosureDetector:
         return None
 
     @staticmethod
-    def _depth_scale_ratio(
+    def _depth_scale_and_consistency(
         stored_pts: torch.Tensor,
         stored_conf: torch.Tensor,
         new_pts: torch.Tensor,
         new_conf: torch.Tensor,
-    ) -> float:
-        z_old = stored_pts[..., 2].numpy()
-        z_new = new_pts[..., 2].numpy()
-        w_old = stored_conf.numpy()
-        w_new = new_conf.numpy()
+    ) -> Tuple[float, float]:
+        z_old = stored_pts[::4, ::4, 2].numpy()
+        z_new = new_pts[::4, ::4, 2].numpy()
+        w_old = stored_conf[::4, ::4].numpy()
+        w_new = new_conf[::4, ::4].numpy()
         valid = np.isfinite(z_old) & np.isfinite(z_new) & (z_old > 1e-3) & (z_new > 1e-3) & (w_old > 0) & (w_new > 0)
         if not np.any(valid):
-            return 1.0
+            return 1.0, 0.0
         ratios = z_old[valid] / z_new[valid]
         weights = np.sqrt(w_old[valid] * w_new[valid])
-        return float(np.clip(weighted_median(ratios, weights), 0.1, 10.0))
+        s = float(np.clip(weighted_median(ratios, weights), 0.1, 10.0))
+        rel_err = np.abs(z_new[valid] * s - z_old[valid]) / np.maximum(z_old[valid], 1e-4)
+        inlier_frac = float((rel_err < 0.25).mean())
+        return s, inlier_frac
