@@ -7,23 +7,24 @@ import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
- * Barometer-Anchored Decoupled Elevation Filter.
+ * Barometer-Anchored Decoupled Elevation Filter with Multi-Epoch Robust Warmup.
  *
- * Design principles:
- * 1. **Barometer as primary real-time anchor**: Once calibrated/initialized, altitude is strictly
- *    anchored to the stable barometer: `h = baroAltM - b`. Vertical movement (`updateBarometer`)
- *    NEVER leaks into or mutates the barometric bias `b`, guaranteeing zero cumulative drift
- *    even after dozens of repeated up-and-down cycles.
- * 2. **Barometer-calibrated GNSS bias tracking**: Incoming GNSS orthometric altitudes are
- *    continuously validated against the barometer anchor (`b_obs = baroAltM - gnssAltM`).
- *    Multipath spikes and GNSS lag during vertical motion (`|dz/dt| > 0.35 m/s`) are rejected;
- *    only consistent GNSS observations slowly track real atmospheric pressure drift in `b`
- *    via a decoupled 1D Kalman bias filter with strict per-update rate limiting.
- * 3. **Accelerometer strictly for anti-drift**: Accelerometer data NEVER computes altitude.
- *    The binary `stationary` flag only suppresses micro-jitter when standing still without
- *    corrupting `b`.
+ * Design principles (Trail Sense + RTKLIB + Barometric-GNSS Sensor Fusion literature):
+ * 1. **Barometer as primary real-time anchor**: `h = baroAltM - b`. Vertical climbs/descents
+ *    NEVER mutate `b`, guaranteeing zero cumulative drift over repeated up/down cycles.
+ * 2. **Robust Huber-Weighted Median Warmup**: Never locks permanently to a noisy 1st cold-start
+ *    GNSS fix! During initial convergence (first 12 fixes when not benchmark-calibrated), maintains
+ *    an inverse-variance weighted median of `b_i = baroAlt_i - gnssMsl_i` so indoor/cold-start
+ *    outliers are automatically rejected and absolute MSL converges within seconds.
+ * 3. **Strict Indoor/Multipath Rejection**: Once converged (sigma < 4m), ignores low-quality
+ *    indoor vertical fixes (`vAcc > 18m`) and gates multipath spikes (> 3 sigma) so displayed
+ *    elevation NEVER floats or wanders.
+ * 4. **Zero-Float Stationary Lock**: Suppresses micro-jitter (< 0.12 m) when stationary without
+ *    altering `b`. Supports persisting/restoring calibrated `b` across app restarts (QNH memory).
  */
 class ElevationKalmanFilter {
+
+    private data class BiasSample(val biasM: Double, val weight: Double)
 
     private var h = 0.0
     private var b = 0.0
@@ -42,11 +43,15 @@ class ElevationKalmanFilter {
     private var baroVerticalSpeedMps = 0.0
     private var consecutiveGnssOutliers = 0
     private var isCalibratedAnchor = false
+    private var restoredFromPersistence = false
 
-    // Ultra-slow weather pressure drift variance (~0.01 m/sqrt(s), ~0.08 m/min)
-    private val qWeatherBiasDriftM2PerSec = 0.0001
-    // Barometer repeatability floor (~5 cm 1-sigma)
-    private val rBaroNoiseM2 = 0.05 * 0.05
+    // Rolling robust warmup buffer to prevent a bad 1st cold-start fix from poisoning `b`
+    private val warmupSamples = ArrayList<BiasSample>(16)
+
+    // Ultra-slow weather pressure drift variance (~0.0045 m/sqrt(s), ~0.035 m/min)
+    private val qWeatherBiasDriftM2PerSec = 0.00002
+    // Barometer repeatability floor (~4 cm 1-sigma on Bosch BMP5)
+    private val rBaroNoiseM2 = 0.04 * 0.04
 
     val isInitialized: Boolean get() = initialized
     val isStationary: Boolean get() = stationary
@@ -64,6 +69,7 @@ class ElevationKalmanFilter {
         initialized = false
         stationary = false
         isCalibratedAnchor = false
+        restoredFromPersistence = false
         h = 0.0
         b = 0.0
         pHeightGnssOnly = 100.0
@@ -74,12 +80,9 @@ class ElevationKalmanFilter {
         lastGnssMs = 0L
         baroVerticalSpeedMps = 0.0
         consecutiveGnssOutliers = 0
+        warmupSamples.clear()
     }
 
-    /**
-     * Updates the stationary anti-drift flag from the accelerometer drift guard.
-     * Accelerometer NEVER participates in altitude calculation.
-     */
     @Synchronized
     fun setStationary(isStationary: Boolean) {
         stationary = isStationary
@@ -89,8 +92,22 @@ class ElevationKalmanFilter {
     }
 
     /**
-     * Calibrates the filter to a known benchmark MSL elevation and locks the barometer anchor.
+     * Restores a previously persisted barometer bias `b` (valid for several hours indoors until
+     * fresh outdoor GNSS updates arrive), with age-inflated variance.
      */
+    @Synchronized
+    fun restorePersistedBias(persistedBiasM: Double, ageSeconds: Double, baseSigmaM: Double = 2.0) {
+        if (initialized) return
+        val ageVar = (ageSeconds.coerceAtLeast(0.0) / 3600.0) * 1.5 // ~1.2m extra std per hour of weather drift
+        b = persistedBiasM
+        pBias = (baseSigmaM * baseSigmaM + ageVar).coerceIn(1.0, 25.0)
+        lastBaroAltM?.let { baro ->
+            h = baro - b
+            initialized = true
+        }
+        restoredFromPersistence = true
+    }
+
     @Synchronized
     fun calibrateBenchmark(knownElevationM: Double) {
         h = knownElevationM
@@ -101,13 +118,11 @@ class ElevationKalmanFilter {
         }
         initialized = true
         isCalibratedAnchor = true
+        restoredFromPersistence = false
         consecutiveGnssOutliers = 0
+        warmupSamples.clear()
     }
 
-    /**
-     * Calibrates the filter using a joint Satellite (GNSS MSL) + Barometer calibration result.
-     * Locks absolute MSL altitude and establishes the barometer anchor offset `b = baroAlt - mslAlt`.
-     */
     @Synchronized
     fun calibrateWithSatelliteAndBarometer(
         calibratedElevationM: Double,
@@ -128,13 +143,15 @@ class ElevationKalmanFilter {
         }
         initialized = true
         isCalibratedAnchor = true
+        restoredFromPersistence = false
         lastGnssMs = timestampMs
         baroVerticalSpeedMps = 0.0
         consecutiveGnssOutliers = 0
+        warmupSamples.clear()
     }
 
     /**
-     * Primary real-time elevation update anchored to the barometer.
+     * Primary real-time elevation update anchored strictly to the barometer.
      * Vertical motion NEVER alters `b`, eliminating cumulative up/down drift.
      */
     @Synchronized
@@ -150,12 +167,17 @@ class ElevationKalmanFilter {
         lastBaroMs = timestampMs
 
         if (!initialized) {
+            if (restoredFromPersistence) {
+                h = baroAltM - b
+                initialized = true
+                return h
+            }
             return baroAltM
         }
 
         val anchoredAlt = baroAltM - b
         if (stationary) {
-            // While completely stationary, suppress tiny wind-gust jitter (< 0.12 m)
+            // While completely stationary, suppress tiny wind-gust/HVAC jitter (< 0.12 m)
             // without ever mutating the barometer bias `b`.
             if (abs(anchoredAlt - h) < 0.12) {
                 return h
@@ -166,8 +188,8 @@ class ElevationKalmanFilter {
     }
 
     /**
-     * Calibrates GNSS altitude observations against the stable barometer anchor.
-     * Returns true if accepted, false if rejected as a multipath spike or motion-lag outlier.
+     * Calibrates GNSS orthometric MSL altitude observations against the stable barometer anchor.
+     * Returns true if accepted, false if rejected as a multipath spike, indoor garbage, or motion lag.
      */
     @Synchronized
     fun updateGnss(
@@ -190,13 +212,16 @@ class ElevationKalmanFilter {
         )
         val rGnss = effectiveSigma * effectiveSigma
 
+        val baro = lastBaroAltM
         if (!initialized) {
             h = gnssMslAltM
             pHeightGnssOnly = rGnss.coerceAtLeast(0.25)
-            lastBaroAltM?.let { baro ->
+            if (baro != null) {
                 b = baro - gnssMslAltM
-                pBias = rGnss.coerceIn(0.25, 16.0)
-            } ?: run {
+                pBias = rGnss.coerceIn(0.5, 25.0)
+                warmupSamples.clear()
+                warmupSamples.add(BiasSample(b, 1.0 / max(rGnss, 0.25)))
+            } else {
                 b = 0.0
                 pBias = 16.0
             }
@@ -213,13 +238,16 @@ class ElevationKalmanFilter {
         }
         lastGnssMs = timestampMs
 
-        val baro = lastBaroAltM
         if (baro != null) {
-            // Barometer-anchored mode: use GNSS ONLY to slowly calibrate atmospheric bias `b`.
+            // Reject very noisy indoor vertical fixes once we already hold a solid barometer anchor
+            if ((isCalibratedAnchor || pBias < 9.0) && verticalAccuracyM > 18.0f && !fixQuality.isHighPrecision) {
+                return false
+            }
+
             // 1. Predict slow weather drift on bias variance
             pBias = (pBias + qWeatherBiasDriftM2PerSec * dtGnss).coerceAtMost(25.0)
 
-            // 2. Compute residual against the barometer-anchored altitude
+            // 2. Compute residual against barometer-anchored altitude
             val baroAnchoredAlt = baro - b
             val residual = gnssMslAltM - baroAnchoredAlt
             val innovationVar = pBias + rGnss
@@ -230,36 +258,56 @@ class ElevationKalmanFilter {
                 return false
             }
 
-            // 4. Mahalanobis gating anchored on barometer: reject GNSS multipath spikes (> 3.0 sigma)
+            // 4. Robust Multi-Epoch Warmup (BEFORE steady-state Mahalanobis gate!):
+            //    For the first 10 valid fixes when not benchmark-calibrated, inverse-variance
+            //    weighted median of `b_obs = baro - gnss` directly rejects both noisy 1st cold-start
+            //    fixes AND mid-warmup multipath spikes, converging cleanly in 2-3 seconds!
+            if (!isCalibratedAnchor && !restoredFromPersistence && warmupSamples.size < 10) {
+                val bObs = baro - gnssMslAltM
+                // Only reject obviously absurd spikes (> 30m jump from high-confidence consensus)
+                if (warmupSamples.size >= 3 && abs(residual) > 20.0 && pBias < 4.0) {
+                    return false
+                }
+                warmupSamples.add(BiasSample(bObs, 1.0 / max(rGnss, 0.25)))
+                b = weightedMedianBias(warmupSamples)
+                val sumW = warmupSamples.sumOf { it.weight }
+                pBias = (1.0 / max(sumW, 0.04)).coerceIn(0.16, 16.0)
+                h = baro - b
+                consecutiveGnssOutliers = 0
+                return true
+            }
+
+            // 5. Mahalanobis gating anchored on barometer: reject GNSS multipath spikes (> 3.0 sigma)
             val mahalanobisSq = (residual * residual) / innovationVar
             if (mahalanobisSq > 9.0 && abs(residual) > 2.5) {
                 consecutiveGnssOutliers++
                 if (consecutiveGnssOutliers < 5) {
                     return false
                 }
-                // Only gently relax if 5 consecutive fixes agree on a persistent shift
-                pBias += rGnss * 0.15
+                pBias += rGnss * 0.20
             }
             consecutiveGnssOutliers = 0
 
-            // 5. Decoupled ultra-slow 1D Kalman update on barometer bias `b`
-            //    b_obs = baro - gnssMslAltM, so (b_obs - b) = -residual
+            // 6. Steady-state decoupled ultra-slow 1D Kalman update on barometer bias `b`
             val kBias = pBias / (pBias + rGnss)
             val rawDeltaB = -kBias * residual
 
-            // Clamp single-step bias shift when calibrated so noisy GNSS cannot pull the anchor
             val maxStep = if (isCalibratedAnchor) {
-                (0.04 * dtGnss.coerceAtLeast(0.5)).coerceIn(0.02, 0.15)
+                (0.03 * dtGnss.coerceAtLeast(0.5)).coerceIn(0.015, 0.10)
             } else {
-                (0.25 * dtGnss.coerceAtLeast(0.5)).coerceIn(0.10, 1.0)
+                (0.18 * dtGnss.coerceAtLeast(0.5)).coerceIn(0.06, 0.60)
             }
             val deltaB = rawDeltaB.coerceIn(-maxStep, maxStep)
 
             b += deltaB
             pBias = max(0.02, (1.0 - kBias) * pBias)
+            restoredFromPersistence = false
 
-            // Re-anchor altitude strictly to barometer - b
-            h = baro - b
+            // Re-anchor altitude strictly to barometer - b (with stationary micro-hysteresis)
+            val newAlt = baro - b
+            if (!stationary || abs(newAlt - h) >= 0.12) {
+                h = newAlt
+            }
             return true
         } else {
             // Fallback when device has no barometer: 1D GNSS Kalman filter with stationary lock
@@ -283,6 +331,17 @@ class ElevationKalmanFilter {
             pHeightGnssOnly = max(0.01, (1.0 - k) * pHeightGnssOnly)
             return true
         }
+    }
+
+    private fun weightedMedianBias(samples: List<BiasSample>): Double {
+        val sorted = samples.sortedBy { it.biasM }
+        val halfW = sorted.sumOf { it.weight } * 0.5
+        var acc = 0.0
+        for (s in sorted) {
+            acc += s.weight
+            if (acc >= halfW) return s.biasM
+        }
+        return sorted.last().biasM
     }
 
     companion object {

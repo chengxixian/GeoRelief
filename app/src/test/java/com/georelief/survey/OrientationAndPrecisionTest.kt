@@ -123,4 +123,41 @@ class OrientationAndPrecisionTest {
         assertFalse(spike.accepted)
         assertEquals(30.250000, spike.latitude, 1e-6)
     }
+
+    @Test
+    fun flatAndTiltedCompass_preservesExactAzimuthWithoutFlatPhoneWobble() {
+        // Test real orthonormal rotation matrices from flat (0 deg) through 20 deg, 45 deg, to upright (90 deg),
+        // always pointing East (+90 deg azimuth): dev +X = South (0, -1, 0)
+        for (tiltDeg in listOf(0.0, 20.0, 45.0, 75.0, 90.0)) {
+            val t = Math.toRadians(tiltDeg)
+            val ct = kotlin.math.cos(t).toFloat()
+            val st = kotlin.math.sin(t).toFloat()
+            // Col0 (+X_dev) = (0, -1, 0) South
+            // Col1 (+Y_dev) = (cos(t), 0, sin(t)) East-to-Up
+            // Col2 (+Z_dev) = (-sin(t), 0, cos(t)) Up-to-West -> -Z_dev = (sin(t), 0, -cos(t))
+            val rot = floatArrayOf(
+                0f, ct, -st,
+                -1f, 0f, 0f,
+                0f, st, ct
+            )
+            val att = OrientationMath.computeCameraAttitude(rot)
+            assertEquals("Tilt=$tiltDeg deg must stay 90 deg East", 90.0, att.azimuthDeg, 0.25)
+        }
+    }
+
+    @Test
+    fun horizontalKalmanFilter_convergesFromNoisyColdStartWhenHighPrecisionLocksOn() {
+        val filter = HorizontalKalmanFilter()
+        filter.setStationary(true)
+        val t0 = 1_700_000_000_000L
+        // Noisy cold-start indoor/initial fix (16m off)
+        filter.updateGnss(30.250140, 120.160000, 18.0f, 0f, 3.0, 5, 22.0, false, FixQuality.GNSS_SINGLE, t0)
+        // Sharp L1+L5 dual-frequency fixes arrive at true position 30.250000
+        var last = filter.updateGnss(30.250000, 120.160000, 2.0f, 0f, 0.9, 24, 38.0, true, FixQuality.GNSS_SINGLE, t0 + 1000L)
+        for (i in 2..6) {
+            last = filter.updateGnss(30.250000, 120.160000, 2.0f, 0f, 0.9, 24, 38.0, true, FixQuality.GNSS_SINGLE, t0 + i * 1000L)
+        }
+        assertTrue(last.accepted)
+        assertEquals("Should converge cleanly to true L1+L5 fix", 30.250000, last.latitude, 0.00003)
+    }
 }

@@ -15,11 +15,15 @@ data class FilteredHorizontalFix(
 )
 
 /**
- * Pure-GNSS 2D East-North Kalman Filter with Accelerometer Stationary Anti-Drift Lock.
+ * Innovation-Adaptive 2D East-North GNSS Kalman Filter with Stationary Anti-Drift Lock.
  *
- * Unlike pedometer dead-reckoning, this filter NEVER integrates noisy step counts or accelerations,
- * guaranteeing zero cumulative horizontal drift while strongly suppressing multipath scatter when
- * stationary and smoothing walking trajectories with speed-adaptive process noise.
+ * Key upgrades over basic static-Q Kalman filtering:
+ * 1. **Fixes cold-start stationary freeze**: Enforces a realistic GNSS covariance floor
+ *    (never collapsing to fake 0.2m on single-point GNSS) AND triggers Innovation-Adaptive
+ *    relaxation whenever fix accuracy improves markedly (e.g. L1+L5 locks on from 15m -> 2m),
+ *    so the position converges rapidly to the true coordinate instead of freezing on a noisy 1st fix.
+ * 2. **Rejects multipath spikes while stationary**: Strict 3-sigma Mahalanobis + distance gate.
+ * 3. **Zero dead-reckoning drift**: Never integrates noisy step counts or raw accelerations.
  */
 class HorizontalKalmanFilter {
 
@@ -34,6 +38,7 @@ class HorizontalKalmanFilter {
     private var stationary = false
     private var lastUpdateMs = 0L
     private var consecutiveOutliers = 0
+    private var lastAcceptedSigmaH = 20.0
 
     val isInitialized: Boolean get() = initialized
     val currentUncertaintyM: Double
@@ -51,6 +56,7 @@ class HorizontalKalmanFilter {
         pNorthM2 = 25.0
         lastUpdateMs = 0L
         consecutiveOutliers = 0
+        lastAcceptedSigmaH = 20.0
     }
 
     @Synchronized
@@ -58,9 +64,6 @@ class HorizontalKalmanFilter {
         stationary = isStationary
     }
 
-    /**
-     * Re-anchors the horizontal state to an outlier-filtered static calibration coordinate.
-     */
     @Synchronized
     fun anchorStaticFix(lat: Double, lon: Double, sigmaHM: Double) {
         if (!initialized) {
@@ -76,6 +79,7 @@ class HorizontalKalmanFilter {
         val varM2 = (sigmaHM * sigmaHM).coerceIn(0.09, 9.0)
         pEastM2 = varM2
         pNorthM2 = varM2
+        lastAcceptedSigmaH = sigmaHM
         initialized = true
         consecutiveOutliers = 0
     }
@@ -110,19 +114,35 @@ class HorizontalKalmanFilter {
             northM = 0.0
             pEastM2 = rVar.coerceAtLeast(0.25)
             pNorthM2 = rVar.coerceAtLeast(0.25)
+            lastAcceptedSigmaH = sigmaH
             initialized = true
             lastUpdateMs = timestampMs
             consecutiveOutliers = 0
             return FilteredHorizontalFix(lat, lon, currentUncertaintyM, true)
         }
 
+        // Ignore very coarse fallback fixes (>45m) when we already have a sharp GNSS lock (<8m)
+        if (sigmaH > 45.0 && currentUncertaintyM < 8.0) {
+            val (curLat, curLon) = GeoProjection.toLatLon(eastM, northM, anchorLat, anchorLon)
+            return FilteredHorizontalFix(curLat, curLon, currentUncertaintyM, false)
+        }
+
         val (obsE, obsN) = GeoProjection.toLocalEnuMeters(lat, lon, anchorLat, anchorLon)
         val dt = ((timestampMs - lastUpdateMs) / 1000.0).coerceIn(0.1, 15.0)
         lastUpdateMs = timestampMs
 
-        // When stationary, lock process noise to 0 so random GNSS wander averages down instead of wandering
+        // Innovation-Adaptive convergence: if signal quality sharply improves (e.g. cold-start 15m -> L1+L5 2.5m),
+        // expand covariance so the filter snaps smoothly onto the accurate fix instead of staying frozen!
+        if (sigmaH < lastAcceptedSigmaH * 0.65 && lastAcceptedSigmaH > 3.5) {
+            val boost = (lastAcceptedSigmaH * lastAcceptedSigmaH * 0.5).coerceIn(1.0, 64.0)
+            pEastM2 = max(pEastM2, boost)
+            pNorthM2 = max(pNorthM2, boost)
+        }
+
+        // When stationary, allow tiny slow convergence Q only while uncertainty is still coarse (>2m),
+        // locking Q=0 once tightly converged so random wander averages down without drifting.
         val motionSigmaMps = if (stationary) {
-            0.0
+            if (currentUncertaintyM > 2.0) 0.15 else 0.0
         } else {
             max(1.2, speedMps.toDouble().coerceIn(0.0, 12.0))
         }
@@ -146,9 +166,8 @@ class HorizontalKalmanFilter {
                 val (curLat, curLon) = GeoProjection.toLatLon(eastM, northM, anchorLat, anchorLon)
                 return FilteredHorizontalFix(curLat, curLon, currentUncertaintyM, false)
             }
-            // Genuine relocation observed across 3 fixes: relax variance smoothly
-            pEastM2 += rVar * 0.5
-            pNorthM2 += rVar * 0.5
+            pEastM2 += rVar * 0.6
+            pNorthM2 += rVar * 0.6
         }
         consecutiveOutliers = 0
 
@@ -156,8 +175,16 @@ class HorizontalKalmanFilter {
         val kN = pNorthM2 / (pNorthM2 + rVar)
         eastM += kE * resE
         northM += kN * resN
-        pEastM2 = max(0.04, (1.0 - kE) * pEastM2)
-        pNorthM2 = max(0.04, (1.0 - kN) * pNorthM2)
+
+        // Keep realistic covariance floor so single-point GNSS doesn't falsely freeze at 0.2m
+        val minVar = if (fixQuality == FixQuality.RTK_FIXED) {
+            0.001
+        } else {
+            max(0.25, (sigmaH * 0.35).let { it * it })
+        }
+        pEastM2 = max(minVar, (1.0 - kE) * pEastM2)
+        pNorthM2 = max(minVar, (1.0 - kN) * pNorthM2)
+        lastAcceptedSigmaH = 0.4 * sigmaH + 0.6 * lastAcceptedSigmaH
 
         val (outLat, outLon) = GeoProjection.toLatLon(eastM, northM, anchorLat, anchorLon)
         return FilteredHorizontalFix(outLat, outLon, currentUncertaintyM, true)

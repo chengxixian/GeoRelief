@@ -1,5 +1,6 @@
 package com.georelief.survey.domain.fusion
 
+import kotlin.math.abs
 import kotlin.math.atan
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -8,23 +9,30 @@ data class CameraAttitude(
     val azimuthDeg: Double,
     val pitchDeg: Double,
     val rollDeg: Double,
-    val directionLabel: String
+    val directionLabel: String,
+    val magneticAccuracy: Int = 3,
+    val magneticInterference: Boolean = false
 )
 
 /**
- * Gimbal-lock-free camera optical-axis orientation math in Earth East-North-Up (ENU) frame.
- * Back camera optical axis in Android sensor coordinates is (0, 0, -1).
+ * Gimbal-lock-free tilt-invariant attitude math in Earth East-North-Up (ENU) frame.
+ *
+ * Smoothly blends device-top heading (+Y_dev, optimal when holding phone flat/semi-flat
+ * like a traditional compass) with back-camera optical axis (-Z_dev, optimal when holding
+ * phone upright for camera/SLAM surveying) across |camU| in [0.55, 0.82], eliminating
+ * flat-phone compass wobble and zenith/nadir gimbal lock completely.
  */
 object OrientationMath {
 
     /**
-     * Computes camera azimuth (deg clockwise from True North, [0, 360)),
-     * vertical pitch (deg in [-90, +90], positive = tilted up, negative = tilted down),
-     * and roll (deg in [-180, +180]) from a 3x3 row-major device-to-ENU rotation matrix.
+     * Computes true-north azimuth ([0, 360)), vertical camera pitch ([-90, +90], positive = up),
+     * and roll ([-180, +180]) from a 3x3 row-major device-to-ENU rotation matrix.
      */
     fun computeCameraAttitude(
         rotationMatrix: FloatArray,
-        magneticDeclinationDeg: Double = 0.0
+        magneticDeclinationDeg: Double = 0.0,
+        magneticAccuracy: Int = 3,
+        magneticInterference: Boolean = false
     ): CameraAttitude {
         require(rotationMatrix.size >= 9) { "rotationMatrix must have at least 9 elements" }
 
@@ -34,19 +42,41 @@ object OrientationMath {
         val camU = -rotationMatrix[8].toDouble()
         val horizMag = hypot(camE, camN)
 
-        // When pointing straight down/up (horizMag < ~4.5 deg), fall back to device +Y / -Y horizontal heading
-        val magAzimuthDeg = if (horizMag >= 0.08) {
+        // Column 1 = device top (+Y_dev) in ENU; flip sign only when screen faces down (camU > 0)
+        val ySign = if (camU > 0.0) -1.0 else 1.0
+        val yE = ySign * rotationMatrix[1].toDouble()
+        val yN = ySign * rotationMatrix[4].toDouble()
+        val yMag = hypot(yE, yN)
+
+        // Smoothly transition from -Z_dev (upright camera) to +Y_dev (flat compass) when |camU| > 0.55.
+        // Only engage +Y_dev when yMag is physically well-conditioned (>= 0.30, real orthonormal matrix).
+        val absCamU = abs(camU)
+        val flatBlend = when {
+            yMag < 0.30 -> 0.0
+            horizMag < 0.08 -> 1.0
+            absCamU <= 0.55 -> 0.0
+            absCamU >= 0.82 -> 1.0
+            else -> (absCamU - 0.55) / (0.82 - 0.55)
+        }
+
+        val magAzimuthDeg = if (flatBlend <= 0.0 && horizMag >= 1e-4) {
             normalizeAzimuth(Math.toDegrees(atan2(camE, camN)))
-        } else {
-            val yE = rotationMatrix[1].toDouble()
-            val yN = rotationMatrix[4].toDouble()
-            val sign = if (camU > 0.0) -1.0 else 1.0
-            val yMag = hypot(yE, yN)
-            if (yMag > 1e-4) {
-                normalizeAzimuth(Math.toDegrees(atan2(sign * yE, sign * yN)))
+        } else if (flatBlend >= 1.0 && yMag >= 1e-4) {
+            normalizeAzimuth(Math.toDegrees(atan2(yE, yN)))
+        } else if (horizMag >= 1e-4 && yMag >= 1e-4) {
+            val uCamE = camE / horizMag
+            val uCamN = camN / horizMag
+            val uYE = yE / yMag
+            val uYN = yN / yMag
+            val bE = (1.0 - flatBlend) * uCamE + flatBlend * uYE
+            val bN = (1.0 - flatBlend) * uCamN + flatBlend * uYN
+            if (hypot(bE, bN) >= 1e-4) {
+                normalizeAzimuth(Math.toDegrees(atan2(bE, bN)))
             } else {
-                0.0
+                normalizeAzimuth(Math.toDegrees(atan2(yE, yN)))
             }
+        } else {
+            0.0
         }
 
         val trueAzimuthDeg = normalizeAzimuth(magAzimuthDeg + magneticDeclinationDeg)
@@ -56,7 +86,6 @@ object OrientationMath {
         val rollDeg = if (horizMag >= 0.08) {
             val rx = camN / horizMag
             val ry = -camE / horizMag
-            // hUp = hRight x camAxis = (-camE * camU / horizMag, -camN * camU / horizMag, horizMag)
             val ux = (-camE * camU) / horizMag
             val uy = (-camN * camU) / horizMag
             val uz = horizMag
@@ -76,11 +105,21 @@ object OrientationMath {
             azimuthDeg = trueAzimuthDeg,
             pitchDeg = pitchDeg,
             rollDeg = rollDeg,
-            directionLabel = formatDirectionLabel(trueAzimuthDeg)
+            directionLabel = formatDirectionLabel(trueAzimuthDeg),
+            magneticAccuracy = magneticAccuracy,
+            magneticInterference = magneticInterference
         )
     }
 
     fun normalizeAzimuth(deg: Double): Double = ((deg % 360.0) + 360.0) % 360.0
+
+    /** Shortest signed angular difference target - current in [-180, +180]. */
+    fun shortestAngleDeltaDeg(currentDeg: Double, targetDeg: Double): Double {
+        var diff = (targetDeg - currentDeg) % 360.0
+        if (diff > 180.0) diff -= 360.0
+        if (diff < -180.0) diff += 360.0
+        return diff
+    }
 
     fun compassSector(azimuthDeg: Double): String {
         val az = normalizeAzimuth(azimuthDeg)
@@ -102,7 +141,7 @@ object OrientationMath {
     }
 
     fun formatPitchSummary(pitchDeg: Double): String {
-        val absVal = kotlin.math.abs(pitchDeg)
+        val absVal = abs(pitchDeg)
         return when {
             absVal < 3.0 -> String.format(java.util.Locale.US, "平视 %+.1f°", pitchDeg)
             pitchDeg > 0.0 -> String.format(java.util.Locale.US, "仰拍 +%.1f°", pitchDeg)

@@ -155,4 +155,20 @@ class ElevationKalmanFilterTest {
         assertEquals("Elevation should remain locked against micro-jitter", 120.0, kf.elevationM, 1e-6)
         assertEquals("Barometer bias must not be corrupted by stationary jitter", 5.0, kf.baroBiasM, 1e-6)
     }
+
+    @Test
+    fun robustWarmupFlushesNoisyColdStartAltitudeOutlierQuickly() {
+        val kf = ElevationKalmanFilter()
+        var ts = 1_000L
+        kf.updateBarometer(115.0, ts)
+        // 1st cold-start fix is off by +18m (130m instead of true 112m) with poor vAcc=18m
+        kf.updateGnss(130.0, 18.0f, 3.2, 5, 21.0, FixQuality.GNSS_SINGLE, ts + 200L)
+        // Next 6 clean dual-frequency fixes lock onto true 112.0m (vAcc=2.5m)
+        for (i in 1..6) {
+            ts += 1000L
+            kf.updateBarometer(115.0, ts)
+            kf.updateGnss(112.0, 2.5f, 1.0, 22, 37.0, FixQuality.GNSS_SINGLE, ts + 100L, hasDualFrequency = true)
+        }
+        assertEquals("Weighted-median warmup must flush cold-start outlier quickly", 112.0, kf.elevationM, 0.8)
+    }
 }

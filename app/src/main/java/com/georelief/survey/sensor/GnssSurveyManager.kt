@@ -7,11 +7,13 @@ import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.location.LocationRequest
 import android.location.OnNmeaMessageListener
 import android.location.altitude.AltitudeConverter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.georelief.survey.domain.fusion.ElevationKalmanFilter
 import com.georelief.survey.domain.fusion.HorizontalKalmanFilter
 import com.georelief.survey.domain.fusion.NmeaGgaData
@@ -56,8 +58,18 @@ data class PoseSnapshot(
 class GnssSurveyManager(private val context: Context) {
 
     private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    private val prefs = context.getSharedPreferences("georelief_sensor_calib", Context.MODE_PRIVATE)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    @Volatile
+    private var lastGpsFixMs = 0L
+
+    @Volatile
+    private var lastGpsHAccM = 999f
+
+    @Volatile
+    private var lastBiasPersistMs = 0L
 
     private val kalmanFilter = ElevationKalmanFilter()
     private val horizontalFilter = HorizontalKalmanFilter()
@@ -114,6 +126,7 @@ class GnssSurveyManager(private val context: Context) {
     private val driftGuard = AccelerometerDriftGuard(context) { isStationary ->
         kalmanFilter.setStationary(isStationary)
         horizontalFilter.setStationary(isStationary)
+        orientationTracker.setStationary(isStationary)
         if (_telemetry.value.isStationary != isStationary) {
             _telemetry.update { it.copy(isStationary = isStationary) }
         }
@@ -168,7 +181,13 @@ class GnssSurveyManager(private val context: Context) {
 
     private val locationListener = LocationListener { location ->
         scope.launch {
-            handleLocation(location)
+            handleLocation(location, isFusedFallback = false)
+        }
+    }
+
+    private val fusedLocationListener = LocationListener { location ->
+        scope.launch {
+            handleLocation(location, isFusedFallback = true)
         }
     }
 
@@ -249,6 +268,7 @@ class GnssSurveyManager(private val context: Context) {
     fun start() {
         if (started) return
         started = true
+        restorePersistedBaroBiasIfFresh()
         _telemetry.update { it.copy(baroAvailable = barometerManager.isAvailable) }
         barometerManager.start()
         driftGuard.start()
@@ -256,23 +276,50 @@ class GnssSurveyManager(private val context: Context) {
 
         try {
             if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                locationManager.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER,
-                    500L,
-                    0f,
-                    locationListener,
-                    Looper.getMainLooper()
-                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val gpsReq = LocationRequest.Builder(500L)
+                        .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY)
+                        .setMinUpdateIntervalMillis(250L)
+                        .setMinUpdateDistanceMeters(0f)
+                        .build()
+                    locationManager.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER,
+                        gpsReq,
+                        context.mainExecutor,
+                        locationListener
+                    )
+                } else {
+                    locationManager.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER,
+                        500L,
+                        0f,
+                        locationListener,
+                        Looper.getMainLooper()
+                    )
+                }
             }
+            // Subscribe to Android 12+ platform FUSED_PROVIDER (QTI FLP + Wi-Fi/Cell/GNSS on Xiaomi/OEMs,
+            // zero GMS required) for instant indoor/cold-start lock while keeping pure GPS primary outdoors.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER)
             ) {
-                // Keep GPS primary; only fall back to lastKnown if needed
+                val fusedReq = LocationRequest.Builder(1000L)
+                    .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY)
+                    .setMinUpdateIntervalMillis(500L)
+                    .setMinUpdateDistanceMeters(0f)
+                    .build()
+                locationManager.requestLocationUpdates(
+                    LocationManager.FUSED_PROVIDER,
+                    fusedReq,
+                    context.mainExecutor,
+                    fusedLocationListener
+                )
             }
         } catch (_: SecurityException) {
             started = false
             barometerManager.stop()
             driftGuard.stop()
+            orientationTracker.stop()
             return
         }
 
@@ -303,6 +350,10 @@ class GnssSurveyManager(private val context: Context) {
         } catch (_: Exception) {
         }
         try {
+            locationManager.removeUpdates(fusedLocationListener)
+        } catch (_: Exception) {
+        }
+        try {
             locationManager.unregisterGnssStatusCallback(gnssStatusCallback)
         } catch (_: Exception) {
         }
@@ -318,6 +369,7 @@ class GnssSurveyManager(private val context: Context) {
 
     fun calibrateBenchmark(knownElevationM: Double) {
         kalmanFilter.calibrateBenchmark(knownElevationM)
+        persistBaroBias(kalmanFilter.baroBiasM, kalmanFilter.elevationStdM, System.currentTimeMillis())
         _telemetry.update {
             it.copy(
                 fusedAltM = kalmanFilter.elevationM,
@@ -335,12 +387,14 @@ class GnssSurveyManager(private val context: Context) {
         calibratedLon: Double? = null,
         sigmaHorizontalM: Double? = null
     ) {
+        val now = System.currentTimeMillis()
         kalmanFilter.calibrateWithSatelliteAndBarometer(
             calibratedElevationM = calibratedElevationM,
             elevationSigmaM = elevationSigmaM,
             meanBaroAltM = meanBaroAltM,
-            timestampMs = System.currentTimeMillis()
+            timestampMs = now
         )
+        persistBaroBias(kalmanFilter.baroBiasM, kalmanFilter.elevationStdM, now)
         if (calibratedLat != null && calibratedLon != null && sigmaHorizontalM != null) {
             horizontalFilter.anchorStaticFix(calibratedLat, calibratedLon, sigmaHorizontalM)
         }
@@ -359,6 +413,31 @@ class GnssSurveyManager(private val context: Context) {
     fun resetFilter() {
         kalmanFilter.reset()
         horizontalFilter.reset()
+        prefs.edit().clear().apply()
+    }
+
+    private fun restorePersistedBaroBiasIfFresh() {
+        if (!barometerManager.isAvailable) return
+        val savedMs = prefs.getLong("baro_bias_ts_ms", 0L)
+        if (savedMs <= 0L) return
+        val ageSec = (System.currentTimeMillis() - savedMs) / 1000.0
+        if (ageSec in 0.0..21_600.0) { // Valid up to 6 hours for immediate indoor elevation stability
+            val savedBias = Double.fromBits(prefs.getLong("baro_bias_bits", 0L))
+            val savedSigma = prefs.getFloat("baro_bias_sigma", 2.0f).toDouble()
+            if (savedBias.isFinite() && abs(savedBias) < 500.0) {
+                kalmanFilter.restorePersistedBias(savedBias, ageSec, savedSigma)
+            }
+        }
+    }
+
+    private fun persistBaroBias(biasM: Double, sigmaM: Double, nowMs: Long) {
+        if (!barometerManager.isAvailable || !biasM.isFinite() || abs(biasM) >= 500.0) return
+        lastBiasPersistMs = nowMs
+        prefs.edit()
+            .putLong("baro_bias_bits", biasM.toRawBits())
+            .putFloat("baro_bias_sigma", sigmaM.toFloat().coerceIn(0.3f, 5.0f))
+            .putLong("baro_bias_ts_ms", nowMs)
+            .apply()
     }
 
     /**
@@ -379,28 +458,58 @@ class GnssSurveyManager(private val context: Context) {
         }
     }
 
-    private suspend fun handleLocation(location: Location) {
+    private suspend fun handleLocation(location: Location, isFusedFallback: Boolean = false) {
         val now = System.currentTimeMillis()
+        // Reject stale cached fixes (> 4.5 s old) so old network/GPS cache never poisons Kalman filters
+        val ageMs = (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000L
+        if (ageMs > 4_500L && _telemetry.value.hasGnssFix) {
+            return
+        }
+
+        val hAcc = if (location.hasAccuracy()) location.accuracy else 20f
+        if (isFusedFallback) {
+            // Outdoors with fresh high-accuracy GPS (<3.5s & <=15m), prefer raw GNSS over FUSED
+            val gpsFresh = (now - lastGpsFixMs) < 3_500L
+            if (gpsFresh && lastGpsHAccM <= 15f && hAcc >= lastGpsHAccM * 0.7f) {
+                return
+            }
+        } else {
+            lastGpsFixMs = now
+            lastGpsHAccM = hAcc
+        }
+
         val hasValid3dAlt = location.hasAltitude() &&
             (location.altitude != 0.0 || location.hasVerticalAccuracy())
         val ellipsoidAlt = if (hasValid3dAlt) location.altitude else _telemetry.value.ellipsoidAltM
 
-        val gga = latestGga?.takeIf { now - it.timestampMs < 4000L }
-        val gst = latestGst?.takeIf { now - it.timestampMs < 4000L }
+        val gga = if (!isFusedFallback) latestGga?.takeIf { now - it.timestampMs < 2500L } else null
+        val gst = if (!isFusedFallback) latestGst?.takeIf { now - it.timestampMs < 2500L } else null
 
         var mslAlt = ellipsoidAlt
         var geoidOffset = _telemetry.value.geoidOffsetM
         var geoidSource = _telemetry.value.geoidSource
         var altObserved = false
 
-        // Priority 1: Live NMEA GGA orthometric height + geoid undulation (includes RTK/external GNSS)
-        if (gga?.mslAltitudeM != null) {
-            mslAlt = gga.mslAltitudeM
-            geoidOffset = gga.geoidSeparationM ?: (ellipsoidAlt - mslAlt)
-            geoidSource = "NMEA-GGA"
+        // True MSL Priority Chain (eliminates Qualcomm/Xiaomi NMEA-vs-EGM2008 alternating jumps!):
+        // 1. High-precision RTK/DGPS NMEA-GGA (with valid non-zero geoid separation)
+        // 2. Android 14+ native OS/hardware location.mslAltitudeMeters (EGM2008 pre-computed)
+        // 3. Android 14+ AltitudeConverter EGM2008 offline geoid grid
+        // 4. NMEA-GGA MSL fallback (only when geoidSeparationM is present and non-zero)
+        val ggaMsl = gga?.mslAltitudeM
+        val ggaGeoid = gga?.geoidSeparationM
+        val ggaHasHighPrec = gga != null && ggaMsl != null && gga.fixQuality.isHighPrecision
+        val ggaHasGeoid = ggaMsl != null && ggaGeoid != null && abs(ggaGeoid) > 0.1
+        if (ggaHasHighPrec && ggaMsl != null) {
+            mslAlt = ggaMsl
+            geoidOffset = ggaGeoid ?: (ellipsoidAlt - mslAlt)
+            geoidSource = "NMEA-RTK"
+            altObserved = true
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && location.hasMslAltitude()) {
+            mslAlt = location.mslAltitudeMeters
+            geoidOffset = if (hasValid3dAlt) ellipsoidAlt - mslAlt else geoidOffset
+            geoidSource = "EGM2008-OS"
             altObserved = true
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && hasValid3dAlt) {
-            // Priority 2: Android 14+ built-in EGM2008 AltitudeConverter
             try {
                 altitudeConverter?.addMslAltitudeToLocation(context, location)
                 if (location.hasMslAltitude()) {
@@ -420,22 +529,29 @@ class GnssSurveyManager(private val context: Context) {
                 } catch (_: Exception) {
                 }
             }
-        } else if (hasValid3dAlt) {
+        }
+        if (!altObserved && ggaHasGeoid && ggaMsl != null && ggaGeoid != null) {
+            mslAlt = ggaMsl
+            geoidOffset = ggaGeoid
+            geoidSource = "NMEA-GGA"
+            altObserved = true
+        } else if (!altObserved && hasValid3dAlt && !isFusedFallback) {
             altObserved = true
         }
 
-        val hAcc = if (location.hasAccuracy()) location.accuracy else 20f
         val vAcc = when {
             gst?.altStdM != null -> gst.altStdM.toFloat()
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && location.hasMslAltitudeAccuracy() ->
+                location.mslAltitudeAccuracyMeters
             location.hasVerticalAccuracy() -> location.verticalAccuracyMeters
-            else -> (hAcc * 1.6f).coerceAtLeast(6f)
+            else -> (hAcc * 1.6f).coerceAtLeast(8f)
         }
         val fixQuality = gga?.fixQuality?.takeIf { it != FixQuality.INVALID } ?: FixQuality.GNSS_SINGLE
         val constStats = _telemetry.value.constellations
         val satsUsed = maxOf(constStats.usedInFix, gga?.satellitesUsed ?: 0)
 
-        if (altObserved) {
-            kalmanFilter.updateGnss(
+        if (altObserved && (!isFusedFallback || vAcc <= 15f)) {
+            val acceptedAlt = kalmanFilter.updateGnss(
                 gnssMslAltM = mslAlt,
                 verticalAccuracyM = vAcc,
                 hdop = gga?.hdop,
@@ -445,6 +561,10 @@ class GnssSurveyManager(private val context: Context) {
                 timestampMs = now,
                 hasDualFrequency = constStats.hasDualFrequency
             )
+            // Persist calibrated baro bias periodically when vertical fix is accurate (< 3.5 m)
+            if (acceptedAlt && kalmanFilter.elevationStdM <= 3.5 && (now - lastBiasPersistMs) >= 30_000L) {
+                persistBaroBias(kalmanFilter.baroBiasM, kalmanFilter.elevationStdM, now)
+            }
         }
 
         val speedMps = if (location.hasSpeed()) location.speed else 0f
@@ -476,7 +596,7 @@ class GnssSurveyManager(private val context: Context) {
                 geoidOffsetM = geoidOffset,
                 geoidSource = geoidSource,
                 baroBiasM = kalmanFilter.baroBiasM,
-                hAccuracyM = minOf(hAcc, horizFix.uncertaintyM.toFloat()),
+                hAccuracyM = horizFix.uncertaintyM.toFloat().coerceAtMost(hAcc * 1.2f),
                 vAccuracyM = vAcc,
                 fusedVUncertaintyM = if (kalmanFilter.isInitialized) kalmanFilter.elevationStdM else cur.fusedVUncertaintyM,
                 hdop = gga?.hdop,
