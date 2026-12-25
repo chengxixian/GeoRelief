@@ -35,7 +35,12 @@ class _PointCloudViewportState extends State<PointCloudViewport> {
   double _yaw = 0.65;
   double _pitch = 0.55;
   double _zoom = 1.0;
-  Offset _pan = Offset.zero;
+  // 3D orbit pivot offset in radius-normalized display-up coordinates (X right, Y up, Z forward).
+  // Middle-drag pans this 3D pivot directly so left-drag ALWAYS orbits around the new screen center!
+  double _targetX = 0.0;
+  double _targetY = 0.0;
+  double _targetZ = 0.0;
+  Size _viewportSize = const Size(800, 600);
   double _pointSize = 2.4;
   PointColorMode _colorMode = PointColorMode.rgb;
   bool _showTrajectory = true;
@@ -47,7 +52,9 @@ class _PointCloudViewportState extends State<PointCloudViewport> {
       _yaw = 0.65;
       _pitch = 0.55;
       _zoom = 1.0;
-      _pan = Offset.zero;
+      _targetX = 0.0;
+      _targetY = 0.0;
+      _targetZ = 0.0;
     });
   }
 
@@ -56,8 +63,27 @@ class _PointCloudViewportState extends State<PointCloudViewport> {
       _yaw = 0.0;
       _pitch = 1.54;
       _zoom = 1.05;
-      _pan = Offset.zero;
+      _targetX = 0.0;
+      _targetY = 0.0;
+      _targetZ = 0.0;
     });
+  }
+
+  void _panOrbitTarget(Offset screenDelta) {
+    final focal = math.max(120.0, math.min(_viewportSize.width, _viewportSize.height) * 0.92);
+    final normPerPx = (2.8 / _zoom) / focal;
+    final cosY = math.cos(_yaw), sinY = math.sin(_yaw);
+    final cosP = math.cos(_pitch), sinP = math.sin(_pitch);
+
+    // Camera orthonormal right & up vectors in display-up 3D space (exact inverse of _PointCloudPainter.project)
+    final rxX = cosY, rxY = 0.0, rxZ = sinY;
+    final upX = sinP * sinY, upY = cosP, upZ = -sinP * cosY;
+
+    final dx = screenDelta.dx * normPerPx;
+    final dy = screenDelta.dy * normPerPx;
+    _targetX += -dx * rxX + dy * upX;
+    _targetY += -dx * rxY + dy * upY;
+    _targetZ += -dx * rxZ + dy * upZ;
   }
 
   @override
@@ -87,7 +113,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> {
                   if ((event.buttons & (kMiddleMouseButton | kSecondaryMouseButton)) != 0) {
                     setState(() {
                       _isPanning = true;
-                      _pan += event.delta;
+                      _panOrbitTarget(event.delta);
                     });
                   }
                 },
@@ -119,23 +145,30 @@ class _PointCloudViewportState extends State<PointCloudViewport> {
                   },
                   onSecondaryTapDown: (_) {},
                   onDoubleTap: _resetCamera,
-                  child: RepaintBoundary(
-                    child: CustomPaint(
-                      size: Size.infinite,
-                      painter: _PointCloudPainter(
-                        cloud: widget.cloud,
-                        yaw: _yaw,
-                        pitch: _pitch,
-                        zoom: _zoom,
-                        pan: _pan,
-                        pointSize: _pointSize,
-                        colorMode: _colorMode,
-                        showTrajectory: _showTrajectory,
-                        showGrid: _showGrid,
-                        accentColor: cs.primary,
-                        tertiaryColor: cs.tertiary,
-                      ),
-                    ),
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      _viewportSize = Size(constraints.maxWidth, constraints.maxHeight);
+                      return RepaintBoundary(
+                        child: CustomPaint(
+                          size: Size.infinite,
+                          painter: _PointCloudPainter(
+                            cloud: widget.cloud,
+                            yaw: _yaw,
+                            pitch: _pitch,
+                            zoom: _zoom,
+                            targetX: _targetX,
+                            targetY: _targetY,
+                            targetZ: _targetZ,
+                            pointSize: _pointSize,
+                            colorMode: _colorMode,
+                            showTrajectory: _showTrajectory,
+                            showGrid: _showGrid,
+                            accentColor: cs.primary,
+                            tertiaryColor: cs.tertiary,
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               ),
@@ -325,7 +358,9 @@ class _PointCloudPainter extends CustomPainter {
   final double yaw;
   final double pitch;
   final double zoom;
-  final Offset pan;
+  final double targetX;
+  final double targetY;
+  final double targetZ;
   final double pointSize;
   final PointColorMode colorMode;
   final bool showTrajectory;
@@ -338,7 +373,9 @@ class _PointCloudPainter extends CustomPainter {
     required this.yaw,
     required this.pitch,
     required this.zoom,
-    required this.pan,
+    required this.targetX,
+    required this.targetY,
+    required this.targetZ,
     required this.pointSize,
     required this.colorMode,
     required this.showTrajectory,
@@ -349,8 +386,8 @@ class _PointCloudPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final cx = size.width * 0.5 + pan.dx;
-    final cy = size.height * 0.5 + pan.dy;
+    final cx = size.width * 0.5;
+    final cy = size.height * 0.5;
     final n = cloud.count;
     final xyz = cloud.xyz;
     final rgb = cloud.rgb;
@@ -399,12 +436,15 @@ class _PointCloudPainter extends CustomPainter {
     final cosP = math.cos(pitch), sinP = math.sin(pitch);
     final camDist = radius * 2.8 / zoom;
     final focal = math.min(size.width, size.height) * 0.92;
+    final offX = targetX * radius;
+    final offY = targetY * radius;
+    final offZ = targetZ * radius;
 
     Offset? project(double wx, double wy, double wz) {
-      // Map world into display-up space (X right, Y up, Z forward)
-      final lx = wx - meanX;
-      final ly = zIsUp ? (wz - meanZ) : -(wy - meanY);
-      final lz = zIsUp ? (wy - meanY) : (wz - meanZ);
+      // Map world into display-up space (X right, Y up, Z forward), centered on the panned 3D orbit pivot!
+      final lx = (wx - meanX) - offX;
+      final ly = (zIsUp ? (wz - meanZ) : -(wy - meanY)) - offY;
+      final lz = (zIsUp ? (wy - meanY) : (wz - meanZ)) - offZ;
 
       // Orbit yaw around Y, then pitch around X
       final rx = cosY * lx + sinY * lz;
@@ -444,29 +484,45 @@ class _PointCloudPainter extends CustomPainter {
       }
     }
 
-    // Batch-draw points using drawRawPoints grouped into quantized color buckets for 60 FPS!
+    // O(N) 24-slice back-to-front depth-bucketed rendering (Painter's algorithm):
+    // Eliminates background wall bleed-through on foreground surfaces and draws up to 120,000 crisp points!
     if (n > 0) {
       final elevSpan = math.max(maxElev - minElev, 1e-4);
-      // Cap drawn points per frame at ~40,000 for guaranteed 60 FPS even on resize
-      final drawStep = math.max(1, n ~/ 40000);
-      final Map<int, List<double>> buckets = {};
+      final drawStep = math.max(1, n ~/ 120000);
+      const int numBins = 24;
+      final zNear = math.max(0.05, camDist - radius * 2.2);
+      final zRange = math.max(radius * 4.4, 0.25);
+      final invZRange = (numBins - 1) / zRange;
+      final List<Map<int, List<double>>> depthBins = List.generate(numBins, (_) => <int, List<double>>{});
 
       for (int i = 0; i < n; i += drawStep) {
         final wx = xyz[i * 3];
         final wy = xyz[i * 3 + 1];
         final wz = xyz[i * 3 + 2];
-        final pt = project(wx, wy, wz);
-        if (pt == null) continue;
-        if (pt.dx < -10 || pt.dx > size.width + 10 || pt.dy < -10 || pt.dy > size.height + 10) {
+
+        final lx = (wx - meanX) - offX;
+        final ly = (zIsUp ? (wz - meanZ) : -(wy - meanY)) - offY;
+        final lz = (zIsUp ? (wy - meanY) : (wz - meanZ)) - offZ;
+
+        final rx = cosY * lx + sinY * lz;
+        final rz1 = -sinY * lx + cosY * lz;
+        final ry = cosP * ly - sinP * rz1;
+        final rz = sinP * ly + cosP * rz1 + camDist;
+        if (rz <= 0.05) continue;
+
+        final invZ = focal / rz;
+        final sx = cx + rx * invZ;
+        final sy = cy - ry * invZ;
+        if (sx < -10 || sx > size.width + 10 || sy < -10 || sy > size.height + 10) {
           continue;
         }
 
         int colorKey;
         if (colorMode == PointColorMode.rgb && rgb.length >= i * 3 + 3) {
-          // 5-bit quantized RGB bucket -> crisp true color while cutting draw calls 100x
-          final r = rgb[i * 3] & 0xF0;
-          final g = rgb[i * 3 + 1] & 0xF0;
-          final b = rgb[i * 3 + 2] & 0xF0;
+          // 5-bit quantized RGB bucket -> crisp rich true color with fast batched drawRawPoints
+          final r = rgb[i * 3] & 0xF8;
+          final g = rgb[i * 3 + 1] & 0xF8;
+          final b = rgb[i * 3 + 2] & 0xF8;
           colorKey = (0xFF << 24) | (r << 16) | (g << 8) | b;
         } else {
           final elev = zIsUp ? wz : -wy;
@@ -478,15 +534,23 @@ class _PointCloudPainter extends CustomPainter {
             colorKey = _terrainColor(t);
           }
         }
-        (buckets[colorKey] ??= <double>[]).addAll([pt.dx, pt.dy]);
+        final zBin = ((rz - zNear) * invZRange).floor().clamp(0, numBins - 1);
+        final list = depthBins[zBin][colorKey] ??= <double>[];
+        list.add(sx);
+        list.add(sy);
       }
 
       final ptPaint = Paint()
         ..strokeWidth = pointSize
         ..strokeCap = StrokeCap.round;
-      for (final entry in buckets.entries) {
-        ptPaint.color = Color(entry.key);
-        canvas.drawRawPoints(ui.PointMode.points, Float32List.fromList(entry.value), ptPaint);
+      // Paint farthest slice first -> nearest slice last so front objects cleanly occlude back walls!
+      for (int b = numBins - 1; b >= 0; b--) {
+        final bin = depthBins[b];
+        if (bin.isEmpty) continue;
+        for (final entry in bin.entries) {
+          ptPaint.color = Color(entry.key);
+          canvas.drawRawPoints(ui.PointMode.points, Float32List.fromList(entry.value), ptPaint);
+        }
       }
     }
 
@@ -557,7 +621,9 @@ class _PointCloudPainter extends CustomPainter {
       old.yaw != yaw ||
       old.pitch != pitch ||
       old.zoom != zoom ||
-      old.pan != pan ||
+      old.targetX != targetX ||
+      old.targetY != targetY ||
+      old.targetZ != targetZ ||
       old.pointSize != pointSize ||
       old.colorMode != colorMode ||
       old.showTrajectory != showTrajectory ||

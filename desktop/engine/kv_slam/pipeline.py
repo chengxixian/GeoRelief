@@ -6,6 +6,7 @@ integrated with GeoRelief GNSS/Baro georeferencing and 8 GB VRAM CPU offloading.
 
 from __future__ import annotations
 
+import base64
 import math
 import time
 from dataclasses import dataclass, field
@@ -78,6 +79,7 @@ class PipelineProgress:
     replace_cloud: bool = False                   # True after global PGO so UI refreshes all poses/points cleanly
     all_keyframes: Optional[List[List[float]]] = None
     all_trajectory: Optional[List[List[float]]] = None
+    preview_frame_jpeg_b64: Optional[str] = None  # Synchronized live input video frame (KV-SLAM paper split view)
 
 
 @dataclass
@@ -195,6 +197,24 @@ def resolve_compute_device(pref: str) -> torch.device:
     if norm == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     raise ValueError(f"不支持的计算设备选项: {pref}（可选: auto / cuda / cpu）")
+
+
+def _encode_preview_jpeg(rgb_u8: np.ndarray, max_width: int = 440) -> Optional[str]:
+    """Encode current RGB frame to lightweight JPEG base64 (~12 KB, <0.5 ms) for synced split view."""
+    try:
+        h, w = rgb_u8.shape[:2]
+        if w > max_width and w > 0:
+            nh = max(2, int(round(h * (max_width / float(w)))))
+            small = cv2.resize(rgb_u8, (max_width, nh), interpolation=cv2.INTER_AREA)
+        else:
+            small = rgb_u8
+        bgr = cv2.cvtColor(small, cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 74])
+        if ok:
+            return base64.b64encode(buf.tobytes()).decode("ascii")
+    except Exception:
+        pass
+    return None
 
 
 def _frame_sharpness(rgb_u8: np.ndarray) -> float:
@@ -908,6 +928,7 @@ class KVSlamPipeline:
                     latest_pose=world_poses[0][:3, 3].tolist(),
                     keyframe_pose=world_poses[0][:3, 3].tolist(),
                     point_batch_xyz=px, point_batch_rgb=pr,
+                    preview_frame_jpeg_b64=_encode_preview_jpeg(rgb_u8),
                 ))
                 continue
 
@@ -1023,16 +1044,13 @@ class KVSlamPipeline:
                                 i=k1, j=k2, inference_id=wid, Z_ij=Z_12, gamma_wi=1.0, gamma_wj=1.0
                             ))
                         # Establish scene gravity vertical g_world:
-                        # Priority 1: Tightly calibrated GeoRelief Android 15 Hz IMU gravity (2-DoF pitch/roll ONLY;
-                        # never compass yaw — avoids magnetic drift & timestamp lag corrupting visual KV-Cache!)
+                        # Priority 1: Time-offset-calibrated GeoRelief Android 15 Hz IMU gravity (2-DoF pitch/roll)
                         # Priority 2: Dominant horizontal surface normals (floor/treads/ceiling) -> camera -Y fallback
                         imu_ready = False
                         if imu_attitude is not None and imu_attitude.has_data:
                             init_ts = [keyframes[kid].timestamp_ms for kid in active_ids]
                             init_Rs = [sim3_to_sRt(world_poses[kid])[1] for kid in active_ids]
-                            # Require telemetry coverage over the init window (avoid stale t_rel_ms clamping)
-                            t_first = float(imu_attitude._times[0]) if len(imu_attitude._times) > 0 else 1e9
-                            if init_ts[-1] >= t_first + 200.0 and imu_attitude.calibrate(init_ts, init_Rs) and imu_attitude.init_error_deg <= 8.0:
+                            if imu_attitude.calibrate(init_ts, init_Rs):
                                 gravity_world = imu_attitude.g_world.copy()
                                 imu_ready = True
                                 for kid in active_ids[1:]:
@@ -1041,7 +1059,7 @@ class KVSlamPipeline:
                                         _, R_k, _ = sim3_to_sRt(world_poses[kid])
                                         g_ang = math.degrees(math.acos(np.clip(float((R_k @ g_cam) @ gravity_world), -1.0, 1.0)))
                                         if g_ang <= 10.0:
-                                            pose_graph.add_gravity_prior(kid, g_cam, gravity_world, weight=0.35)
+                                            pose_graph.add_gravity_prior(kid, g_cam, gravity_world, weight=0.45)
                         if not imu_ready:
                             init_ups: List[np.ndarray] = []
                             cam_ups: List[np.ndarray] = []
@@ -1214,10 +1232,29 @@ class KVSlamPipeline:
                             active_local_pts = dict(h_loc_pts)
                             active_local_pts[new_kid] = m_res.pointmaps[last_i].detach().float().cpu()
 
-                            # Add gentle 2-DoF gravity prior ONLY (NEVER hard-snap world_poses[new_kid] out of
-                            # sync with T_world_local, and NEVER inject noisy compass yaw into visual PGO!).
-                            # Automatically falls back to visual floor/ceiling normals if phone IMU lags/drifts >10 deg.
+                            # Retry IMU time-offset + mount calibration on early keyframes (KF 8/10/12/16)
+                            # once enough motion & telemetry overlap has accumulated for razor-sharp dt_ms sync!
                             wid = pose_graph.allocate_inference_id()
+                            if (
+                                imu_attitude is not None
+                                and imu_attitude.has_data
+                                and (not imu_attitude.calibrated)
+                                and len(all_kf_ids) in (8, 10, 12, 16)
+                            ):
+                                cal_ids = all_kf_ids[-12:]
+                                cal_ts = [keyframes[k].timestamp_ms for k in cal_ids]
+                                cal_Rs = [sim3_to_sRt(world_poses[k])[1] for k in cal_ids]
+                                if imu_attitude.calibrate(cal_ts, cal_Rs):
+                                    gravity_world = imu_attitude.g_world.copy()
+                                    imu_bad_streak = 0
+                                    for k in cal_ids[1:]:
+                                        g_c = imu_attitude.query_cam_gravity(keyframes[k].timestamp_ms)
+                                        if g_c is not None:
+                                            _, R_k, _ = sim3_to_sRt(world_poses[k])
+                                            g_a = math.degrees(math.acos(np.clip(float((R_k @ g_c) @ gravity_world), -1.0, 1.0)))
+                                            if g_a <= 10.0:
+                                                pose_graph.add_gravity_prior(k, g_c, gravity_world, weight=0.45)
+
                             used_imu_grav = False
                             if imu_attitude is not None and imu_attitude.calibrated and gravity_world is not None:
                                 g_cam_imu = imu_attitude.query_cam_gravity(t_ms)
@@ -1226,13 +1263,13 @@ class KVSlamPipeline:
                                     g_err_deg = math.degrees(
                                         math.acos(np.clip(float((R_nw @ g_cam_imu) @ gravity_world), -1.0, 1.0))
                                     )
-                                    if g_err_deg <= 10.0:
-                                        pose_graph.add_gravity_prior(new_kid, g_cam_imu, gravity_world, weight=0.30)
+                                    if g_err_deg <= 12.0:
+                                        pose_graph.add_gravity_prior(new_kid, g_cam_imu, gravity_world, weight=0.45)
                                         imu_bad_streak = 0
                                         used_imu_grav = True
                                     else:
                                         imu_bad_streak += 1
-                                        if imu_bad_streak >= 3:
+                                        if imu_bad_streak >= 5:
                                             imu_attitude.calibrated = False
                             if not used_imu_grav and gravity_world is not None:
                                 _, R_new_w, _ = sim3_to_sRt(world_poses[new_kid])
@@ -1362,6 +1399,7 @@ class KVSlamPipeline:
                     replace_cloud=replace_cloud,
                     all_keyframes=all_kfs_snap,
                     all_trajectory=all_traj_snap,
+                    preview_frame_jpeg_b64=_encode_preview_jpeg(rgb_u8),
                 ))
         finally:
             if hasattr(frame_iter, "close"):
@@ -1414,13 +1452,20 @@ class KVSlamPipeline:
                 loop_closure_count=loop_closure_count, tracking_status="TRACKING",
                 message="正在与 GeoRelief GNSS/气压遥测进行地理配准...",
             ))
+            imu_dt = imu_attitude.time_offset_ms if (imu_attitude is not None and imu_attitude.calibrated) else 0.0
             georef = align_slam_to_georelief_enu(
                 kf_timestamps_ms=geo_ts_map,
                 kf_poses_slam=geo_poses_map,
                 telemetry=input_info.telemetry,
                 origin_lat=input_info.origin_lat,
                 origin_lon=input_info.origin_lon,
+                time_offset_ms=imu_dt,
             )
+            if imu_attitude is not None and imu_attitude.calibrated:
+                georef.message = (
+                    f"{georef.message} · IMU重力已同步(Δt={imu_attitude.time_offset_ms:+.0f}ms, "
+                    f"误差{imu_attitude.init_grav_error_deg:.1f}°)"
+                )
         else:
             georef = GeorefAlignmentResult(
                 aligned=False,

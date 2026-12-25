@@ -48,12 +48,18 @@ object OrientationMath {
         val yN = ySign * rotationMatrix[4].toDouble()
         val yMag = hypot(yE, yN)
 
-        // Smoothly transition from -Z_dev (upright camera) to +Y_dev (flat compass) when |camU| > 0.55.
-        // Only engage +Y_dev when yMag is physically well-conditioned (>= 0.30, real orthonormal matrix).
+        // Check if phone is held near portrait (devX nearly horizontal -> |devXU| < 0.55).
+        // In landscape (roll ~ +/-90 deg), +Y_dev points 90 deg SIDEWAYS from the camera optical axis,
+        // so blending +Y_dev during landscape pitch-down would inject a fake 70-90 deg azimuth jump!
+        val devXU = rotationMatrix[6].toDouble()
+        val isPortraitLike = abs(devXU) < 0.55
+
+        // Smoothly transition from -Z_dev (upright camera) to +Y_dev (flat portrait compass) when |camU| > 0.55.
         val absCamU = abs(camU)
         val flatBlend = when {
             yMag < 0.30 -> 0.0
             horizMag < 0.08 -> 1.0
+            !isPortraitLike -> 0.0
             absCamU <= 0.55 -> 0.0
             absCamU >= 0.82 -> 1.0
             else -> (absCamU - 0.55) / (0.82 - 0.55)

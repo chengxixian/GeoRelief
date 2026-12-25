@@ -361,6 +361,7 @@ def align_slam_to_georelief_enu(
     telemetry: List[TelemetryRecord],
     origin_lat: float,
     origin_lon: float,
+    time_offset_ms: float = 0.0,
 ) -> GeorefAlignmentResult:
     """
     Solve Sim(3) alignment from arbitrary monocular KV-SLAM coordinates into GeoRelief's
@@ -374,7 +375,7 @@ def align_slam_to_georelief_enu(
         t_ms = kf_timestamps_ms.get(kid)
         if t_ms is None:
             continue
-        rec = interpolate_telemetry_at(telemetry, t_ms)
+        rec = interpolate_telemetry_at(telemetry, t_ms + time_offset_ms)
         if rec is None or not rec.has_gnss:
             continue
         src_pts.append(kf_poses_slam[kid][:3, 3].copy())
@@ -474,53 +475,62 @@ class ImuAttitudeModel:
         self.R_world_enu: np.ndarray = np.eye(3, dtype=np.float64)
         self.R_mount: np.ndarray = np.eye(3, dtype=np.float64)
         self.g_world: np.ndarray = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+        self.time_offset_ms: float = 0.0
         self.init_error_deg: float = 999.0
+        self.init_grav_error_deg: float = 999.0
 
     @property
     def has_data(self) -> bool:
         return len(self._times) >= 5
 
-    def query_enu_rot(self, t_ms: float) -> Optional[np.ndarray]:
+    def _query_enu_rot_raw(self, t_tel_ms: float) -> Optional[np.ndarray]:
         if len(self._times) == 0:
             return None
-        idx = int(np.searchsorted(self._times, t_ms))
+        idx = int(np.searchsorted(self._times, t_tel_ms))
         if idx <= 0:
-            if abs(self._times[0] - t_ms) > 500.0:
+            if abs(self._times[0] - t_tel_ms) > 350.0:
                 return None
             return self._rots[0].copy()
         if idx >= len(self._times):
-            if abs(self._times[-1] - t_ms) > 500.0:
+            if abs(self._times[-1] - t_tel_ms) > 350.0:
                 return None
             return self._rots[-1].copy()
         t0, t1 = float(self._times[idx - 1]), float(self._times[idx])
         if (t1 - t0) > 1000.0:
             return None
-        alpha = (t_ms - t0) / max(t1 - t0, 1e-6)
+        alpha = (t_tel_ms - t0) / max(t1 - t0, 1e-6)
         R0, R1 = self._rots[idx - 1], self._rots[idx]
         return R0 @ so3_exp(alpha * so3_log(R0.T @ R1))
+
+    def query_enu_rot(self, t_ms: float) -> Optional[np.ndarray]:
+        return self._query_enu_rot_raw(t_ms + self.time_offset_ms)
 
     def is_stationary(self, t_ms: float) -> bool:
         if len(self._times) == 0:
             return False
-        idx = int(np.clip(np.searchsorted(self._times, t_ms), 0, len(self._times) - 1))
+        idx = int(np.clip(np.searchsorted(self._times, t_ms + self.time_offset_ms), 0, len(self._times) - 1))
         return bool(self._stationary[idx])
 
-    def calibrate(self, kf_times_ms: List[float], kf_world_rots: List[np.ndarray]) -> bool:
-        """Self-calibrate (R_world_enu, R_mount) across 4 candidate 90-deg video rotations."""
-        if not self.has_data or len(kf_times_ms) < 2:
-            return False
+    def _fit_at_offset(
+        self,
+        kf_times_ms: List[float],
+        kf_world_rots: List[np.ndarray],
+        dt_ms: float,
+    ) -> Optional[Tuple[float, float, np.ndarray, np.ndarray]]:
         pairs: List[Tuple[np.ndarray, np.ndarray]] = []
         for t_ms, R_w in zip(kf_times_ms, kf_world_rots):
-            R_e = self.query_enu_rot(t_ms)
+            R_e = self._query_enu_rot_raw(t_ms + dt_ms)
             if R_e is not None:
                 pairs.append((R_e, R_w))
-        if len(pairs) < 2:
-            return False
+        if len(pairs) < max(4, len(kf_times_ms) // 2):
+            return None
 
-        # Test all 4 in-plane 90-deg mounts (handles portrait/landscape Android video rotation seamlessly)
-        best_err = float("inf")
+        best_rot_err = float("inf")
+        best_grav_err = float("inf")
         best_Rw = np.eye(3, dtype=np.float64)
         best_Rm = np.eye(3, dtype=np.float64)
+        e_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
         for deg in (0.0, 90.0, 180.0, 270.0):
             ang = math.radians(deg)
             c, s = math.cos(ang), math.sin(ang)
@@ -538,18 +548,59 @@ class ImuAttitudeModel:
                 for R_e, R_w in pairs
             ]
             med_err = float(np.median(errs))
-            if med_err < best_err:
-                best_err = med_err
+            if med_err < best_rot_err:
+                g_w = R_we @ e_up
+                g_w /= max(float(np.linalg.norm(g_w)), 1e-9)
+                g_errs = [
+                    math.degrees(math.acos(np.clip(float((R_w @ ((R_e @ R_m).T @ e_up)) @ g_w), -1.0, 1.0)))
+                    for R_e, R_w in pairs
+                ]
+                best_rot_err = med_err
+                best_grav_err = float(np.median(g_errs))
                 best_Rw = R_we
                 best_Rm = R_m
+        return best_rot_err, best_grav_err, best_Rw, best_Rm
 
-        if best_err > 22.0:
+    def calibrate(self, kf_times_ms: List[float], kf_world_rots: List[np.ndarray]) -> bool:
+        """Self-calibrate (time_offset_ms, R_world_enu, R_mount) handling Android MediaRecorder startup lag."""
+        if not self.has_data or len(kf_times_ms) < 4:
             return False
+
+        # Coarse sweep covering MediaRecorder startup delay (typically +400ms .. +1400ms on Android)
+        t0_hint = float(self._times[0])
+        coarse_dts = sorted(set([
+            0.0, 200.0, 400.0, 600.0, 800.0, 1000.0, 1200.0, 1400.0, 1600.0,
+            max(0.0, t0_hint), max(0.0, t0_hint + 200.0), max(0.0, t0_hint + 400.0),
+        ]))
+        best_dt = 0.0
+        best_fit: Optional[Tuple[float, float, np.ndarray, np.ndarray]] = None
+        for dt in coarse_dts:
+            fit = self._fit_at_offset(kf_times_ms, kf_world_rots, dt)
+            if fit is not None and (best_fit is None or fit[0] < best_fit[0]):
+                best_fit = fit
+                best_dt = dt
+        if best_fit is None:
+            return False
+
+        # Fine 50 ms refinement around best coarse offset
+        for delta in (-150.0, -100.0, -50.0, 50.0, 100.0, 150.0):
+            cand_dt = max(-400.0, best_dt + delta)
+            fit = self._fit_at_offset(kf_times_ms, kf_world_rots, cand_dt)
+            if fit is not None and fit[0] < best_fit[0]:
+                best_fit = fit
+                best_dt = cand_dt
+
+        rot_err, grav_err, best_Rw, best_Rm = best_fit
+        if rot_err > 12.0 or grav_err > 8.0:
+            return False
+
+        self.time_offset_ms = best_dt
         self.R_world_enu = best_Rw
         self.R_mount = best_Rm
         g_w = best_Rw @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
         self.g_world = g_w / max(float(np.linalg.norm(g_w)), 1e-9)
-        self.init_error_deg = best_err
+        self.init_error_deg = rot_err
+        self.init_grav_error_deg = grav_err
         self.calibrated = True
         return True
 

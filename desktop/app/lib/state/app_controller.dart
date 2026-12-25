@@ -29,6 +29,7 @@ class AppController extends ChangeNotifier {
   SlamProgress progress = const SlamProgress();
   SlamSummary? lastSummary;
   PointCloudBuffer pointCloud = PointCloudBuffer.empty();
+  Uint8List? liveVideoFrame;
   DemGridData? demGrid;
   Map<String, String> lastExportedFiles = const {};
   String? bannerMessage;
@@ -230,6 +231,7 @@ class AppController extends ChangeNotifier {
       isRunning = true;
       lastSummary = null;
       demGrid = null;
+      liveVideoFrame = null;
       lastExportedFiles = const {};
       _streamXyz.clear();
       _streamRgb.clear();
@@ -279,6 +281,12 @@ class AppController extends ChangeNotifier {
           final type = j['type']?.toString();
           if (type == 'progress') {
             progress = SlamProgress.fromJson(j);
+            final frameB64 = j['preview_frame_jpeg_b64']?.toString();
+            if (frameB64 != null && frameB64.isNotEmpty) {
+              try {
+                liveVideoFrame = base64Decode(frameB64);
+              } catch (_) {}
+            }
             bool cloudUpdated = false;
             final replaceCloud = j['replace_cloud'] == true;
 
@@ -328,7 +336,7 @@ class AppController extends ChangeNotifier {
             final px = j['point_batch_xyz'] as List?;
             final pr = j['point_batch_rgb'] as List?;
             if (px != null && pr != null && px.isNotEmpty) {
-              const int maxStreamFloats = 180000; // 60,000 live display points
+              const int maxStreamFloats = 300000; // 100,000 crisp live display points
               if (replaceCloud) {
                 _streamAccumulatedPoints = px.length ~/ 3;
               } else {
@@ -409,7 +417,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> _fetchFinalOutputs(String jobId) async {
     try {
-      pointCloud = await api.getPointCloud(jobId, maxPoints: 80000);
+      pointCloud = await api.getPointCloud(jobId, maxPoints: 120000);
       demGrid = await api.getDem(jobId);
       await refreshSystemAndModels();
       notifyListeners();

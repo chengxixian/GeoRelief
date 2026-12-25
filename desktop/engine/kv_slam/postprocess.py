@@ -60,11 +60,13 @@ def clean_point_cloud(
     if len(pts) == 0:
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
 
-    # Auto voxel size (~0.3% of scene diagonal) if not specified
+    # Preserve crisp per-keyframe structured point grid & sharp un-averaged colors (just like live preview!).
+    # Coarse voxel_down_sample shuffles points into random hash order and blurs textures, making final clouds
+    # look grainier than live generation. Only voxel-thin massive >1.2M point clouds with an ultra-fine grid.
     if voxel_size is None:
         bbox = np.percentile(pts, 98, axis=0) - np.percentile(pts, 2, axis=0)
         diag = float(np.linalg.norm(bbox))
-        voxel_size = max(diag * 0.0025, 0.01)
+        voxel_size = max(diag * 0.0010, 0.004)
 
     try:
         import open3d as o3d
@@ -72,11 +74,11 @@ def clean_point_cloud(
         pcd = o3d.geometry.PointCloud()
         pcd.points = o3d.utility.Vector3dVector(pts)
         pcd.colors = o3d.utility.Vector3dVector(cols)
-        if voxel_size > 0:
+        if len(pts) > 1_200_000 and voxel_size > 0:
             pcd = pcd.voxel_down_sample(voxel_size=voxel_size)
         if remove_outliers and len(pcd.points) > 100:
-            # Gentle SOR (std_ratio=2.8) removes isolated floating specks while preserving sparser
-            # grazing-angle floor and ceiling points.
+            # Gentle SOR (std_ratio=2.8) removes isolated floating specks while preserving exact structured
+            # coordinates, sharp RGB colors, and grazing-angle floors/ceilings.
             pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=12, std_ratio=2.8)
         pts = np.asarray(pcd.points, dtype=np.float32)
         cols = np.clip(np.asarray(pcd.colors) * 255.0, 0, 255).astype(np.uint8)

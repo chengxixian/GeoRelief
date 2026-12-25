@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import '../services/windows_native_bridge.dart';
 import '../state/app_controller.dart';
@@ -23,6 +24,7 @@ class WorkspaceScreen extends StatefulWidget {
 
 class _WorkspaceScreenState extends State<WorkspaceScreen> {
   final TextEditingController _pathCtrl = TextEditingController();
+  bool _showSplitVideo = true;
 
   @override
   void dispose() {
@@ -468,6 +470,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                               overflow: TextOverflow.ellipsis,
                             ),
                           ),
+                          if (c.liveVideoFrame != null) ...[
+                            TextButton.icon(
+                              onPressed: () => setState(() => _showSplitVideo = !_showSplitVideo),
+                              icon: Icon(
+                                _showSplitVideo ? Icons.vertical_split_rounded : Icons.videocam_rounded,
+                                size: 16,
+                              ),
+                              label: Text(_showSplitVideo ? '隐藏原视频' : '同屏对照'),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
                           if (c.lastSummary != null) ...[
                             TextButton.icon(
                               onPressed: widget.onOpen3DTab,
@@ -497,9 +510,31 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               ),
               const SizedBox(height: 12),
 
-              // Live 3D Viewport
+              // Live Split View (KV-SLAM Paper Style: Left = synced original video frame, Right = live 3D reconstruction)
               Expanded(
-                child: PointCloudViewport(cloud: c.pointCloud),
+                child: (c.liveVideoFrame != null && _showSplitVideo)
+                    ? Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(
+                            flex: 4,
+                            child: _LiveVideoSyncPanel(
+                              frameBytes: c.liveVideoFrame!,
+                              frameIdx: c.progress.frameIdx,
+                              totalFrames: c.progress.totalFrames,
+                              trackingStatus: c.progress.trackingStatus,
+                              isRunning: c.isRunning,
+                              sessionName: info?.sessionName ?? '输入视频',
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            flex: 6,
+                            child: PointCloudViewport(cloud: c.pointCloud),
+                          ),
+                        ],
+                      )
+                    : PointCloudViewport(cloud: c.pointCloud),
               ),
             ],
           ),
@@ -587,4 +622,117 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           ),
         ),
       );
+}
+
+class _LiveVideoSyncPanel extends StatelessWidget {
+  final Uint8List frameBytes;
+  final int frameIdx;
+  final int totalFrames;
+  final String trackingStatus;
+  final bool isRunning;
+  final String sessionName;
+
+  const _LiveVideoSyncPanel({
+    required this.frameBytes,
+    required this.frameIdx,
+    required this.totalFrames,
+    required this.trackingStatus,
+    required this.isRunning,
+    required this.sessionName,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final bg = Color.lerp(cs.surfaceContainerLowest, const Color(0xFF0A100F), 0.78)!;
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(24),
+      child: Container(
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.25)),
+        ),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Center(
+              child: Image.memory(
+                frameBytes,
+                fit: BoxFit.contain,
+                gaplessPlayback: true,
+                filterQuality: FilterQuality.medium,
+              ),
+            ),
+            // Top-left live sync badge
+            Positioned(
+              left: 12,
+              top: 12,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.62),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: isRunning ? const Color(0xFF22C55E) : cs.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '原视频同步 · 帧 $frameIdx / ${totalFrames > 0 ? totalFrames : frameIdx}',
+                      style: GeoReliefTheme.monoMetric.copyWith(color: Colors.white, fontSize: 11),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            // Bottom label matching KV-SLAM paper demo layout
+            Positioned(
+              left: 12,
+              right: 12,
+              bottom: 12,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.58),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.videocam_rounded, size: 14, color: cs.primary),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        sessionName,
+                        style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w600),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Text(
+                      trackingStatus,
+                      style: GeoReliefTheme.monoMetric.copyWith(
+                        color: const Color(0xFF7AD7C0),
+                        fontSize: 10.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
