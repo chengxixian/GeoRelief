@@ -75,7 +75,9 @@ def clean_point_cloud(
         if voxel_size > 0:
             pcd = pcd.voxel_down_sample(voxel_size=voxel_size)
         if remove_outliers and len(pcd.points) > 100:
-            pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=16, std_ratio=2.0)
+            # Gentle SOR (std_ratio=2.8) removes isolated floating specks while preserving sparser
+            # grazing-angle floor and ceiling points.
+            pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=12, std_ratio=2.8)
         pts = np.asarray(pcd.points, dtype=np.float32)
         cols = np.clip(np.asarray(pcd.colors) * 255.0, 0, 255).astype(np.uint8)
     except Exception:

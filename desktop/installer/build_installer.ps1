@@ -46,6 +46,20 @@ $stageEngine = Join-Path $stageDir "engine"
 New-Item -ItemType Directory -Force -Path $stageEngine | Out-Null
 robocopy $engineDir $stageEngine /E /XD __pycache__ .pytest_cache /XF *.pyc *.pyo | Out-Null
 
+# 2b. Bundle pure-Python Apache-2.0 Depth-Anything-3 source (~1 MB, ~180 KB LZMA)
+#     100% GPL-3.0 compatible; eliminates GitHub access & hatch-vcs VCS errors on end-user PCs
+$da3PkgSrc = "D:\tool\src\Depth-Anything-3\src\depth_anything_3"
+if (Test-Path $da3PkgSrc) {
+    $stageVendorDa3 = Join-Path $stageEngine "vendor\depth_anything_3"
+    New-Item -ItemType Directory -Force -Path $stageVendorDa3 | Out-Null
+    robocopy $da3PkgSrc $stageVendorDa3 /E /XD __pycache__ /XF *.pyc *.pyo | Out-Null
+    $da3Lic = "D:\tool\src\Depth-Anything-3\LICENSE"
+    if (Test-Path $da3Lic) {
+        Copy-Item -Path $da3Lic -Destination (Join-Path $stageEngine "vendor\LICENSE-Depth-Anything-3-Apache-2.0.txt") -Force
+    }
+    Write-Output "Staged Apache-2.0 Depth-Anything-3 package into engine/vendor"
+}
+
 # 3. Embeddable Python 3.11 runtime from D:\tool\python-embed (keeps installer tiny & self-contained)
 $embedSrc = "D:\tool\python-embed"
 if (Test-Path $embedSrc) {

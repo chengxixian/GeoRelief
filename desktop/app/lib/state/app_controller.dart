@@ -189,6 +189,11 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> inspectPath(String path, {String? slamCaptureName}) async {
+    if (!engineReady) {
+      bannerMessage = '本地 KV-SLAM 引擎尚未就绪（${engine.statusMessage}）。请等待左下角变为【就绪】，或点击左侧【设置】安装/修复 PyTorch 运行时。';
+      notifyListeners();
+      return;
+    }
     try {
       bannerMessage = null;
       inspectedInput = await api.inspectInput(path, slamCaptureName: slamCaptureName);
@@ -207,6 +212,11 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> startReconstruction() async {
+    if (!engineReady) {
+      bannerMessage = '本地 KV-SLAM 引擎尚未就绪（${engine.statusMessage}）。请先在【设置】中完成或修复 PyTorch 运行时安装。';
+      notifyListeners();
+      return;
+    }
     final input = inspectedInput;
     if (input == null) {
       bannerMessage = '请先导入 GeoRelief 测区 ZIP、视频或图像文件夹';

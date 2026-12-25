@@ -40,9 +40,35 @@ class EngineManager extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  static bool _isAsciiPath(String path) => path.codeUnits.every((c) => c < 128);
+
+  static bool _isDirWritable(String dirPath) {
+    try {
+      final dir = Directory(dirPath);
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      final probe = File(p.join(dirPath, '.georelief_write_test'));
+      probe.writeAsStringSync('ok');
+      probe.deleteSync();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   String get userDataDir {
     final localApp = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
     return p.join(localApp, 'GeoReliefDesktop');
+  }
+
+  /// Pure-ASCII data root for Python venv & HuggingFace cache when the Windows username
+  /// contains non-ASCII characters (e.g. C:\Users\高), preventing pip/DLL path failures.
+  String get safeAsciiDataDir {
+    if (_isAsciiPath(userDataDir)) return userDataDir;
+    final pub = Platform.environment['PUBLIC'];
+    if (pub != null && pub.isNotEmpty && _isAsciiPath(pub)) {
+      return p.join(pub, 'GeoReliefDesktop');
+    }
+    return userDataDir;
   }
 
   String get defaultTargetVenv {
@@ -53,9 +79,15 @@ class EngineManager extends ChangeNotifier {
       final parent = p.dirname(resolvedPython!);
       return p.basename(parent).toLowerCase() == 'scripts' ? p.dirname(parent) : parent;
     }
-    return Directory(r'D:\tool').existsSync()
-        ? r'D:\tool\kv-slam-venv'
-        : p.join(userDataDir, 'venv');
+    if (Directory(r'D:\tool').existsSync()) {
+      return r'D:\tool\kv-slam-venv';
+    }
+    final exeDir = p.dirname(Platform.resolvedExecutable);
+    final installRuntime = p.join(exeDir, 'runtime');
+    if (_isAsciiPath(exeDir) && _isDirWritable(installRuntime)) {
+      return p.join(installRuntime, 'venv');
+    }
+    return p.join(safeAsciiDataDir, 'venv');
   }
 
   bool get hasLocalRuntime => resolvedEngineDir != null && resolvedPython != null;
@@ -156,18 +188,23 @@ class EngineManager extends ChangeNotifier {
       if (Platform.environment['GEORELIEF_PYTHON'] != null)
         Platform.environment['GEORELIEF_PYTHON']!,
       p.join(exeDir, 'runtime', 'venv', 'Scripts', 'python.exe'),
+      p.join(exeDir, 'runtime', 'venv', 'python.exe'),
+      p.join(safeAsciiDataDir, 'venv', 'Scripts', 'python.exe'),
+      p.join(safeAsciiDataDir, 'venv', 'python.exe'),
       p.join(userDataDir, 'venv', 'Scripts', 'python.exe'),
       p.join(userDataDir, 'venv', 'python.exe'),
       r'D:\tool\kv-slam-venv\Scripts\python.exe',
     ];
     for (final py in candidates) {
       if (File(py).existsSync()) {
-        // Quick check that fastapi + torch are present in this venv/embed runtime
+        // Verify core runtime packages exist before treating this venv as ready
         final parent = p.dirname(py);
         final root = p.basename(parent).toLowerCase() == 'scripts' ? p.dirname(parent) : parent;
         final sitePkgs = p.join(root, 'Lib', 'site-packages');
         if (Directory(p.join(sitePkgs, 'torch')).existsSync() &&
-            Directory(p.join(sitePkgs, 'fastapi')).existsSync()) {
+            Directory(p.join(sitePkgs, 'fastapi')).existsSync() &&
+            Directory(p.join(sitePkgs, 'uvicorn')).existsSync() &&
+            Directory(p.join(sitePkgs, 'cv2')).existsSync()) {
           return py;
         }
       }
@@ -190,19 +227,25 @@ class EngineManager extends ChangeNotifier {
 
     final env = Map<String, String>.from(Platform.environment);
     env['PYTHONPATH'] = eng;
+    env['PYTHONUTF8'] = '1';
+    env['PYTHONIOENCODING'] = 'utf-8';
     env.putIfAbsent('HF_HOME', () {
       if (Directory(r'D:\tool\hf-cache').existsSync()) {
         return r'D:\tool\hf-cache';
       }
-      return p.join(userDataDir, 'models');
+      return p.join(safeAsciiDataDir, 'models');
     });
 
+    final appPy = p.join(eng, 'server', 'app.py');
+    int? exitedCode;
+
     try {
+      // Launch server/app.py directly instead of `-m server.app` so Windows Embeddable Python
+      // (whose python311._pth ignores PYTHONPATH and cwd) always locates kv_slam & server cleanly.
       _serverProc = await Process.start(
         py,
         [
-          '-m',
-          'server.app',
+          appPy,
           '--host',
           '127.0.0.1',
           '--port',
@@ -213,11 +256,28 @@ class EngineManager extends ChangeNotifier {
         workingDirectory: eng,
         environment: env,
       );
-      _serverProc!.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen(_appendLog);
-      _serverProc!.stderr.transform(utf8.decoder).transform(const LineSplitter()).listen(_appendLog);
+      _serverProc!.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen(_appendLog);
+      _serverProc!.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen(_appendLog);
+      unawaited(_serverProc!.exitCode.then((code) {
+        exitedCode = code;
+      }));
 
-      // Fast 150ms polling (with lazy-import FastAPI startup this typically completes in ~350-600ms)
+      // Fast 150ms polling with immediate early-exit detection so a crashed sidecar never hangs on "启动中"
       for (int i = 0; i < 160; i++) {
+        if (exitedCode != null) {
+          await Future.delayed(const Duration(milliseconds: 120));
+          final tailErr = logs.isNotEmpty ? logs.last : '无错误输出';
+          status = EngineLifecycle.error;
+          statusMessage = '引擎启动异常退出 (code $exitedCode): $tailErr';
+          notifyListeners();
+          return;
+        }
         await Future.delayed(const Duration(milliseconds: 150));
         if (await api.checkHealth(timeout: const Duration(milliseconds: 500))) {
           status = EngineLifecycle.ready;
@@ -252,7 +312,7 @@ class EngineManager extends ChangeNotifier {
     }
 
     status = EngineLifecycle.settingUp;
-    statusMessage = '正在${forceReinstallTorch ? "重装/切换" : "安装"} PyTorch (${useCuda ? "CUDA 12.6 GPU" : "纯 CPU"}) 与 KV-SLAM 运行时...';
+    statusMessage = '正在${forceReinstallTorch ? "重装/切换" : "安装"} PyTorch (${useCuda ? "CUDA GPU 自动适配" : "纯 CPU"}) 与 KV-SLAM 运行时...';
     logs.clear();
     notifyListeners();
 
@@ -266,7 +326,7 @@ class EngineManager extends ChangeNotifier {
           '-WindowStyle',
           'Hidden',
           '-Command',
-          r"Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like '*server.app*18765*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+          r"Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and ($_.CommandLine -like '*server.app*18765*' -or $_.CommandLine -like '*server\app.py*18765*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
         ]).timeout(const Duration(seconds: 5));
       } catch (_) {}
       await Future.delayed(const Duration(milliseconds: 500));
@@ -294,12 +354,22 @@ class EngineManager extends ChangeNotifier {
       ];
       _appendLog('> powershell ${args.join(' ')}');
 
-      final proc = await Process.start('powershell.exe', args);
-      proc.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen(_appendLog);
-      proc.stderr.transform(utf8.decoder).transform(const LineSplitter()).listen(_appendLog);
+      final procEnv = Map<String, String>.from(Platform.environment);
+      procEnv['PYTHONUTF8'] = '1';
+      procEnv['PYTHONIOENCODING'] = 'utf-8';
+      final proc = await Process.start('powershell.exe', args, environment: procEnv);
+      proc.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen(_appendLog);
+      proc.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen(_appendLog);
       final code = await proc.exitCode;
       if (code != 0) {
-        throw Exception('环境配置脚本退出码 $code');
+        final tailErr = logs.isNotEmpty ? logs.last : '退出码 $code';
+        throw Exception('环境配置失败 (退出码 $code): $tailErr');
       }
 
       resolvedEngineDir = eng;

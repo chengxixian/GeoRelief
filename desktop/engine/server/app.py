@@ -17,6 +17,15 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+# Ensure GeoRelief engine root and bundled Apache-2.0 vendor packages are always importable,
+# even under Windows Embeddable Python (whose python311._pth ignores PYTHONPATH and cwd).
+_ENGINE_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ENGINE_ROOT not in sys.path:
+    sys.path.insert(0, _ENGINE_ROOT)
+_VENDOR_DIR = Path(_ENGINE_ROOT) / "vendor"
+if _VENDOR_DIR.is_dir() and str(_VENDOR_DIR) not in sys.path:
+    sys.path.insert(0, str(_VENDOR_DIR))
+
 import numpy as np
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -128,6 +137,15 @@ def _detect_gpu_info() -> dict:
             props = torch.cuda.get_device_properties(0)
             info["gpu_name"] = props.name
             info["vram_total_gb"] = round(props.total_memory / (1024 ** 3), 2)
+            # Verify PyTorch CUDA kernels actually support this GPU architecture (e.g., RTX 50xx sm_120 needs cu128)
+            try:
+                cap = f"sm_{props.major}{props.minor}"
+                arches = torch.cuda.get_arch_list() or []
+                if arches and cap not in arches:
+                    info["cuda_available"] = False
+                    info["gpu_name"] = f"{props.name} (当前 PyTorch 不支持 {cap}，请在设置中重装 CUDA 12.8 版)"
+            except Exception:
+                pass
     except Exception:
         pass
     try:

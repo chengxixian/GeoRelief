@@ -530,25 +530,56 @@ class KVSlamPipeline:
 
     @staticmethod
     def _clean_pointmap_mask(pts_hw3: np.ndarray, conf_hw: np.ndarray, tau_conf: float) -> np.ndarray:
-        """Filter invalid depths, far sky/background (>6x median z), and flying depth-edge discontinuities."""
+        """Filter invalid depths, far sky/background (>6x median z), and flying depth-edge discontinuities.
+
+        Uses projective-invariant inverse-depth planarity (d = 1/Z is strictly linear on any 3D plane,
+        so d[i+1] - 2*d[i] + d[i-1] == 0 on grazing-angle floors & ceilings!) so flat floors, ceilings,
+        and corridors are preserved intact while true foreground/background flying pixels are rejected.
+        """
         z = pts_hw3[..., 2]
-        valid = np.isfinite(pts_hw3).all(axis=-1) & (z > 0.05) & (z < 60.0) & (conf_hw >= tau_conf)
+        # Allow slightly softer confidence (0.5 * tau_conf) on smooth textureless planes (white ceilings/floors)
+        soft_conf = max(0.03, 0.5 * tau_conf)
+        valid = np.isfinite(pts_hw3).all(axis=-1) & (z > 0.05) & (z < 60.0) & (conf_hw >= soft_conf)
         if not np.any(valid):
             return valid
         med_z = float(np.median(z[valid]))
         z_max = min(max(med_z * 6.0, 2.0), 50.0)
         valid = valid & (z <= z_max)
 
-        # Reject flying silhouette pixels where depth jumps >11% across adjacent grid cells
+        # Reject flying silhouette pixels while preserving smooth grazing-angle planes (floors/ceilings):
+        # A flat plane at any angle satisfies 1/Z(u,v) = a*u + b*v + c => zero 2nd derivative of 1/Z!
         if z.shape[0] >= 3 and z.shape[1] >= 3:
             z_safe = np.maximum(z, 1e-4)
+            inv_z = 1.0 / z_safe
+
+            # 1st-order relative depth jumps across adjacent samples
             dx = np.abs(z[:, 1:] - z[:, :-1]) / np.minimum(z_safe[:, 1:], z_safe[:, :-1])
             dy = np.abs(z[1:, :] - z[:-1, :]) / np.minimum(z_safe[1:, :], z_safe[:-1, :])
-            edge = np.zeros_like(valid)
-            edge[:, :-1] |= dx > 0.11
-            edge[:, 1:] |= dx > 0.11
-            edge[:-1, :] |= dy > 0.11
-            edge[1:, :] |= dy > 0.11
+
+            # 2nd-order inverse-depth curvature (0 on any flat floor/ceiling/wall, large on silhouette edges!)
+            curv_x = np.zeros_like(z, dtype=np.float32)
+            curv_y = np.zeros_like(z, dtype=np.float32)
+            curv_x[:, 1:-1] = np.abs(inv_z[:, 2:] - 2.0 * inv_z[:, 1:-1] + inv_z[:, :-2]) / np.maximum(inv_z[:, 1:-1], 1e-4)
+            curv_y[1:-1, :] = np.abs(inv_z[2:, :] - 2.0 * inv_z[1:-1, :] + inv_z[:-2, :]) / np.maximum(inv_z[1:-1, :], 1e-4)
+            non_planar = (curv_x > 0.08) | (curv_y > 0.08)
+
+            # Only require full tau_conf where surface is non-planar (textured/edges); keep low-texture smooth planes
+            valid = valid & ((conf_hw >= tau_conf) | (~non_planar))
+
+            # Extreme cliff (>32%) is always a discontinuity; moderate jump (15%-32%) only dropped if non-planar
+            cliff = np.zeros_like(valid)
+            cliff[:, :-1] |= dx > 0.32
+            cliff[:, 1:] |= dx > 0.32
+            cliff[:-1, :] |= dy > 0.32
+            cliff[1:, :] |= dy > 0.32
+
+            mod_jump = np.zeros_like(valid)
+            mod_jump[:, :-1] |= dx > 0.15
+            mod_jump[:, 1:] |= dx > 0.15
+            mod_jump[:-1, :] |= dy > 0.15
+            mod_jump[1:, :] |= dy > 0.15
+
+            edge = cliff | (mod_jump & non_planar)
             valid = valid & (~edge)
         return valid
 
@@ -784,6 +815,7 @@ class KVSlamPipeline:
         last_valid_pose = np.eye(4, dtype=np.float64)
         gravity_world: Optional[np.ndarray] = None
         imu_attitude = ImuAttitudeModel(input_info.telemetry) if input_info.telemetry else None
+        imu_bad_streak = 0
         is_8gb_gpu = (
             self.device.type == "cuda"
             and torch.cuda.get_device_properties(self.device).total_memory <= 9.0 * (1024 ** 3)
@@ -991,22 +1023,25 @@ class KVSlamPipeline:
                                 i=k1, j=k2, inference_id=wid, Z_ij=Z_12, gamma_wi=1.0, gamma_wj=1.0
                             ))
                         # Establish scene gravity vertical g_world:
-                        # Priority 1: Calibrated GeoRelief Android 15 Hz IMU (azimuth/pitch/roll + gravity)
+                        # Priority 1: Tightly calibrated GeoRelief Android 15 Hz IMU gravity (2-DoF pitch/roll ONLY;
+                        # never compass yaw — avoids magnetic drift & timestamp lag corrupting visual KV-Cache!)
                         # Priority 2: Dominant horizontal surface normals (floor/treads/ceiling) -> camera -Y fallback
                         imu_ready = False
                         if imu_attitude is not None and imu_attitude.has_data:
                             init_ts = [keyframes[kid].timestamp_ms for kid in active_ids]
                             init_Rs = [sim3_to_sRt(world_poses[kid])[1] for kid in active_ids]
-                            if imu_attitude.calibrate(init_ts, init_Rs):
+                            # Require telemetry coverage over the init window (avoid stale t_rel_ms clamping)
+                            t_first = float(imu_attitude._times[0]) if len(imu_attitude._times) > 0 else 1e9
+                            if init_ts[-1] >= t_first + 200.0 and imu_attitude.calibrate(init_ts, init_Rs) and imu_attitude.init_error_deg <= 8.0:
                                 gravity_world = imu_attitude.g_world.copy()
                                 imu_ready = True
                                 for kid in active_ids[1:]:
                                     g_cam = imu_attitude.query_cam_gravity(keyframes[kid].timestamp_ms)
                                     if g_cam is not None:
-                                        pose_graph.add_gravity_prior(kid, g_cam, gravity_world, weight=1.4)
-                                    R_imu_k = imu_attitude.query_world_rot(keyframes[kid].timestamp_ms)
-                                    if R_imu_k is not None:
-                                        pose_graph.add_orientation_prior(kid, R_imu_k, weight=0.30)
+                                        _, R_k, _ = sim3_to_sRt(world_poses[kid])
+                                        g_ang = math.degrees(math.acos(np.clip(float((R_k @ g_cam) @ gravity_world), -1.0, 1.0)))
+                                        if g_ang <= 10.0:
+                                            pose_graph.add_gravity_prior(kid, g_cam, gravity_world, weight=0.35)
                         if not imu_ready:
                             init_ups: List[np.ndarray] = []
                             cam_ups: List[np.ndarray] = []
@@ -1179,24 +1214,27 @@ class KVSlamPipeline:
                             active_local_pts = dict(h_loc_pts)
                             active_local_pts[new_kid] = m_res.pointmaps[last_i].detach().float().cpu()
 
-                            # Add relative-pose Sim(3) factors (reject any outlier edge with large initial residual)
+                            # Add gentle 2-DoF gravity prior ONLY (NEVER hard-snap world_poses[new_kid] out of
+                            # sync with T_world_local, and NEVER inject noisy compass yaw into visual PGO!).
+                            # Automatically falls back to visual floor/ceiling normals if phone IMU lags/drifts >10 deg.
                             wid = pose_graph.allocate_inference_id()
-                            # If calibrated GeoRelief IMU attitude is available and visual rotation jumps >15 deg
-                            # (e.g., glass/mirror reflection hallucination), pull rotation cleanly toward IMU!
-                            if imu_attitude is not None and imu_attitude.calibrated:
-                                R_imu_new = imu_attitude.query_world_rot(t_ms)
-                                if R_imu_new is not None:
-                                    s_nw, R_nw, t_nw = sim3_to_sRt(world_poses[new_kid])
-                                    d_imu_vec = so3_log(R_nw.T @ R_imu_new)
-                                    if math.degrees(float(np.linalg.norm(d_imu_vec))) > 15.0:
-                                        R_fixed = R_nw @ so3_exp(0.65 * d_imu_vec)
-                                        world_poses[new_kid] = sim3_from_sRt(s_nw, R_fixed, t_nw)
-                                        cur_pose_world = world_poses[new_kid].copy()
-                                    pose_graph.add_orientation_prior(new_kid, R_imu_new, weight=0.30)
+                            used_imu_grav = False
+                            if imu_attitude is not None and imu_attitude.calibrated and gravity_world is not None:
                                 g_cam_imu = imu_attitude.query_cam_gravity(t_ms)
-                                if g_cam_imu is not None and gravity_world is not None:
-                                    pose_graph.add_gravity_prior(new_kid, g_cam_imu, gravity_world, weight=1.4)
-                            elif gravity_world is not None:
+                                if g_cam_imu is not None:
+                                    _, R_nw, _ = sim3_to_sRt(world_poses[new_kid])
+                                    g_err_deg = math.degrees(
+                                        math.acos(np.clip(float((R_nw @ g_cam_imu) @ gravity_world), -1.0, 1.0))
+                                    )
+                                    if g_err_deg <= 10.0:
+                                        pose_graph.add_gravity_prior(new_kid, g_cam_imu, gravity_world, weight=0.30)
+                                        imu_bad_streak = 0
+                                        used_imu_grav = True
+                                    else:
+                                        imu_bad_streak += 1
+                                        if imu_bad_streak >= 3:
+                                            imu_attitude.calibrated = False
+                            if not used_imu_grav and gravity_world is not None:
                                 _, R_new_w, _ = sim3_to_sRt(world_poses[new_kid])
                                 exp_up_cam = R_new_w.T @ gravity_world
                                 dom_up = self._estimate_dominant_up_normal(

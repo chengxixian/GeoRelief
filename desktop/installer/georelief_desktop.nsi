@@ -72,7 +72,7 @@ FunctionEnd
   Pop $0
   Pop $1
   ; Stop only the local GeoRelief KV-SLAM sidecar (port 18765) without affecting other Python apps
-  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq 'python.exe' -and $$_.CommandLine -like '*server.app*18765*' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq 'python.exe' -and ($$_.CommandLine -like '*server.app*18765*' -or $$_.CommandLine -like '*server\app.py*18765*') } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
   Pop $0
   Pop $1
   Sleep 500

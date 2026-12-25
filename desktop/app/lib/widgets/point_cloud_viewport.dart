@@ -40,6 +40,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> {
   PointColorMode _colorMode = PointColorMode.rgb;
   bool _showTrajectory = true;
   bool _showGrid = true;
+  bool _isPanning = false;
 
   void _resetCamera() {
     setState(() {
@@ -74,43 +75,66 @@ class _PointCloudViewportState extends State<PointCloudViewport> {
         ),
         child: Stack(
           children: [
-            Listener(
-              onPointerSignal: (event) {
-                if (event is PointerScrollEvent) {
-                  setState(() {
-                    final factor = event.scrollDelta.dy > 0 ? 0.90 : 1.11;
-                    _zoom = (_zoom * factor).clamp(0.2, 12.0);
-                  });
-                }
-              },
-              child: GestureDetector(
-                onScaleUpdate: (details) {
-                  setState(() {
-                    if (details.pointerCount >= 2) {
-                      _zoom = (_zoom * details.scale).clamp(0.2, 12.0);
-                    } else {
-                      _yaw += details.focalPointDelta.dx * 0.008;
-                      _pitch = (_pitch + details.focalPointDelta.dy * 0.008).clamp(-1.55, 1.55);
-                    }
-                  });
+            MouseRegion(
+              cursor: _isPanning ? SystemMouseCursors.grabbing : SystemMouseCursors.grab,
+              child: Listener(
+                onPointerDown: (event) {
+                  if ((event.buttons & (kMiddleMouseButton | kSecondaryMouseButton)) != 0) {
+                    setState(() => _isPanning = true);
+                  }
                 },
-                onSecondaryTapDown: (_) {},
-                onDoubleTap: _resetCamera,
-                child: RepaintBoundary(
-                  child: CustomPaint(
-                    size: Size.infinite,
-                    painter: _PointCloudPainter(
-                      cloud: widget.cloud,
-                      yaw: _yaw,
-                      pitch: _pitch,
-                      zoom: _zoom,
-                      pan: _pan,
-                      pointSize: _pointSize,
-                      colorMode: _colorMode,
-                      showTrajectory: _showTrajectory,
-                      showGrid: _showGrid,
-                      accentColor: cs.primary,
-                      tertiaryColor: cs.tertiary,
+                onPointerMove: (event) {
+                  if ((event.buttons & (kMiddleMouseButton | kSecondaryMouseButton)) != 0) {
+                    setState(() {
+                      _isPanning = true;
+                      _pan += event.delta;
+                    });
+                  }
+                },
+                onPointerUp: (_) {
+                  if (_isPanning) setState(() => _isPanning = false);
+                },
+                onPointerCancel: (_) {
+                  if (_isPanning) setState(() => _isPanning = false);
+                },
+                onPointerSignal: (event) {
+                  if (event is PointerScrollEvent) {
+                    setState(() {
+                      final factor = event.scrollDelta.dy > 0 ? 0.90 : 1.11;
+                      _zoom = (_zoom * factor).clamp(0.2, 12.0);
+                    });
+                  }
+                },
+                child: GestureDetector(
+                  onScaleUpdate: (details) {
+                    if (_isPanning) return;
+                    setState(() {
+                      if (details.pointerCount >= 2) {
+                        _zoom = (_zoom * details.scale).clamp(0.2, 12.0);
+                      } else {
+                        _yaw += details.focalPointDelta.dx * 0.008;
+                        _pitch = (_pitch + details.focalPointDelta.dy * 0.008).clamp(-1.55, 1.55);
+                      }
+                    });
+                  },
+                  onSecondaryTapDown: (_) {},
+                  onDoubleTap: _resetCamera,
+                  child: RepaintBoundary(
+                    child: CustomPaint(
+                      size: Size.infinite,
+                      painter: _PointCloudPainter(
+                        cloud: widget.cloud,
+                        yaw: _yaw,
+                        pitch: _pitch,
+                        zoom: _zoom,
+                        pan: _pan,
+                        pointSize: _pointSize,
+                        colorMode: _colorMode,
+                        showTrajectory: _showTrajectory,
+                        showGrid: _showGrid,
+                        accentColor: cs.primary,
+                        tertiaryColor: cs.tertiary,
+                      ),
                     ),
                   ),
                 ),
@@ -260,7 +284,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> {
                               onChanged: (v) => setState(() => _pointSize = v),
                             ),
                           ),
-                          Text('左键旋转 · 滚轮缩放 · 双击复位',
+                          Text('左键旋转 · 中键拖动平移 · 滚轮缩放 · 双击复位',
                               style: TextStyle(color: Colors.white.withValues(alpha: 0.55), fontSize: 10)),
                         ],
                       ),

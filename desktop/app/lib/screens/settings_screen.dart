@@ -244,7 +244,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ButtonSegment(
                       value: true,
                       icon: Icon(Icons.memory_rounded, size: 16),
-                      label: Text('CUDA 12.6 GPU 版（约 2.6 GB）'),
+                      label: Text('CUDA GPU 版（自动适配 RTX 50/40/30/20）'),
                     ),
                     ButtonSegment(
                       value: false,
@@ -285,8 +285,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   contentPadding: EdgeInsets.zero,
                   value: _useChinaMirror,
                   onChanged: (setupBusy || c.isRunning) ? null : (v) => setState(() => _useChinaMirror = v),
-                  title: const Text('启用国内加速镜像（上海交大 PyTorch + 清华 PyPI + hf-mirror）', style: TextStyle(fontSize: 13)),
-                  subtitle: const Text('国内网络环境下推荐开启，下载更稳更快', style: TextStyle(fontSize: 11)),
+                  title: const Text('启用国内加速镜像（交大 / 南大 PyTorch + 清华 PyPI，失败自动切换）', style: TextStyle(fontSize: 13)),
+                  subtitle: const Text('国内网络环境下推荐开启，自动回退多镜像确保下载成功', style: TextStyle(fontSize: 11)),
                 ),
                 SwitchListTile(
                   dense: true,
