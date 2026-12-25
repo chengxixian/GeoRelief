@@ -137,15 +137,14 @@ def _detect_gpu_info() -> dict:
             props = torch.cuda.get_device_properties(0)
             info["gpu_name"] = props.name
             info["vram_total_gb"] = round(props.total_memory / (1024 ** 3), 2)
-            # Verify PyTorch CUDA kernels actually support this GPU architecture (e.g., RTX 50xx sm_120 needs cu128)
+            # Verify PyTorch CUDA kernels actually execute on this GPU (e.g., catches RTX 50xx sm_120 on cu126,
+            # while properly allowing RTX 40xx sm_89 running on sm_86/sm_90 kernels!)
             try:
-                cap = f"sm_{props.major}{props.minor}"
-                arches = torch.cuda.get_arch_list() or []
-                if arches and cap not in arches:
-                    info["cuda_available"] = False
-                    info["gpu_name"] = f"{props.name} (当前 PyTorch 不支持 {cap}，请在设置中重装 CUDA 12.8 版)"
+                _ = (torch.zeros(1, device="cuda") + 1.0).item()
             except Exception:
-                pass
+                cap = f"sm_{props.major}{props.minor}"
+                info["cuda_available"] = False
+                info["gpu_name"] = f"{props.name} (当前 PyTorch 不支持 {cap}，请在设置中重装 CUDA 12.8 版)"
     except Exception:
         pass
     try:

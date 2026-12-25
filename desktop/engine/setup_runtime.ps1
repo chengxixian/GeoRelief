@@ -8,7 +8,10 @@ param(
     [string]$CudaTag = "auto"
 )
 
-$ErrorActionPreference = "Stop"
+# IMPORTANT: Keep Continue (NOT Stop) in Windows PowerShell 5.1 so native tools (pip / python)
+# emitting harmless warnings to stderr NEVER trigger spurious NativeCommandError terminations!
+# Every critical step checks $LASTEXITCODE explicitly.
+$ErrorActionPreference = "Continue"
 try {
     [Console]::InputEncoding  = [System.Text.UTF8Encoding]::new($false)
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -17,6 +20,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 $env:PIP_DISABLE_PIP_VERSION_CHECK = "1"
+$env:PYTHONWARNINGS = "ignore::UserWarning,ignore::FutureWarning"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $toolRoot = "D:\tool"
@@ -51,15 +55,16 @@ if ($UseChinaMirror) {
     $env:HF_ENDPOINT = "https://hf-mirror.com"
 }
 
-New-Item -ItemType Directory -Force -Path $env:PIP_CACHE_DIR, $env:HF_HOME | Out-Null
+New-Item -ItemType Directory -Force -Path $env:PIP_CACHE_DIR, $env:HF_HOME -ErrorAction Stop | Out-Null
 
 function Test-CompatiblePython([string]$PyExe) {
     if (-not $PyExe -or -not (Test-Path $PyExe)) { return $false }
     if ($PyExe -like "*WindowsApps*") { return $false }
     try {
-        $ver = & $PyExe -c "import sys, struct; print(f'{sys.version_info.major}.{sys.version_info.minor}:{struct.calcsize(\"P\")*8}')" 2>$null
+        $ver = & $PyExe -c "import sys, struct; print(str(sys.version_info.major) + '.' + str(sys.version_info.minor) + ':' + str(struct.calcsize('P') * 8))" 2>$null
         if ($LASTEXITCODE -eq 0 -and $ver) {
-            return ($ver.Trim() -match '^3\.(11|12):64$')
+            $s = ($ver | Select-Object -Last 1).ToString().Trim()
+            return ($s -match '^3\.(11|12):64$')
         }
     } catch {}
     return $false
@@ -72,16 +77,15 @@ function Invoke-Checked {
         [string]$StepName
     )
     & $Exe @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$StepName 失败 (退出码 $LASTEXITCODE)"
+    $rc = $LASTEXITCODE
+    if ($rc -ne 0) {
+        throw "$StepName 失败 (退出码 $rc)"
     }
 }
 
-function Resolve-CudaWheelTag([string]$RequestedTag) {
-    if ($RequestedTag -and $RequestedTag -ne "auto") {
-        return $RequestedTag.Trim().ToLowerInvariant()
-    }
+function Get-CudaWheelPlan([string]$RequestedTag) {
     $gpuName = ""
+    $drvText = ""
     $drvMajor = 0
     try {
         $raw = & nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>$null
@@ -89,60 +93,37 @@ function Resolve-CudaWheelTag([string]$RequestedTag) {
             $first = ($raw | Select-Object -First 1).ToString().Trim()
             $parts = $first -split ','
             if ($parts.Length -ge 1) { $gpuName = $parts[0].Trim() }
-            if ($parts.Length -ge 2 -and $parts[1].Trim() -match '^(\d+)') {
-                $drvMajor = [int]$Matches[1]
+            if ($parts.Length -ge 2) {
+                $drvText = $parts[1].Trim()
+                if ($drvText -match '^(\d+)') { $drvMajor = [int]$Matches[1] }
             }
-            Write-Output "检测到 NVIDIA GPU: $gpuName (驱动版本: $($parts[1].Trim()))"
         }
     } catch {}
 
-    # RTX 50-series (Blackwell sm_120, e.g. RTX 5060/5070/5080/5090) strictly requires cu128.
-    # cu128 also covers RTX 20/30/40 series (sm_75-sm_90) on driver >= 570.
-    if ($gpuName -match 'RTX\s*50\d\d|RTX\s*PRO\s*\d+000|Blackwell|B100|B200') {
+    $tag = ""
+    $warn = ""
+    if ($RequestedTag -and $RequestedTag -ne "auto") {
+        $tag = $RequestedTag.Trim().ToLowerInvariant()
+    } elseif ($gpuName -match 'RTX\s*50\d\d|RTX\s*PRO\s*\d+000|Blackwell|B100|B200') {
+        $tag = "cu128"
         if ($drvMajor -gt 0 -and $drvMajor -lt 570) {
-            Write-Output "警告: RTX 50 系显卡需要 NVIDIA 驱动 >= 570 才能启用 CUDA 12.8 加速，当前驱动为 $drvMajor，建议更新显卡驱动。"
+            $warn = "警告: RTX 50 系显卡需要 NVIDIA 驱动 >= 570 才能启用 CUDA 12.8 加速，当前驱动为 $drvText，建议更新显卡驱动。"
         }
-        return "cu128"
+    } elseif ($drvMajor -ge 570 -or $drvMajor -eq 0) {
+        $tag = "cu128"
+    } elseif ($drvMajor -ge 560) {
+        $tag = "cu126"
+    } else {
+        $tag = "cu124"
     }
-    if ($drvMajor -ge 570 -or $drvMajor -eq 0) { return "cu128" }
-    if ($drvMajor -ge 560) { return "cu126" }
-    return "cu124"
-}
 
-# Prefer known-good 64-bit Python 3.11:
-#   1) Developer D:\tool\python (if 3.11/3.12 x64)
-#   2) Bundled Windows Embeddable Python 3.11 (runtime\python-embed) -- avoids system Python 3.13/3.14/3.8 conflicts!
-#   3) System Python ONLY if verified 64-bit 3.11 or 3.12
-$basePython = $null
-$isEmbed = $false
-$devPy = Join-Path $toolRoot "python\python.exe"
-$embedDir = Join-Path (Split-Path -Parent $scriptDir) "runtime\python-embed"
-$embedPy = Join-Path $embedDir "python.exe"
-
-if (Test-CompatiblePython $devPy) {
-    $basePython = $devPy
-} elseif (Test-Path $embedPy) {
-    $basePython = $embedPy
-    $isEmbed = $true
-} else {
-    foreach ($cand in @(
-        (Get-Command python -ErrorAction SilentlyContinue | ForEach-Object Source),
-        (Get-Command python3.11 -ErrorAction SilentlyContinue | ForEach-Object Source),
-        (Get-Command python3.12 -ErrorAction SilentlyContinue | ForEach-Object Source)
-    )) {
-        if (Test-CompatiblePython $cand) {
-            $basePython = $cand
-            break
-        }
+    return @{
+        Tag     = $tag
+        GpuName = $gpuName
+        Driver  = $drvText
+        Warning = $warn
     }
 }
-
-if (-not $basePython) {
-    throw "未找到兼容的 64 位 Python 3.11/3.12 解释器（内置 runtime\python-embed 缺失）。请重新安装 GeoRelief Desktop。"
-}
-
-Write-Output "[1/4] 使用解释器: $basePython (embed=$isEmbed)"
-Write-Output "      目标虚拟环境: $TargetVenv"
 
 $pypiMirrors = if ($UseChinaMirror) {
     @(
@@ -158,13 +139,68 @@ $pypiMirrors = if ($UseChinaMirror) {
 }
 $primaryPypi = $pypiMirrors[0]
 
-if ($isEmbed) {
-    $vpy = Join-Path $TargetVenv "python.exe"
-    if (-not (Test-Path $vpy)) {
-        Write-Output "[2/4] 正在从内置嵌入式 Python 3.11 展开独立运行时: $TargetVenv"
-        New-Item -ItemType Directory -Force -Path $TargetVenv | Out-Null
-        Copy-Item -Path (Join-Path $embedDir "*") -Destination $TargetVenv -Recurse -Force
+# Detect if TargetVenv is ALREADY an existing standard venv (Scripts\python.exe) so we never overlay embed files onto it!
+$existingStdVenvPy = Join-Path $TargetVenv "Scripts\python.exe"
+$existingEmbedVenvPy = Join-Path $TargetVenv "python.exe"
+$embedDir = Join-Path (Split-Path -Parent $scriptDir) "runtime\python-embed"
+$embedPy = Join-Path $embedDir "python.exe"
+
+$vpy = $null
+$isEmbed = $false
+
+if (Test-CompatiblePython $existingStdVenvPy) {
+    $vpy = $existingStdVenvPy
+    Write-Output "[1/4] 复用已有标准虚拟环境: $vpy"
+} elseif ((Test-Path (Join-Path $TargetVenv "python311._pth")) -and (Test-CompatiblePython $existingEmbedVenvPy)) {
+    $vpy = $existingEmbedVenvPy
+    $isEmbed = $true
+    Write-Output "[1/4] 复用已有嵌入式运行时: $vpy"
+} else {
+    # Locate known-good 64-bit Python 3.11/3.12:
+    #   1) Developer D:\tool\python (if 3.11/3.12 x64)
+    #   2) Bundled Windows Embeddable Python 3.11 (runtime\python-embed) -- avoids system Python 3.13/3.14/3.8 conflicts!
+    #   3) System Python ONLY if verified 64-bit 3.11 or 3.12
+    $basePython = $null
+    $devPy = Join-Path $toolRoot "python\python.exe"
+
+    if (Test-CompatiblePython $devPy) {
+        $basePython = $devPy
+    } elseif (Test-Path $embedPy) {
+        $basePython = $embedPy
+        $isEmbed = $true
+    } else {
+        foreach ($cand in @(
+            (Get-Command python -ErrorAction SilentlyContinue | ForEach-Object Source),
+            (Get-Command python3.11 -ErrorAction SilentlyContinue | ForEach-Object Source),
+            (Get-Command python3.12 -ErrorAction SilentlyContinue | ForEach-Object Source)
+        )) {
+            if (Test-CompatiblePython $cand) {
+                $basePython = $cand
+                break
+            }
+        }
     }
+
+    if (-not $basePython) {
+        throw "未找到兼容的 64 位 Python 3.11/3.12 解释器（内置 runtime\python-embed 缺失）。请重新安装 GeoRelief Desktop。"
+    }
+
+    Write-Output "[1/4] 使用解释器: $basePython (embed=$isEmbed)"
+    Write-Output "      目标虚拟环境: $TargetVenv"
+
+    if ($isEmbed) {
+        Write-Output "[2/4] 正在从内置嵌入式 Python 3.11 展开独立运行时: $TargetVenv"
+        New-Item -ItemType Directory -Force -Path $TargetVenv -ErrorAction Stop | Out-Null
+        Copy-Item -Path (Join-Path $embedDir "*") -Destination $TargetVenv -Recurse -Force -ErrorAction Stop
+        $vpy = $existingEmbedVenvPy
+    } else {
+        Write-Output "[2/4] 正在创建独立虚拟环境: $TargetVenv"
+        Invoke-Checked -Exe $basePython -Arguments @("-m", "venv", $TargetVenv) -StepName "创建虚拟环境"
+        $vpy = $existingStdVenvPy
+    }
+}
+
+if ($isEmbed) {
     # Ensure python311._pth enables site-packages cleanly (UTF-8 without BOM)
     $pth = Join-Path $TargetVenv "python311._pth"
     if (Test-Path $pth) {
@@ -176,7 +212,7 @@ if ($isEmbed) {
         )
         [System.IO.File]::WriteAllText($pth, ($pthLines -join "`r`n") + "`r`n", [System.Text.UTF8Encoding]::new($false))
     }
-    New-Item -ItemType Directory -Force -Path (Join-Path $TargetVenv "Lib\site-packages") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $TargetVenv "Lib\site-packages") -ErrorAction Stop | Out-Null
 
     # Bootstrap pip only if missing, with multi-mirror fallback
     & $vpy -m pip --version 2>$null | Out-Null
@@ -191,7 +227,7 @@ if ($isEmbed) {
         foreach ($u in $getPipUrls) {
             try {
                 Write-Output "正在获取 pip 引导脚本: $u"
-                Invoke-WebRequest -Uri $u -OutFile $getPip -TimeoutSec 45 -UseBasicParsing
+                Invoke-WebRequest -Uri $u -OutFile $getPip -TimeoutSec 45 -UseBasicParsing -ErrorAction Stop
                 if ((Test-Path $getPip) -and ((Get-Item $getPip).Length -gt 100000)) {
                     $downloaded = $true
                     break
@@ -205,17 +241,11 @@ if ($isEmbed) {
         }
         Invoke-Checked -Exe $vpy -Arguments @($getPip, "--no-warn-script-location", "-i", $primaryPypi, "--retries", "5", "--timeout", "120") -StepName "初始化 pip"
     }
-} else {
-    $vpy = Join-Path $TargetVenv "Scripts\python.exe"
-    if (-not (Test-Path $vpy)) {
-        Write-Output "[2/4] 正在创建独立虚拟环境: $TargetVenv"
-        Invoke-Checked -Exe $basePython -Arguments @("-m", "venv", $TargetVenv) -StepName "创建虚拟环境"
-    }
 }
 
 # Write georelief_engine.pth so kv_slam, server, and bundled Apache-2.0 vendor packages are always importable
 $sitePkgsDir = Join-Path $TargetVenv "Lib\site-packages"
-New-Item -ItemType Directory -Force -Path $sitePkgsDir | Out-Null
+New-Item -ItemType Directory -Force -Path $sitePkgsDir -ErrorAction Stop | Out-Null
 $pthPaths = @($scriptDir)
 $vendorDir = Join-Path $scriptDir "vendor"
 if (Test-Path (Join-Path $vendorDir "depth_anything_3")) {
@@ -231,7 +261,7 @@ if (Test-Path (Join-Path $localDa3Src "depth_anything_3")) {
     [System.Text.UTF8Encoding]::new($false)
 )
 
-# Upgrade pip/wheel/setuptools (always invoke via `python -m pip` so non-ASCII paths never break pip.exe shebangs)
+# Upgrade pip/wheel/setuptools (always via `python -m pip` so non-ASCII paths never break pip.exe shebangs)
 $pipUpgraded = $false
 foreach ($mir in $pypiMirrors) {
     & $vpy -m pip install --upgrade pip wheel setuptools --no-warn-script-location --retries 3 --timeout 60 -i $mir
@@ -242,7 +272,17 @@ if (-not $pipUpgraded) {
     Write-Output "警告: pip 升级未成功，继续使用现有 pip 版本安装依赖..."
 }
 
-$resolvedCuda = if ($UseCuda) { Resolve-CudaWheelTag $CudaTag } else { "cpu" }
+$resolvedCuda = "cpu"
+if ($UseCuda) {
+    $cudaPlan = Get-CudaWheelPlan $CudaTag
+    $resolvedCuda = $cudaPlan.Tag
+    if ($cudaPlan.GpuName) {
+        Write-Output "检测到 NVIDIA GPU: $($cudaPlan.GpuName) (驱动: $($cudaPlan.Driver)) -> 自动选择 $resolvedCuda"
+    }
+    if ($cudaPlan.Warning) {
+        Write-Output $cudaPlan.Warning
+    }
+}
 Write-Output "[3/4] 正在安装 PyTorch ($(if ($UseCuda) { "GPU $resolvedCuda" } else { 'CPU' }))..."
 
 $needUninstallTorch = [bool]$ForceReinstallTorch
@@ -252,20 +292,20 @@ if (-not $needUninstallTorch) {
 import torch
 ver = torch.__version__
 has_cu = ('+cu' in ver)
-arch_ok = True
+kernel_ok = True
 if has_cu and torch.cuda.is_available():
-    p = torch.cuda.get_device_properties(0)
-    cap = f'sm_{p.major}{p.minor}'
-    arches = torch.cuda.get_arch_list() or []
-    arch_ok = (not arches) or (cap in arches)
-print(f'{ver}|cu={has_cu}|arch_ok={arch_ok}')
+    try:
+        _ = (torch.zeros(1, device='cuda') + 1.0).item()
+    except Exception:
+        kernel_ok = False
+print(f'{ver}|cu={has_cu}|kernel_ok={kernel_ok}')
 "@
     $curTorch = & $vpy -c $checkCode 2>$null
     if ($LASTEXITCODE -eq 0 -and $curTorch) {
         $line = ($curTorch | Select-Object -Last 1).ToString().Trim()
         $hasCu = ($line -match 'cu=True')
-        $archOk = ($line -match 'arch_ok=True')
-        if (($UseCuda -and (-not $hasCu -or -not $archOk)) -or (-not $UseCuda -and $hasCu)) {
+        $kernelOk = ($line -match 'kernel_ok=True')
+        if (($UseCuda -and (-not $hasCu -or -not $kernelOk)) -or (-not $UseCuda -and $hasCu)) {
             Write-Output "检测到现有 PyTorch ($line) 与当前硬件/目标模式不匹配，将先卸载旧版本再安装 $resolvedCuda ..."
             $needUninstallTorch = $true
         } else {
@@ -276,14 +316,15 @@ print(f'{ver}|cu={has_cu}|arch_ok={arch_ok}')
 }
 
 if ($needUninstallTorch) {
-    & $vpy -m pip uninstall -y torch torchvision torchaudio 2>$null | Out-Null
+    Write-Output "正在卸载旧版 PyTorch..."
+    & $vpy -m pip uninstall -y torch torchvision torchaudio 2>&1 | Out-Null
 }
 
 if (-not $torchAlreadyOk) {
     # Pre-install pure-Python torch/torchvision runtime deps from fast PyPI mirror first,
     # then install torch/torchvision strictly from --index-url (NEVER --extra-index-url PyPI,
     # because newer CPU-only torch on PyPI would silently shadow the +cu128 GPU wheel!).
-    & $vpy -m pip install filelock typing-extensions sympy networkx jinja2 fsspec markupsafe mpmath pillow "numpy>=1.26,<2.2" -i $primaryPypi --prefer-binary --retries 3 --timeout 60 --no-warn-script-location 2>$null | Out-Null
+    & $vpy -m pip install filelock typing-extensions sympy networkx jinja2 fsspec markupsafe mpmath pillow "numpy>=1.26,<2.2" -i $primaryPypi --prefer-binary --retries 3 --timeout 60 --no-warn-script-location 2>&1 | Out-Null
 
     $torchIndexes = if ($UseChinaMirror) {
         @(
@@ -303,12 +344,13 @@ if (-not $torchAlreadyOk) {
         & $vpy -m pip install torch torchvision --index-url $idx --prefer-binary --retries 5 --timeout 120 --no-warn-script-location
         if ($LASTEXITCODE -eq 0) {
             $verCheck = & $vpy -c "import torch; print(torch.__version__)" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $verCheck -and ((-not $UseCuda) -or ($verCheck -match '\+cu'))) {
-                Write-Output "PyTorch 安装成功: $verCheck"
+            $verLine = if ($verCheck) { ($verCheck | Select-Object -Last 1).ToString().Trim() } else { "" }
+            if ($LASTEXITCODE -eq 0 -and $verLine -and ((-not $UseCuda) -or ($verLine -match '\+cu'))) {
+                Write-Output "PyTorch 安装成功: $verLine"
                 $torchInstalled = $true
                 break
             }
-            Write-Output "警告: 安装后的 PyTorch ($verCheck) 未包含预期 CUDA 后缀，切换下一个源重试..."
+            Write-Output "警告: 安装后的 PyTorch ($verLine) 未包含预期 CUDA 后缀，切换下一个源重试..."
         } else {
             Write-Output "从 $idx 安装 PyTorch 失败 (退出码 $LASTEXITCODE)，自动切换备用镜像..."
         }
@@ -353,15 +395,15 @@ if ($LASTEXITCODE -ne 0) {
     $da3Ready = $false
     foreach ($u in $da3Urls) {
         try {
-            Invoke-WebRequest -Uri $u -OutFile $da3Zip -TimeoutSec 60 -UseBasicParsing
+            Invoke-WebRequest -Uri $u -OutFile $da3Zip -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop
             $tmpExtract = Join-Path $env:PIP_CACHE_DIR "da3_extract"
             if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract }
-            Expand-Archive -Path $da3Zip -DestinationPath $tmpExtract -Force
+            Expand-Archive -Path $da3Zip -DestinationPath $tmpExtract -Force -ErrorAction Stop
             $pkgDir = Get-ChildItem -Path $tmpExtract -Directory -Recurse -Filter "depth_anything_3" | Where-Object { $_.Parent.Name -eq "src" } | Select-Object -First 1
             if ($pkgDir) {
                 $dstPkg = Join-Path $sitePkgsDir "depth_anything_3"
                 if (Test-Path $dstPkg) { Remove-Item -Recurse -Force $dstPkg }
-                Copy-Item -Path $pkgDir.FullName -Destination $dstPkg -Recurse -Force
+                Copy-Item -Path $pkgDir.FullName -Destination $dstPkg -Recurse -Force -ErrorAction Stop
                 $da3Ready = $true
                 break
             }
@@ -374,7 +416,7 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
-# Final end-to-end self-test verifying PyTorch, CUDA kernel arch, FastAPI, OpenCV, DA3, and server.app
+# Final end-to-end self-test verifying PyTorch, CUDA kernel execution, FastAPI, OpenCV, DA3, and server.app
 Write-Output "正在执行运行时自检..."
 $selfTest = @"
 import sys, torch, torchvision, fastapi, uvicorn, cv2, numpy, depth_anything_3
@@ -382,13 +424,13 @@ import server.app
 ver = torch.__version__
 cuda_ok = torch.cuda.is_available()
 gpu = torch.cuda.get_device_name(0) if cuda_ok else 'CPU'
-arch_msg = ''
+kernel_ok = True
 if cuda_ok:
-    p = torch.cuda.get_device_properties(0)
-    cap = f'sm_{p.major}{p.minor}'
-    arches = torch.cuda.get_arch_list() or []
-    arch_msg = f' arch={cap} supported={not arches or cap in arches}'
-print(f'SELF_TEST_OK torch={ver} cuda={cuda_ok} gpu={gpu}{arch_msg}')
+    try:
+        _ = (torch.zeros(1, device='cuda') + 1.0).item()
+    except Exception:
+        kernel_ok = False
+print(f'SELF_TEST_OK torch={ver} cuda={cuda_ok} kernel_ok={kernel_ok} gpu={gpu}')
 "@
 Invoke-Checked -Exe $vpy -Arguments @("-c", $selfTest) -StepName "运行时自检"
 
