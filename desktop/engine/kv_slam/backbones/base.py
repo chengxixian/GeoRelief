@@ -68,6 +68,19 @@ class GeometryBackbone(ABC):
             image_rgb_01: float32 tensor (1, 3, H, W) in [0, 1]
         """
 
+    def query_cache_batch(
+        self,
+        images_rgb_01: torch.Tensor,
+        kv_cache: KVCache,
+    ) -> List[BackboneQueryResult]:
+        """
+        Speculative batched tracking (Eq. 2) for B independent incoming frames attending
+        to the SAME fixed KV cache + self (zero cross-frame mixing between the B queries).
+        Args:
+            images_rgb_01: float32 tensor (B, 3, H, W) in [0, 1]
+        """
+        return [self.query_cache(images_rgb_01[i : i + 1], kv_cache) for i in range(images_rgb_01.shape[0])]
+
     @abstractmethod
     def infer_pair(self, img_a: torch.Tensor, img_b: torch.Tensor) -> BackboneCacheResult:
         """Two-view bidirectional inference for loop closure geometric verification (Sec. 3.6)."""

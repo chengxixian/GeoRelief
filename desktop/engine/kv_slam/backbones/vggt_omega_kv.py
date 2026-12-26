@@ -124,7 +124,9 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         self._fp8_layers: List[FP8Linear] = []
         self._build_count: int = 0
         self._patch_cache: "OrderedDict[bytes, torch.Tensor]" = OrderedDict()
-        self._cg_pool: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
+        self._cg_kv_slots: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
+        self._cg_pool: "OrderedDict[Tuple[int, int, int, int], Dict[str, Any]]" = OrderedDict()
+        self._cg_hits: Dict[Tuple[int, int, int, int], int] = {}
         self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if self._device.type == "cuda" else None
         self._cg_disabled: bool = False
         self.quantization_mode: str = "float32"
@@ -329,69 +331,87 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         self._frame_rope_cache[key] = res
         return res
 
+    def _resolve_patch_tokens(
+        self,
+        images_01: torch.Tensor,
+        frame_keys: List[bytes],
+    ) -> torch.Tensor:
+        """Gather cached GPU DINOv3 patch tokens and run patch_embed ONLY on cache misses."""
+        agg = self.model.aggregator
+        B, S, C_in, H, W = images_01.shape
+        imgs_norm = (images_01 - agg._resnet_mean.to(images_01.dtype)) / agg._resnet_std.to(images_01.dtype)
+        imgs_flat = imgs_norm.view(B * S, C_in, H, W)
+        cached_list: List[Optional[torch.Tensor]] = []
+        miss_idx: List[int] = []
+        for idx_s, fk in enumerate(frame_keys):
+            ct = self._patch_cache.get(fk)
+            if ct is not None:
+                self._patch_cache.move_to_end(fk)
+                cached_list.append(ct.to(device=images_01.device, dtype=images_01.dtype, non_blocking=True))
+            else:
+                cached_list.append(None)
+                miss_idx.append(idx_s)
+        if miss_idx:
+            miss_imgs = imgs_flat[miss_idx]
+            if len(miss_idx) > 3 and H * W > 140_000:
+                chunks = []
+                for s0 in range(0, len(miss_idx), 2):
+                    oc = agg.patch_embed(miss_imgs[s0 : s0 + 2])
+                    if isinstance(oc, dict):
+                        oc = oc["x_norm_patchtokens"]
+                    chunks.append(oc)
+                miss_toks = torch.cat(chunks, dim=0)
+            else:
+                miss_toks = agg.patch_embed(miss_imgs)
+                if isinstance(miss_toks, dict):
+                    miss_toks = miss_toks["x_norm_patchtokens"]
+            for loc_j, idx_s in enumerate(miss_idx):
+                tok_j = miss_toks[loc_j : loc_j + 1]
+                cached_list[idx_s] = tok_j
+                fk = frame_keys[idx_s]
+                self._patch_cache[fk] = tok_j.detach()
+                while len(self._patch_cache) > 64:
+                    self._patch_cache.popitem(last=False)
+        return torch.cat([t for t in cached_list if t is not None], dim=0)
+
     def _run_aggregator_kv(
         self,
         images_01: torch.Tensor,
         kv_in: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
         capture_kv: bool = False,
         frame_keys: Optional[List[bytes]] = None,
+        patch_tokens_in: Optional[torch.Tensor] = None,
+        shape_override: Optional[Tuple[int, int, int, int]] = None,
     ) -> Tuple[List[Optional[torch.Tensor]], int, torch.Tensor, Dict[int, Tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
         """Run VGGT-Omega Aggregator with native Global + Register KV-Cache & single-frame DINOv3 cache."""
         agg = self.model.aggregator
-        B, S, C_in, H, W = images_01.shape
-
-        imgs_norm = (images_01 - agg._resnet_mean.to(images_01.dtype)) / agg._resnet_std.to(images_01.dtype)
-        imgs_flat = imgs_norm.view(B * S, C_in, H, W)
-
-        # Single-frame DINOv3 ViT-L patch_embed LRU cache: skips 83-100% of patch_embed calls during build_cache!
-        if frame_keys is not None and B == 1:
-            cached_list: List[Optional[torch.Tensor]] = []
-            miss_idx: List[int] = []
-            for idx_s, fk in enumerate(frame_keys):
-                ct = self._patch_cache.get(fk)
-                if ct is not None:
-                    self._patch_cache.move_to_end(fk)
-                    cached_list.append(ct.to(device=images_01.device, dtype=images_01.dtype, non_blocking=True))
-                else:
-                    cached_list.append(None)
-                    miss_idx.append(idx_s)
-            if miss_idx:
-                miss_imgs = imgs_flat[miss_idx]
-                if len(miss_idx) > 3 and H * W > 140_000:
-                    chunks = []
-                    for s0 in range(0, len(miss_idx), 2):
-                        oc = agg.patch_embed(miss_imgs[s0 : s0 + 2])
-                        if isinstance(oc, dict):
-                            oc = oc["x_norm_patchtokens"]
-                        chunks.append(oc)
-                    miss_toks = torch.cat(chunks, dim=0)
-                else:
-                    miss_toks = agg.patch_embed(miss_imgs)
-                    if isinstance(miss_toks, dict):
-                        miss_toks = miss_toks["x_norm_patchtokens"]
-                for loc_j, idx_s in enumerate(miss_idx):
-                    tok_j = miss_toks[loc_j : loc_j + 1]
-                    cached_list[idx_s] = tok_j
-                    fk = frame_keys[idx_s]
-                    self._patch_cache[fk] = tok_j.detach().cpu()
-                    while len(self._patch_cache) > 48:
-                        self._patch_cache.popitem(last=False)
-            patch_tokens = torch.cat([t for t in cached_list if t is not None], dim=0)
-        elif B * S > 3 and H * W > 140_000:
-            pe_chunks = []
-            for s0 in range(0, B * S, 2):
-                out_c = agg.patch_embed(imgs_flat[s0 : s0 + 2])
-                if isinstance(out_c, dict):
-                    out_c = out_c["x_norm_patchtokens"]
-                pe_chunks.append(out_c)
-            patch_tokens = torch.cat(pe_chunks, dim=0)
+        if patch_tokens_in is not None:
+            assert shape_override is not None
+            B, S, H, W = shape_override
+            patch_tokens = patch_tokens_in
         else:
-            patch_tokens = agg.patch_embed(imgs_flat)
-            if isinstance(patch_tokens, dict):
-                patch_tokens = patch_tokens["x_norm_patchtokens"]
+            B, S, C_in, H, W = images_01.shape
+            if frame_keys is not None and B == 1:
+                patch_tokens = self._resolve_patch_tokens(images_01, frame_keys)
+            else:
+                imgs_norm = (images_01 - agg._resnet_mean.to(images_01.dtype)) / agg._resnet_std.to(images_01.dtype)
+                imgs_flat = imgs_norm.view(B * S, C_in, H, W)
+                if B * S > 3 and H * W > 140_000:
+                    pe_chunks = []
+                    for s0 in range(0, B * S, 2):
+                        out_c = agg.patch_embed(imgs_flat[s0 : s0 + 2])
+                        if isinstance(out_c, dict):
+                            out_c = out_c["x_norm_patchtokens"]
+                        pe_chunks.append(out_c)
+                    patch_tokens = torch.cat(pe_chunks, dim=0)
+                else:
+                    patch_tokens = agg.patch_embed(imgs_flat)
+                    if isinstance(patch_tokens, dict):
+                        patch_tokens = patch_tokens["x_norm_patchtokens"]
 
         # Extract zero-overhead DINOv3-ViT-L GeM descriptors per view
-        descriptors = _gem_descriptor(patch_tokens.view(B, S, -1, patch_tokens.shape[-1])[0])
+        pt_view = patch_tokens.view(B, S, -1, patch_tokens.shape[-1])
+        descriptors = _gem_descriptor(pt_view[:, 0]) if (S == 1 and B > 1) else _gem_descriptor(pt_view[0])
 
         # Special tokens: frame 0 uses reference token (idx=0); query or remaining frames use source token (idx=1)
         if kv_in is not None:
@@ -478,19 +498,19 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
     def _run_dense_head_fast(
         self,
         agg_tokens: List[Optional[torch.Tensor]],
-        images_in: torch.Tensor,
+        bshw: Tuple[int, int, int, int],
         patch_token_start: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Run VGGT-Omega DenseHead chunk_size=1 in native BF16, casting final logits to FP32."""
+        """Run VGGT-Omega DenseHead in native BF16, casting final logits to FP32."""
         dh = self.model.dense_head
         assert dh is not None
-        B, S, _, H, W = images_in.shape
+        B, S, H, W = bshw
         patch_h, patch_w = H // dh.patch_size, W // dh.patch_size
 
         depth_chunks: List[torch.Tensor] = []
         conf_chunks: List[torch.Tensor] = []
-        # Batch DenseHead chunks (3 views at 224/308, 1 at 512) for 2-3x fewer kernel launches in build_cache
-        chunk_sz = 1 if (H * W > 140_000 or S == 1) else min(3, S)
+        # Batch all S views in ONE DenseHead pass at 224/308 (1 at 512) -> maximizes GPU utilization!
+        chunk_sz = 1 if (H * W > 140_000 or S == 1) else S
         for s0 in range(0, S, chunk_sz):
             s1 = min(s0 + chunk_sz, S)
             cur_s = s1 - s0
@@ -523,11 +543,11 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
     def _decode_outputs(
         self,
         agg_tokens: List[Optional[torch.Tensor]],
-        images_in: torch.Tensor,
+        bshw: Tuple[int, int, int, int],
         patch_token_start: int,
         ref_cam_reg_tokens: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        _, S, _, H, W = images_in.shape
+        B_in, S, H, W = bshw
         final_tok = agg_tokens[-1]
         assert final_tok is not None
         cur_cam_reg = final_tok[:, :, :patch_token_start]
@@ -538,13 +558,19 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         else:
             pose_enc = self._run_camera_head_fast(cur_cam_reg)
 
-        depth_raw, depth_conf_raw = self._run_dense_head_fast(agg_tokens, images_in, patch_token_start)
+        depth_raw, depth_conf_raw = self._run_dense_head_fast(agg_tokens, bshw, patch_token_start)
 
         extrinsic_34, intrinsic = self._encoding_to_camera(pose_enc.float(), (H, W))
-        poses_c2w = _se3_inv_c2w_from_w2c(extrinsic_34[0].float())
-        intr = intrinsic[0].float()
-        depth = depth_raw[0].squeeze(-1).float().clamp(min=1e-3, max=500.0)
-        conf = torch.nan_to_num(depth_conf_raw[0].float(), nan=0.0, posinf=0.0, neginf=0.0)
+        if S == 1 and B_in > 1:
+            poses_c2w = _se3_inv_c2w_from_w2c(extrinsic_34[:, 0].float())
+            intr = intrinsic[:, 0].float()
+            depth = depth_raw[:, 0].squeeze(-1).float().clamp(min=1e-3, max=500.0)
+            conf = torch.nan_to_num(depth_conf_raw[:, 0].float(), nan=0.0, posinf=0.0, neginf=0.0)
+        else:
+            poses_c2w = _se3_inv_c2w_from_w2c(extrinsic_34[0].float())
+            intr = intrinsic[0].float()
+            depth = depth_raw[0].squeeze(-1).float().clamp(min=1e-3, max=500.0)
+            conf = torch.nan_to_num(depth_conf_raw[0].float(), nan=0.0, posinf=0.0, neginf=0.0)
         conf = torch.where(conf.amin() < 0.0, torch.sigmoid(conf), conf / (conf + 1.0))
         pointmaps = backproject_depth_to_pointmap(depth, intr)
         return poses_c2w, pointmaps, conf, intr
@@ -559,10 +585,13 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         ).unsqueeze(0)
         _, N, _, H, W = imgs_in.shape
 
+        # Keep build_cache eager (with 64-slot GPU patch_embed cache + batched DenseHead) so
+        # its multi-view activations are freed immediately instead of pinned in a WDDM CUDA Graph pool.
+        should_cal = bool(self._fp8_layers) and ((self._build_count < 3) or (self._build_count % 12 == 0))
         if self._fp8_layers:
-            should_cal = (self._build_count < 3) or (self._build_count % 8 == 0)
             self._set_fp8_calibrating(should_cal)
         self._build_count += 1
+
         agg_tokens, ps_idx, descriptors, kv_map, _ = self._run_aggregator_kv(
             imgs_in, kv_in=None, capture_kv=True, frame_keys=frame_keys
         )
@@ -570,7 +599,7 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         assert agg_tokens[-1] is not None
         ref_cam_reg_tokens = agg_tokens[-1][:, :, :ps_idx].detach()
         poses_c2w, pointmaps, conf, intr = self._decode_outputs(
-            agg_tokens, imgs_in, ps_idx, ref_cam_reg_tokens=None
+            agg_tokens, (1, N, H, W), ps_idx, ref_cam_reg_tokens=None
         )
         del agg_tokens
         cache = KVCache(
@@ -588,39 +617,50 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
             kv_cache=cache,
         )
 
-    def _run_query_once(
+    def _run_query_batch_once(
         self,
         imgs_in: torch.Tensor,
-        kv_layers: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
-        ref_cam_reg_tokens: Optional[torch.Tensor],
+        kv_layers_b1: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+        ref_cam_reg_b1: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, S, _, H, W = imgs_in.shape
+        if B > 1:
+            kv_use = {k: (v[0].expand(B, -1, -1, -1), v[1].expand(B, -1, -1, -1)) for k, v in kv_layers_b1.items()}
+            ref_use = ref_cam_reg_b1.expand(B, -1, -1, -1) if ref_cam_reg_b1 is not None else None
+        else:
+            kv_use = kv_layers_b1
+            ref_use = ref_cam_reg_b1
         agg_tokens, ps_idx, descriptors, _, patch_toks = self._run_aggregator_kv(
-            imgs_in, kv_in=kv_layers, capture_kv=False, frame_keys=None
+            imgs_in, kv_in=kv_use, capture_kv=False, frame_keys=None
         )
         poses_c2w, pointmaps, conf, intr = self._decode_outputs(
-            agg_tokens, imgs_in, ps_idx, ref_cam_reg_tokens=ref_cam_reg_tokens
+            agg_tokens, (B, S, H, W), ps_idx, ref_cam_reg_tokens=ref_use
         )
-        return poses_c2w[0], pointmaps[0], conf[0], descriptors[0], intr[0], patch_toks
+        return poses_c2w, pointmaps, conf, descriptors, intr, patch_toks
 
     @torch.no_grad()
-    def query_cache(self, image_rgb_01: torch.Tensor, kv_cache: KVCache) -> BackboneQueryResult:
-        img_cpu = image_rgb_01[0] if image_rgb_01.ndim == 4 else image_rgb_01
-        fkey = _img_fingerprint(img_cpu)
-        img = image_rgb_01.to(
+    def query_cache_batch(
+        self,
+        images_rgb_01: torch.Tensor,
+        kv_cache: KVCache,
+    ) -> List[BackboneQueryResult]:
+        if images_rgb_01.ndim == 3:
+            images_rgb_01 = images_rgb_01.unsqueeze(0)
+        B = images_rgb_01.shape[0]
+        fkeys = [_img_fingerprint(images_rgb_01[i]) for i in range(B)]
+        imgs_in = images_rgb_01.to(
             device=self._device,
             dtype=self._dtype if self._use_lowp else torch.float32,
             non_blocking=True,
-        )
-        if img.ndim == 3:
-            img = img.unsqueeze(0)
-        imgs_in = img.unsqueeze(0)
+        ).unsqueeze(1)  # (B, 1, 3, H, W)
         _, _, _, H, W = imgs_in.shape
 
         if self._fp8_layers:
             self._set_fp8_calibrating(False)
 
         ref_cam_reg_tokens = kv_cache.extra.get("ref_cam_reg_tokens")
-        # Native CUDA Graph replay with shared workspace pool (skip transient init N_ref <= 2!)
+        # Shared-pool CUDA Graph replay for B in {1, 2, 4} with shared (s_kv, s_ref) per (H,W,N_ref)
+        # and lazy capture (hit_count >= 2) so rare transient shapes never waste ~250ms capturing!
         if (
             self._device.type == "cuda"
             and not self._cg_disabled
@@ -629,31 +669,52 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
             and kv_cache.num_ref_views >= 3
             and isinstance(ref_cam_reg_tokens, torch.Tensor)
         ):
-            cg_key = (H, W, kv_cache.num_ref_views)
+            kv_slot_key = (H, W, kv_cache.num_ref_views)
+            cg_key = (H, W, kv_cache.num_ref_views, B)
+            hits = self._cg_hits.get(cg_key, 0) + 1
+            self._cg_hits[cg_key] = hits
             entry = self._cg_pool.get(cg_key)
-            if entry is None:
+            if entry is None and hits >= 2:
                 try:
-                    while len(self._cg_pool) >= 5:
+                    kv_slot = self._cg_kv_slots.get(kv_slot_key)
+                    if kv_slot is None:
+                        while len(self._cg_kv_slots) >= 6:
+                            evicted_k, _ = self._cg_kv_slots.popitem(last=False)
+                            for ek in [k for k in list(self._cg_pool.keys()) if k[:3] == evicted_k]:
+                                self._cg_pool.pop(ek, None)
+                        s_kv = {k: (v[0].clone(), v[1].clone()) for k, v in kv_cache.layers.items()}
+                        s_ref = ref_cam_reg_tokens.clone()
+                        kv_slot = {"s_kv": s_kv, "s_ref": s_ref, "last_kv_id": id(kv_cache)}
+                        self._cg_kv_slots[kv_slot_key] = kv_slot
+                    else:
+                        self._cg_kv_slots.move_to_end(kv_slot_key)
+                        if kv_slot["last_kv_id"] != id(kv_cache):
+                            s_kv = kv_slot["s_kv"]
+                            for k, (kr, vr) in kv_cache.layers.items():
+                                s_kv[k][0].copy_(kr, non_blocking=True)
+                                s_kv[k][1].copy_(vr, non_blocking=True)
+                            kv_slot["s_ref"].copy_(ref_cam_reg_tokens, non_blocking=True)
+                            kv_slot["last_kv_id"] = id(kv_cache)
+
+                    while len(self._cg_pool) >= 20:
                         self._cg_pool.popitem(last=False)
                     s_img = imgs_in.clone()
-                    s_kv = {k: (v[0].clone(), v[1].clone()) for k, v in kv_cache.layers.items()}
-                    s_ref = ref_cam_reg_tokens.clone()
+                    s_kv = kv_slot["s_kv"]
+                    s_ref = kv_slot["s_ref"]
                     cap_s = torch.cuda.Stream()
                     cap_s.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(cap_s):
-                        _ = self._run_query_once(s_img, s_kv, s_ref)
+                        _ = self._run_query_batch_once(s_img, s_kv, s_ref)
                     torch.cuda.current_stream().wait_stream(cap_s)
                     torch.cuda.synchronize()
                     g = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g, pool=self._cg_mem_pool, stream=cap_s):
-                        s_out = self._run_query_once(s_img, s_kv, s_ref)
+                        s_out = self._run_query_batch_once(s_img, s_kv, s_ref)
                     entry = {
                         "graph": g,
                         "s_img": s_img,
-                        "s_kv": s_kv,
-                        "s_ref": s_ref,
+                        "kv_slot": kv_slot,
                         "s_out": s_out,
-                        "last_kv_id": id(kv_cache),
                     }
                     self._cg_pool[cg_key] = entry
                 except Exception:
@@ -662,44 +723,51 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
 
             if entry is not None:
                 self._cg_pool.move_to_end(cg_key)
+                self._cg_kv_slots.move_to_end(kv_slot_key)
+                kv_slot = entry["kv_slot"]
                 entry["s_img"].copy_(imgs_in, non_blocking=True)
-                if entry["last_kv_id"] != id(kv_cache):
-                    s_kv = entry["s_kv"]
+                if kv_slot["last_kv_id"] != id(kv_cache):
+                    s_kv = kv_slot["s_kv"]
                     for k, (kr, vr) in kv_cache.layers.items():
                         s_kv[k][0].copy_(kr, non_blocking=True)
                         s_kv[k][1].copy_(vr, non_blocking=True)
-                    entry["s_ref"].copy_(ref_cam_reg_tokens, non_blocking=True)
-                    entry["last_kv_id"] = id(kv_cache)
+                    kv_slot["s_ref"].copy_(ref_cam_reg_tokens, non_blocking=True)
+                    kv_slot["last_kv_id"] = id(kv_cache)
                 entry["graph"].replay()
                 p_out, pm_out, c_out, d_out, k_out, p_toks = entry["s_out"]
-                if fkey not in self._patch_cache:
-                    self._patch_cache[fkey] = p_toks.detach().cpu()
-                    while len(self._patch_cache) > 48:
-                        self._patch_cache.popitem(last=False)
-                return BackboneQueryResult(
-                    pose_c2w=p_out.clone(),
-                    pointmap=pm_out.clone(),
-                    confidence=c_out.clone(),
-                    descriptor=d_out.clone(),
-                    intrinsic=k_out.clone(),
-                )
+                for i, fk in enumerate(fkeys):
+                    if fk not in self._patch_cache:
+                        self._patch_cache[fk] = p_toks[i : i + 1].detach().clone()
+                        while len(self._patch_cache) > 64:
+                            self._patch_cache.popitem(last=False)
+                p_c, pm_c, c_c, d_c, k_c = p_out.clone(), pm_out.clone(), c_out.clone(), d_out.clone(), k_out.clone()
+                return [
+                    BackboneQueryResult(
+                        pose_c2w=p_c[i], pointmap=pm_c[i], confidence=c_c[i], descriptor=d_c[i], intrinsic=k_c[i]
+                    )
+                    for i in range(B)
+                ]
 
-        p_out, pm_out, c_out, d_out, k_out, p_toks = self._run_query_once(
+        p_out, pm_out, c_out, d_out, k_out, p_toks = self._run_query_batch_once(
             imgs_in,
             kv_cache.layers,
             ref_cam_reg_tokens if isinstance(ref_cam_reg_tokens, torch.Tensor) else None,
         )
-        if fkey not in self._patch_cache:
-            self._patch_cache[fkey] = p_toks.detach().cpu()
-            while len(self._patch_cache) > 48:
-                self._patch_cache.popitem(last=False)
-        return BackboneQueryResult(
-            pose_c2w=p_out,
-            pointmap=pm_out,
-            confidence=c_out,
-            descriptor=d_out,
-            intrinsic=k_out,
-        )
+        for i, fk in enumerate(fkeys):
+            if fk not in self._patch_cache:
+                self._patch_cache[fk] = p_toks[i : i + 1].detach()
+                while len(self._patch_cache) > 64:
+                    self._patch_cache.popitem(last=False)
+        return [
+            BackboneQueryResult(
+                pose_c2w=p_out[i], pointmap=pm_out[i], confidence=c_out[i], descriptor=d_out[i], intrinsic=k_out[i]
+            )
+            for i in range(B)
+        ]
+
+    @torch.no_grad()
+    def query_cache(self, image_rgb_01: torch.Tensor, kv_cache: KVCache) -> BackboneQueryResult:
+        return self.query_cache_batch(image_rgb_01, kv_cache)[0]
 
     @torch.no_grad()
     def infer_pair(self, img_a: torch.Tensor, img_b: torch.Tensor) -> BackboneCacheResult:

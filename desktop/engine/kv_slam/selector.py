@@ -138,6 +138,94 @@ def evaluate_geometric_support(
     )
 
 
+@torch.no_grad()
+def evaluate_geometric_support_batch(
+    ref_kf_ids: Sequence[int],
+    ref_poses_world_gpu64: torch.Tensor,
+    ref_pts_stack: torch.Tensor,
+    ref_conf_stack: torch.Tensor,
+    T_world_local_gpu64: torch.Tensor,
+    cur_poses_local_gpu: torch.Tensor,
+    cur_pts_list: Sequence[torch.Tensor],
+    cur_conf_list: Sequence[torch.Tensor],
+    cfg: KVSlamConfig,
+    device: torch.device,
+) -> Tuple[List[np.ndarray], List[SupportEvalResult]]:
+    """Zero-intermediate-sync batched GPU support evaluation for B speculative tracking frames.
+
+    Executes all B world-pose transforms, relative transforms, and iterative pointmap matches
+    back-to-back on GPU and performs ONE single GPU->CPU transfer for the whole batch!
+    """
+    B = len(cur_pts_list)
+    k_n = len(ref_kf_ids)
+    cur_poses_w_gpu64 = T_world_local_gpu64.unsqueeze(0) @ cur_poses_local_gpu.to(device=device, dtype=torch.float64)
+    cur_inv_all, _ = torch.linalg.inv_ex(cur_poses_w_gpu64)
+    T_all = (cur_inv_all.unsqueeze(1) @ ref_poses_world_gpu64.unsqueeze(0)).float()  # (B, K, 4, 4)
+
+    H, W = cur_pts_list[0].shape[0], cur_pts_list[0].shape[1]
+    eff_stride = compute_match_stride(H, W)
+
+    masks_list: List[torch.Tensor] = []
+    confs_list: List[torch.Tensor] = []
+    stats_rows: List[torch.Tensor] = []
+    for b in range(B):
+        prepared_dst = PreparedMatchTarget(cur_pts_list[b], eff_stride)
+        p_all, q_all, masks_b, confs_b = batched_pointmap_match(
+            src_pts_batch=ref_pts_stack,
+            src_conf_batch=ref_conf_stack,
+            T_dst_src_batch=T_all[b],
+            prepared_dst=prepared_dst,
+            tau_conf=cfg.tau_conf,
+            dist_rel_thresh=cfg.match_dist_rel_thresh,
+            n_iters=cfg.match_gn_iters,
+        )
+        cov_t = masks_b.any(dim=0).float().mean()
+        masks_list.append(masks_b)
+        confs_list.append(confs_b)
+        stats_rows.append(torch.cat([p_all, q_all, cov_t.unsqueeze(0)]))
+
+    # Single batched GPU -> CPU readback for ALL B poses + ALL B*K support metrics!
+    poses_w_np = cur_poses_w_gpu64.cpu().numpy()
+    stats_all = torch.stack(stats_rows, dim=0).cpu().tolist()
+
+    poses_out: List[np.ndarray] = []
+    results_out: List[SupportEvalResult] = []
+    for b in range(B):
+        poses_out.append(poses_w_np[b].astype(np.float64, copy=False))
+        row = stats_all[b]
+        per_p: Dict[int, float] = {}
+        per_q: Dict[int, float] = {}
+        per_mask: Dict[int, torch.Tensor] = {}
+        per_conf: Dict[int, torch.Tensor] = {}
+        best_pair = 0.0
+        for idx, kid in enumerate(ref_kf_ids):
+            pv = float(row[idx])
+            qv = float(row[k_n + idx])
+            per_p[kid] = pv
+            per_q[kid] = qv
+            per_mask[kid] = masks_list[b][idx]
+            per_conf[kid] = confs_list[b][idx]
+            ps = pv if pv < qv else qv
+            if ps > best_pair:
+                best_pair = ps
+        joint_cov = float(row[2 * k_n])
+        insufficient = (best_pair < cfg.tau_strong) and (
+            joint_cov < cfg.tau_cov or best_pair < cfg.tau_pair
+        )
+        results_out.append(
+            SupportEvalResult(
+                joint_coverage=joint_cov,
+                best_pairwise=best_pair,
+                per_kf_p=per_p,
+                per_kf_q=per_q,
+                per_kf_conf_map=per_conf,
+                per_kf_mask=per_mask,
+                is_sufficient=not insufficient,
+            )
+        )
+    return poses_out, results_out
+
+
 def select_historical_support_views(
     active_ids: Sequence[int],
     all_kf_ids: Sequence[int],

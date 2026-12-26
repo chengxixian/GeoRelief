@@ -166,7 +166,11 @@ class DA3KVBackbone(GeometryBackbone):
         self._pos_cache: Dict[Tuple[int, int, int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
         self._rope_cos_sin_cache: Dict[Tuple[int, int, torch.dtype], Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._pre_alt_cache: "OrderedDict[bytes, torch.Tensor]" = OrderedDict()
-        self._cg_pool: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
+        self._cg_kv_slots: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
+        self._cg_pool: "OrderedDict[Tuple[int, int, int, int], Dict[str, Any]]" = OrderedDict()
+        self._cg_hits: Dict[Tuple[int, int, int, int], int] = {}
+        self._build_cg_pool: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
+        self._build_cg_hits: Dict[Tuple[int, int, int], int] = {}
         self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if self._device.type == "cuda" else None
         self._cg_disabled: bool = False
         self._install_fast_rope()
@@ -227,6 +231,8 @@ class DA3KVBackbone(GeometryBackbone):
         kv_in: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
         capture_kv: bool = False,
         frame_keys: Optional[List[bytes]] = None,
+        pre_alt_in: Optional[torch.Tensor] = None,
+        hw_override: Optional[Tuple[int, int]] = None,
     ) -> Tuple[Tuple[Tuple[torch.Tensor, torch.Tensor], ...], torch.Tensor, Dict[int, Tuple[torch.Tensor, torch.Tensor]], Optional[torch.Tensor]]:
         """
         Run DA3's DinoVisionTransformer with either:
@@ -236,8 +242,15 @@ class DA3KVBackbone(GeometryBackbone):
         pre-`alt_start` local tokens for historical keyframes (~4-6x faster early ViT blocks!).
         """
         vit = self.vit
-        B, S, _, H, W = x_norm.shape
-        pos, pos_nodiff = vit._prepare_rope(B, S, H, W, x_norm.device)
+        if pre_alt_in is not None:
+            B, S = pre_alt_in.shape[0], pre_alt_in.shape[1]
+            assert hw_override is not None
+            H, W = hw_override
+            dev = pre_alt_in.device
+        else:
+            B, S, _, H, W = x_norm.shape
+            dev = x_norm.device
+        pos, pos_nodiff = vit._prepare_rope(B, S, H, W, dev)
         # Cache flattened global RoPE positions permanently per (B, S, H, W) for zero-sync CUDA Graph replay
         pflat_key = (B, S, H, W, 999)
         pos_nodiff_flat = self._pos_cache.get(pflat_key)
@@ -246,10 +259,14 @@ class DA3KVBackbone(GeometryBackbone):
             self._pos_cache[pflat_key] = pos_nodiff_flat
         alt_start = vit.alt_start
 
-        # Fast path: reuse cached pre-alt_start single-frame tokens on multi-view build_cache
+        # Fast path: reuse pre-computed pre-alt_start single-frame tokens on multi-view build_cache
         start_blk = 0
         pre_alt_out: Optional[torch.Tensor] = None
-        if (
+        if pre_alt_in is not None and alt_start > 0:
+            x = pre_alt_in
+            local_x = pre_alt_in
+            start_blk = alt_start
+        elif (
             frame_keys is not None
             and B == 1
             and alt_start > 0
@@ -276,8 +293,9 @@ class DA3KVBackbone(GeometryBackbone):
                     tok_j = xm[:, local_j : local_j + 1]
                     cached_toks[idx_s] = tok_j
                     fk = frame_keys[idx_s]
-                    self._pre_alt_cache[fk] = tok_j.detach().cpu()
-                    while len(self._pre_alt_cache) > 48:
+                    # Keep recent pre-alt tokens directly on GPU (~46 MB max) -> zero CPU-GPU sync stalls!
+                    self._pre_alt_cache[fk] = tok_j.detach()
+                    while len(self._pre_alt_cache) > 64:
                         self._pre_alt_cache.popitem(last=False)
             x = torch.cat([t for t in cached_toks if t is not None], dim=1)
             local_x = x
@@ -300,7 +318,7 @@ class DA3KVBackbone(GeometryBackbone):
                 l_pos = pos
 
             if alt_start != -1 and i == alt_start:
-                if kv_in is not None and B == 1 and S == 1:
+                if kv_in is not None and S == 1:
                     pre_alt_out = x.detach()
                 # Extract clean single-frame DINOv2 patch descriptor right before global mixing
                 desc_tokens = x[:, :, 1 + vit.num_register_tokens :, :]
@@ -351,7 +369,7 @@ class DA3KVBackbone(GeometryBackbone):
 
         if desc_tokens is None:
             desc_tokens = x[:, :, 1 + vit.num_register_tokens :, :]
-        descriptors = _gem_descriptor(desc_tokens[0])  # (S, C)
+        descriptors = _gem_descriptor(desc_tokens[:, 0]) if (S == 1 and B > 1) else _gem_descriptor(desc_tokens[0])
         return feats, descriptors, saved_kv_map, pre_alt_out
 
     def _decode_outputs(
@@ -366,17 +384,73 @@ class DA3KVBackbone(GeometryBackbone):
             out = self.net._process_camera_estimation(feats, H, W, out)
 
         with torch.autocast(device_type=self._device.type, enabled=False):
-            depth = out.depth[0].float().clamp(min=1e-3, max=500.0)        # (S, H, W)
-            conf = out.depth_conf[0].float()                               # (S, H, W)
+            B_out, S_out = out.depth.shape[0], out.depth.shape[1]
+            if S_out == 1 and B_out > 1:
+                depth = out.depth[:, 0].float().clamp(min=1e-3, max=500.0)     # (B, H, W)
+                conf = out.depth_conf[:, 0].float()                            # (B, H, W)
+                extrinsics_w2c = as_homogeneous(out.extrinsics[:, 0].float())  # (B, 4, 4)
+                intrinsics = out.intrinsics[:, 0].float()                      # (B, 3, 3)
+            else:
+                depth = out.depth[0].float().clamp(min=1e-3, max=500.0)        # (S, H, W)
+                conf = out.depth_conf[0].float()                               # (S, H, W)
+                extrinsics_w2c = as_homogeneous(out.extrinsics[0].float())     # (S, 4, 4)
+                intrinsics = out.intrinsics[0].float()                         # (S, 3, 3)
             conf = torch.nan_to_num(conf, nan=0.0, posinf=0.0, neginf=0.0)
             conf = torch.where(conf.amin() < 0.0, torch.sigmoid(conf), conf / (conf + 1.0))
 
-            extrinsics_w2c = as_homogeneous(out.extrinsics[0].float())     # (S, 4, 4)
-            poses_c2w = affine_inverse(extrinsics_w2c)                     # (S, 4, 4)
-            intrinsics = out.intrinsics[0].float()                         # (S, 3, 3)
-            pointmaps = backproject_depth_to_pointmap(depth, intrinsics)   # (S, H, W, 3)
+            poses_c2w = affine_inverse(extrinsics_w2c)
+            pointmaps = backproject_depth_to_pointmap(depth, intrinsics)
 
         return poses_c2w, pointmaps, conf, intrinsics
+
+    def _resolve_pre_alt_tokens(
+        self,
+        x_norm: torch.Tensor,
+        frame_keys: List[bytes],
+    ) -> torch.Tensor:
+        """Gather cached GPU pre-alt_start tokens and run early ViT blocks ONLY on cache misses."""
+        vit = self.vit
+        alt_start = vit.alt_start
+        _, _, _, H, W = x_norm.shape
+        cached_toks: List[Optional[torch.Tensor]] = []
+        miss_indices: List[int] = []
+        for idx_s, fk in enumerate(frame_keys):
+            ct = self._pre_alt_cache.get(fk)
+            if ct is not None:
+                self._pre_alt_cache.move_to_end(fk)
+                cached_toks.append(ct.to(device=x_norm.device, dtype=x_norm.dtype, non_blocking=True))
+            else:
+                cached_toks.append(None)
+                miss_indices.append(idx_s)
+        if miss_indices:
+            with torch.autocast(device_type=self._device.type, dtype=self._dtype, enabled=(self._device.type == "cuda")):
+                x_miss = x_norm[:, miss_indices]
+                xm = vit.prepare_tokens_with_masks(x_miss)
+                pos_m, _ = vit._prepare_rope(1, len(miss_indices), H, W, x_norm.device)
+                for i in range(alt_start):
+                    l_pos_m = None if (i < vit.rope_start or vit.rope is None) else pos_m
+                    xm = vit.process_attention(xm, vit.blocks[i], "local", pos=l_pos_m)
+            for local_j, idx_s in enumerate(miss_indices):
+                tok_j = xm[:, local_j : local_j + 1]
+                cached_toks[idx_s] = tok_j
+                fk = frame_keys[idx_s]
+                self._pre_alt_cache[fk] = tok_j.detach()
+                while len(self._pre_alt_cache) > 64:
+                    self._pre_alt_cache.popitem(last=False)
+        return torch.cat([t for t in cached_toks if t is not None], dim=1)
+
+    def _run_build_from_pre_alt(
+        self,
+        x_pre_alt: torch.Tensor,
+        H: int,
+        W: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Dict[int, Tuple[torch.Tensor, torch.Tensor]]]:
+        with torch.autocast(device_type=self._device.type, dtype=self._dtype, enabled=(self._device.type == "cuda")):
+            feats, descriptors, kv_map, _ = self._run_vit_kv(
+                x_pre_alt, kv_in=None, capture_kv=True, pre_alt_in=x_pre_alt, hw_override=(H, W)
+            )
+        poses_c2w, pointmaps, conf, intrinsics = self._decode_outputs(feats, H, W)
+        return poses_c2w, pointmaps, conf, descriptors, intrinsics, kv_map
 
     @torch.no_grad()
     def build_cache(self, images_rgb_01: torch.Tensor) -> BackboneCacheResult:
@@ -386,6 +460,68 @@ class DA3KVBackbone(GeometryBackbone):
         x_norm = _imagenet_normalize(imgs, self._norm_mean, self._norm_std).unsqueeze(0)  # (1, N, 3, H, W)
         if self._device.type == "cuda" and self._dtype in (torch.bfloat16, torch.float16):
             x_norm = x_norm.to(dtype=self._dtype)
+
+        vit = self.vit
+        alt_start = vit.alt_start
+        # Shared-pool CUDA Graph for steady-state multi-view build_cache (N >= 5, <=308^2)
+        if (
+            self._device.type == "cuda"
+            and not self._cg_disabled
+            and N >= 5
+            and H * W <= 140_000
+            and alt_start > 0
+            and alt_start <= min(self.out_layers)
+        ):
+            x_pre_alt = self._resolve_pre_alt_tokens(x_norm, frame_keys)
+            b_key = (H, W, N)
+            bhits = self._build_cg_hits.get(b_key, 0) + 1
+            self._build_cg_hits[b_key] = bhits
+            b_entry = self._build_cg_pool.get(b_key)
+            if b_entry is None and bhits >= 2:
+                try:
+                    while len(self._build_cg_pool) >= 4:
+                        self._build_cg_pool.popitem(last=False)
+                    s_pre = x_pre_alt.clone()
+                    cap_s = torch.cuda.Stream()
+                    cap_s.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(cap_s):
+                        _ = self._run_build_from_pre_alt(s_pre, H, W)
+                    torch.cuda.current_stream().wait_stream(cap_s)
+                    torch.cuda.synchronize()
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=self._cg_mem_pool, stream=cap_s):
+                        s_out = self._run_build_from_pre_alt(s_pre, H, W)
+                    b_entry = {"graph": g, "s_pre": s_pre, "s_out": s_out}
+                    self._build_cg_pool[b_key] = b_entry
+                except Exception:
+                    b_entry = None
+
+            if b_entry is not None:
+                self._build_cg_pool.move_to_end(b_key)
+                b_entry["s_pre"].copy_(x_pre_alt, non_blocking=True)
+                b_entry["graph"].replay()
+                p_o, pm_o, c_o, d_o, k_o, kv_o = b_entry["s_out"]
+                kv_cloned = {lid: (kt.clone(), vt.clone()) for lid, (kt, vt) in kv_o.items()}
+                cache = KVCache(layers=kv_cloned, num_ref_views=N, image_size=(H, W), extra={})
+                return BackboneCacheResult(
+                    poses_c2w=p_o.clone(),
+                    pointmaps=pm_o.clone(),
+                    confidences=c_o.clone(),
+                    descriptors=d_o.clone(),
+                    intrinsics=k_o.clone(),
+                    kv_cache=cache,
+                )
+
+            poses_c2w, pointmaps, conf, descriptors, intrinsics, kv_map = self._run_build_from_pre_alt(x_pre_alt, H, W)
+            cache = KVCache(layers=kv_map, num_ref_views=N, image_size=(H, W), extra={})
+            return BackboneCacheResult(
+                poses_c2w=poses_c2w,
+                pointmaps=pointmaps,
+                confidences=conf,
+                descriptors=descriptors,
+                intrinsics=intrinsics,
+                kv_cache=cache,
+            )
 
         with torch.autocast(device_type=self._device.type, dtype=self._dtype, enabled=(self._device.type == "cuda")):
             feats, descriptors, kv_map, _ = self._run_vit_kv(
@@ -403,51 +539,88 @@ class DA3KVBackbone(GeometryBackbone):
             kv_cache=cache,
         )
 
-    def _run_query_once(
+    def _run_query_batch_once(
         self,
         x_norm: torch.Tensor,
-        kv_layers: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+        kv_layers_b1: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
         H: int,
         W: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        B = x_norm.shape[0]
+        if B > 1:
+            # Zero-copy stride-0 broadcast of fixed KV cache across B independent query frames!
+            kv_use = {k: (v[0].expand(B, -1, -1, -1), v[1].expand(B, -1, -1, -1)) for k, v in kv_layers_b1.items()}
+        else:
+            kv_use = kv_layers_b1
         with torch.autocast(device_type=self._device.type, dtype=self._dtype, enabled=(self._device.type == "cuda")):
-            feats, descriptors, _, pre_alt = self._run_vit_kv(x_norm, kv_in=kv_layers, capture_kv=False)
+            feats, descriptors, _, pre_alt = self._run_vit_kv(x_norm, kv_in=kv_use, capture_kv=False)
         poses_c2w, pointmaps, conf, intrinsics = self._decode_outputs(feats, H, W)
-        return poses_c2w[0], pointmaps[0], conf[0], descriptors[0], intrinsics[0], pre_alt
+        return poses_c2w, pointmaps, conf, descriptors, intrinsics, pre_alt
 
     @torch.no_grad()
-    def query_cache(self, image_rgb_01: torch.Tensor, kv_cache: KVCache) -> BackboneQueryResult:
-        img_cpu = image_rgb_01[0] if image_rgb_01.ndim == 4 else image_rgb_01
-        fkey = _img_fingerprint(img_cpu)
-        img = image_rgb_01.to(device=self._device, dtype=torch.float32, non_blocking=True)
-        if img.ndim == 3:
-            img = img.unsqueeze(0)
-        _, _, H, W = img.shape
-        x_norm = _imagenet_normalize(img, self._norm_mean, self._norm_std).unsqueeze(0)  # (1, 1, 3, H, W)
+    def query_cache_batch(
+        self,
+        images_rgb_01: torch.Tensor,
+        kv_cache: KVCache,
+    ) -> List[BackboneQueryResult]:
+        if images_rgb_01.ndim == 3:
+            images_rgb_01 = images_rgb_01.unsqueeze(0)
+        B = images_rgb_01.shape[0]
+        fkeys = [_img_fingerprint(images_rgb_01[i]) for i in range(B)]
+        imgs = images_rgb_01.to(device=self._device, dtype=torch.float32, non_blocking=True)
+        _, _, H, W = imgs.shape
+        x_norm = _imagenet_normalize(imgs, self._norm_mean, self._norm_std).unsqueeze(1)  # (B, 1, 3, H, W)
         if self._device.type == "cuda" and self._dtype in (torch.bfloat16, torch.float16):
             x_norm = x_norm.to(dtype=self._dtype)
 
-        # Fast CUDA Graph replay on CUDA with shared memory pool (skip transient init N_ref <= 2!)
-        if self._device.type == "cuda" and not self._cg_disabled and kv_cache.layers and kv_cache.num_ref_views >= 3:
-            cg_key = (H, W, kv_cache.num_ref_views)
+        # Shared-pool CUDA Graph replay for B in {1, 2, 4} with shared s_kv per (H,W,N_ref)
+        # and lazy capture (hit_count >= 2, <=308^2) so 512^2 stays lean on 8 GB GPUs!
+        if (
+            self._device.type == "cuda"
+            and not self._cg_disabled
+            and H * W <= 140_000
+            and kv_cache.layers
+            and kv_cache.num_ref_views >= 3
+        ):
+            kv_slot_key = (H, W, kv_cache.num_ref_views)
+            cg_key = (H, W, kv_cache.num_ref_views, B)
+            hits = self._cg_hits.get(cg_key, 0) + 1
+            self._cg_hits[cg_key] = hits
             entry = self._cg_pool.get(cg_key)
-            if entry is None:
+            if entry is None and hits >= 2:
                 try:
-                    # All graphs share ONE workspace pool via graph_pool_handle() -> zero extra VRAM per size!
-                    while len(self._cg_pool) >= 6:
+                    kv_slot = self._cg_kv_slots.get(kv_slot_key)
+                    if kv_slot is None:
+                        while len(self._cg_kv_slots) >= 8:
+                            evicted_k, _ = self._cg_kv_slots.popitem(last=False)
+                            for ek in [k for k in list(self._cg_pool.keys()) if k[:3] == evicted_k]:
+                                self._cg_pool.pop(ek, None)
+                        s_kv = {k: (v[0].clone(), v[1].clone()) for k, v in kv_cache.layers.items()}
+                        kv_slot = {"s_kv": s_kv, "last_kv_id": id(kv_cache)}
+                        self._cg_kv_slots[kv_slot_key] = kv_slot
+                    else:
+                        self._cg_kv_slots.move_to_end(kv_slot_key)
+                        if kv_slot["last_kv_id"] != id(kv_cache):
+                            s_kv = kv_slot["s_kv"]
+                            for k, (kr, vr) in kv_cache.layers.items():
+                                s_kv[k][0].copy_(kr, non_blocking=True)
+                                s_kv[k][1].copy_(vr, non_blocking=True)
+                            kv_slot["last_kv_id"] = id(kv_cache)
+
+                    while len(self._cg_pool) >= 20:
                         self._cg_pool.popitem(last=False)
                     s_x = x_norm.clone()
-                    s_kv = {k: (v[0].clone(), v[1].clone()) for k, v in kv_cache.layers.items()}
+                    s_kv = kv_slot["s_kv"]
                     cap_s = torch.cuda.Stream()
                     cap_s.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(cap_s):
-                        _ = self._run_query_once(s_x, s_kv, H, W)
+                        _ = self._run_query_batch_once(s_x, s_kv, H, W)
                     torch.cuda.current_stream().wait_stream(cap_s)
                     torch.cuda.synchronize()
                     g = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g, pool=self._cg_mem_pool, stream=cap_s):
-                        s_out = self._run_query_once(s_x, s_kv, H, W)
-                    entry = {"graph": g, "s_x": s_x, "s_kv": s_kv, "s_out": s_out, "last_kv_id": id(kv_cache)}
+                        s_out = self._run_query_batch_once(s_x, s_kv, H, W)
+                    entry = {"graph": g, "s_x": s_x, "kv_slot": kv_slot, "s_out": s_out}
                     self._cg_pool[cg_key] = entry
                 except Exception:
                     self._cg_disabled = True
@@ -455,39 +628,49 @@ class DA3KVBackbone(GeometryBackbone):
 
             if entry is not None:
                 self._cg_pool.move_to_end(cg_key)
+                self._cg_kv_slots.move_to_end(kv_slot_key)
+                kv_slot = entry["kv_slot"]
                 entry["s_x"].copy_(x_norm, non_blocking=True)
-                if entry["last_kv_id"] != id(kv_cache):
-                    s_kv = entry["s_kv"]
+                if kv_slot["last_kv_id"] != id(kv_cache):
+                    s_kv = kv_slot["s_kv"]
                     for k, (kr, vr) in kv_cache.layers.items():
                         s_kv[k][0].copy_(kr, non_blocking=True)
                         s_kv[k][1].copy_(vr, non_blocking=True)
-                    entry["last_kv_id"] = id(kv_cache)
+                    kv_slot["last_kv_id"] = id(kv_cache)
                 entry["graph"].replay()
                 p_out, pm_out, c_out, d_out, k_out, pre_alt = entry["s_out"]
-                if pre_alt is not None and fkey not in self._pre_alt_cache:
-                    self._pre_alt_cache[fkey] = pre_alt.detach().cpu()
-                    while len(self._pre_alt_cache) > 48:
-                        self._pre_alt_cache.popitem(last=False)
-                return BackboneQueryResult(
-                    pose_c2w=p_out.clone(),
-                    pointmap=pm_out.clone(),
-                    confidence=c_out.clone(),
-                    descriptor=d_out.clone(),
-                    intrinsic=k_out.clone(),
-                )
+                if pre_alt is not None:
+                    for i, fk in enumerate(fkeys):
+                        if fk not in self._pre_alt_cache:
+                            # Clone tiny GPU token slice (zero .cpu() sync!)
+                            self._pre_alt_cache[fk] = pre_alt[i : i + 1].detach().clone()
+                            while len(self._pre_alt_cache) > 64:
+                                self._pre_alt_cache.popitem(last=False)
+                p_c, pm_c, c_c, d_c, k_c = p_out.clone(), pm_out.clone(), c_out.clone(), d_out.clone(), k_out.clone()
+                return [
+                    BackboneQueryResult(
+                        pose_c2w=p_c[i], pointmap=pm_c[i], confidence=c_c[i], descriptor=d_c[i], intrinsic=k_c[i]
+                    )
+                    for i in range(B)
+                ]
 
-        p_out, pm_out, c_out, d_out, k_out, pre_alt = self._run_query_once(x_norm, kv_cache.layers, H, W)
-        if pre_alt is not None and fkey not in self._pre_alt_cache:
-            self._pre_alt_cache[fkey] = pre_alt.detach().cpu()
-            while len(self._pre_alt_cache) > 48:
-                self._pre_alt_cache.popitem(last=False)
-        return BackboneQueryResult(
-            pose_c2w=p_out,
-            pointmap=pm_out,
-            confidence=c_out,
-            descriptor=d_out,
-            intrinsic=k_out,
-        )
+        p_out, pm_out, c_out, d_out, k_out, pre_alt = self._run_query_batch_once(x_norm, kv_cache.layers, H, W)
+        if pre_alt is not None:
+            for i, fk in enumerate(fkeys):
+                if fk not in self._pre_alt_cache:
+                    self._pre_alt_cache[fk] = pre_alt[i : i + 1].detach()
+                    while len(self._pre_alt_cache) > 64:
+                        self._pre_alt_cache.popitem(last=False)
+        return [
+            BackboneQueryResult(
+                pose_c2w=p_out[i], pointmap=pm_out[i], confidence=c_out[i], descriptor=d_out[i], intrinsic=k_out[i]
+            )
+            for i in range(B)
+        ]
+
+    @torch.no_grad()
+    def query_cache(self, image_rgb_01: torch.Tensor, kv_cache: KVCache) -> BackboneQueryResult:
+        return self.query_cache_batch(image_rgb_01, kv_cache)[0]
 
     @torch.no_grad()
     def infer_pair(self, img_a: torch.Tensor, img_b: torch.Tensor) -> BackboneCacheResult:

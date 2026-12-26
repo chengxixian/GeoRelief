@@ -472,8 +472,9 @@ class VGGTKVBackbone(GeometryBackbone):
                     tok_j = miss_toks[loc_j : loc_j + 1]
                     cached_list[idx_s] = tok_j
                     fk = frame_keys[idx_s]
-                    self._patch_cache[fk] = tok_j.detach().cpu()
-                    while len(self._patch_cache) > 48:
+                    # Keep recent DINOv2 patch tokens directly on GPU -> zero .cpu() stalls!
+                    self._patch_cache[fk] = tok_j.detach()
+                    while len(self._patch_cache) > 24:
                         self._patch_cache.popitem(last=False)
             patch_tokens = torch.cat([t for t in cached_list if t is not None], dim=0)
         elif B * S > 3 and H * W > 140_000:
@@ -756,8 +757,8 @@ class VGGTKVBackbone(GeometryBackbone):
                 entry["graph"].replay()
                 p_out, pm_out, c_out, d_out, k_out, p_toks = entry["s_out"]
                 if fkey not in self._patch_cache:
-                    self._patch_cache[fkey] = p_toks.detach().cpu()
-                    while len(self._patch_cache) > 48:
+                    self._patch_cache[fkey] = p_toks.detach().clone()
+                    while len(self._patch_cache) > 24:
                         self._patch_cache.popitem(last=False)
                 return BackboneQueryResult(
                     pose_c2w=p_out.clone(),
@@ -773,8 +774,8 @@ class VGGTKVBackbone(GeometryBackbone):
             ref_cam_tokens if isinstance(ref_cam_tokens, torch.Tensor) else None,
         )
         if fkey not in self._patch_cache:
-            self._patch_cache[fkey] = p_toks.detach().cpu()
-            while len(self._patch_cache) > 48:
+            self._patch_cache[fkey] = p_toks.detach()
+            while len(self._patch_cache) > 24:
                 self._patch_cache.popitem(last=False)
         return BackboneQueryResult(
             pose_c2w=p_out,
