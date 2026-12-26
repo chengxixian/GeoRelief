@@ -31,6 +31,24 @@ class DemGridResult:
     max_elev: float
 
 
+def sample_cloud_uniformly(points, colors, limit: int):
+    """Keep both ends of the keyframe-ordered cloud and the corresponding RGB rows."""
+    n = len(points)
+    if n <= limit:
+        return points, colors
+    if limit <= 1:
+        return points[:max(0, limit)], colors[:max(0, limit)]
+    if isinstance(points, np.ndarray):
+        indices = np.arange(limit, dtype=np.int64)
+    else:
+        import torch
+
+        indices = torch.arange(limit, dtype=torch.int64, device=points.device)
+    # Integer spacing avoids float32 rounding past the last row of large scans.
+    indices = (indices * (n - 1) + (limit - 1) // 2) // (limit - 1)
+    return points[indices], colors[indices]
+
+
 def clean_point_cloud(
     points_xyz: np.ndarray,
     colors_rgb: np.ndarray,
@@ -44,10 +62,7 @@ def clean_point_cloud(
 
     # Pre-cap raw multi-million-point cloud before Open3D conversion for fast <0.5s postprocessing
     pre_cap = max(max_points, 550_000)
-    if len(points_xyz) > pre_cap:
-        pre_step = max(1, len(points_xyz) // pre_cap)
-        points_xyz = points_xyz[::pre_step]
-        colors_rgb = colors_rgb[::pre_step]
+    points_xyz, colors_rgb = sample_cloud_uniformly(points_xyz, colors_rgb, pre_cap)
 
     pts = np.asarray(points_xyz, dtype=np.float64)
     cols = np.asarray(colors_rgb, dtype=np.float64)
@@ -86,12 +101,7 @@ def clean_point_cloud(
         pts = pts.astype(np.float32)
         cols = np.clip(cols * 255.0, 0, 255).astype(np.uint8)
 
-    if len(pts) > max_points:
-        step = max(1, len(pts) // max_points)
-        pts = pts[::step][:max_points]
-        cols = cols[::step][:max_points]
-
-    return pts, cols
+    return sample_cloud_uniformly(pts, cols, max_points)
 
 
 def clean_point_cloud_gpu(
@@ -113,13 +123,7 @@ def clean_point_cloud_gpu(
             return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
 
         pre_cap = max(max_points, 650_000)
-        if n_raw > pre_cap:
-            step = max(1, n_raw // pre_cap)
-            pts = points_xyz_gpu[::step]
-            cols = colors_rgb_gpu[::step]
-        else:
-            pts = points_xyz_gpu
-            cols = colors_rgb_gpu
+        pts, cols = sample_cloud_uniformly(points_xyz_gpu, colors_rgb_gpu, pre_cap)
 
         finite = torch.isfinite(pts).all(dim=1)
         pts = pts[finite].float()
@@ -167,11 +171,7 @@ def clean_point_cloud_gpu(
                 pts = pts[keep]
                 cols = cols[keep]
 
-        n_fin = int(pts.shape[0])
-        if n_fin > max_points:
-            step = max(1, n_fin // max_points)
-            pts = pts[::step][:max_points]
-            cols = cols[::step][:max_points]
+        pts, cols = sample_cloud_uniformly(pts, cols, max_points)
 
         # Single batched GPU -> CPU transfer for the cleaned final cloud
         return pts.contiguous().cpu().numpy().astype(np.float32, copy=False), cols.contiguous().cpu().numpy().astype(np.uint8, copy=False)

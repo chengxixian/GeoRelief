@@ -148,7 +148,8 @@ def create_synthetic_georelief_zip(work_dir: Path, n_frames: int = 36) -> Path:
     for i in range(n_frames):
         # Smooth forward + revisit trajectory (tests tracking + local mapping + map reuse!)
         phase = i / max(n_frames - 1, 1)
-        x_off = int(200 + 680 * math.sin(phase * math.pi * 1.15))
+        # Leave room for the return sweep so the final crops stay full-width.
+        x_off = int(340 + 680 * math.sin(phase * math.pi * 1.15))
         y_off = int(260 + 120 * math.sin(phase * 2.0 * math.pi))
         crop = canvas[y_off : y_off + H, x_off : x_off + W]
         vw.write(crop)
@@ -246,15 +247,20 @@ def test_full_kv_slam_da3_gpu() -> None:
             hf_endpoint=os.environ.get("HF_ENDPOINT", "https://hf-mirror.com"),
         )
         pipe = KVSlamPipeline(cfg)
-        res = pipe.run(info)
+        snapshots = []
+        res = pipe.run(info, lambda p: snapshots.append(p) if p.replace_cloud else None)
 
         print(
             f"  DONE | frames={res.total_frames_processed} | avg_fps={res.avg_fps:.2f} | "
             f"kfs={res.keyframe_count} | reuse={res.map_reuse_count} | loops={res.loop_closure_count} | "
             f"pts={len(res.points_xyz):,} | georef={res.georef.message}"
         )
-        assert res.total_frames_processed >= 25
+        assert res.total_frames_processed == 32
         assert res.keyframe_count >= 2
+        assert snapshots and snapshots[0].keyframe_count == 2
+        for snap in snapshots:
+            assert len(snap.all_keyframe_mats) == snap.keyframe_count
+            assert 0 < len(snap.point_batch_xyz) == len(snap.point_batch_rgb) <= 36_000 * 3
         assert len(res.points_xyz) > 500
         assert res.dem is not None
 

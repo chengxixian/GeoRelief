@@ -511,6 +511,7 @@ def api_get_job(job_id: str) -> dict:
 @app.get("/api/jobs/{job_id}/pointcloud")
 def api_get_pointcloud(job_id: str, max_points: int = 120_000) -> dict:
     from kv_slam.pipeline import _pose_to_mat12
+    from kv_slam.postprocess import sample_cloud_uniformly
 
     job = _JOBS.get(job_id)
     if not job or not job.result:
@@ -518,9 +519,7 @@ def api_get_pointcloud(job_id: str, max_points: int = 120_000) -> dict:
     res = job.result
     pts = res.points_xyz
     cols = res.colors_rgb
-    step = max(1, len(pts) // max(1000, max_points))
-    pts_sub = pts[::step][:max_points]
-    cols_sub = cols[::step][:max_points]
+    pts_sub, cols_sub = sample_cloud_uniformly(pts, cols, max_points)
     traj = [T[:3, 3].tolist() for T in res.frame_poses_world]
     sorted_kfs = sorted(res.keyframe_poses_world.keys())
     kf_pos = [res.keyframe_poses_world[k][:3, 3].tolist() for k in sorted_kfs]

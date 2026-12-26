@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, Iterator, List, Tuple
 
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 
-from .geometry import sim3_exp, sim3_inv, sim3_log, sim3_scale_matrix, so3_log
+from .geometry import sim3_exp, sim3_inv, skew, so3_log
 
 
 @dataclass
@@ -222,11 +222,42 @@ class Sim3PoseGraph:
         )
         return float(np.linalg.norm(r))
 
-    def _huber_weight(self, r_norm: float) -> float:
-        d = self.huber_delta
-        if r_norm <= d:
-            return 1.0
-        return d / max(r_norm, 1e-12)
+    @staticmethod
+    def _huber(norm: float, weight: float, delta: float) -> Tuple[float, float]:
+        """Return IRLS weight for the normal equations and Huber loss for step acceptance."""
+        if norm <= delta:
+            return weight, 0.5 * weight * norm**2
+        return weight * delta / norm, weight * delta * (norm - 0.5 * delta)
+
+    def _prior_terms(
+        self,
+        kf_ids: List[int],
+        poses: Dict[int, np.ndarray],
+        origin: np.ndarray,
+    ) -> Iterator[Tuple[int, np.ndarray, np.ndarray, float, float]]:
+        """Share residuals, right-perturbation Jacobians, weights and thresholds across both LM evaluations."""
+        for idx, kid in enumerate(kf_ids[1:], start=1):
+            A = poses[kid][:3, :3]
+            t = poses[kid][:3, 3]
+            if kid in self.gravity_priors or kid in self.orientation_priors:
+                R = A / math.sqrt(max(float(np.sum(A * A)) / 3.0, 1e-18))
+                if kid in self.gravity_priors:
+                    u_cam, up, weight = self.gravity_priors[kid]
+                    # Tilt only, with free yaw around the vertical axis.
+                    yield 7 * idx + 3, R @ u_cam - up, -R @ skew(u_cam), weight, 0.12
+                if kid in self.orientation_priors:
+                    target, weight = self.orientation_priors[kid]
+                    delta = 0.45 if weight >= 1.0 else 0.20
+                    yield 7 * idx + 3, so3_log(target.T @ R), np.eye(3), weight, delta
+
+            # Right perturbation gives dt/dv = A for both position factors.
+            if kid in self.altitude_priors:
+                height, up, weight = self.altitude_priors[kid]
+                residual = np.array([(t - origin) @ up - height])
+                yield 7 * idx, residual, (up @ A)[None, :], weight, 0.35
+            if kid in self.position_priors:
+                target, weight = self.position_priors[kid]
+                yield 7 * idx, t - target, A, weight, 0.60
 
     def optimize_window(self, window_kf_ids: List[int], max_iters: int = 6, tol: float = 1e-4) -> float:
         """O(1) constant-time sliding-window local PGO over the recent keyframes (pins window anchor)."""
@@ -287,6 +318,9 @@ class Sim3PoseGraph:
                 ))
 
         use_dense = n_vars <= 1500
+        # Barometer heights are relative to the first map keyframe, even after
+        # the pinned optimization window has moved away from that keyframe.
+        origin = self.poses[min(self.poses)][:3, 3]
         lam = 1e-3
         prev_cost = float("inf")
 
@@ -324,8 +358,8 @@ class Sim3PoseGraph:
 
                 r0 = self._edge_residual_fast(Z_inv, g_wi, g_wj, S_i_inv, S_j, lb)
                 r_norm = float(np.linalg.norm(r0))
-                w_eff = w_edge * self._huber_weight(r_norm)
-                total_cost += 0.5 * w_eff * (r_norm * r_norm)
+                w_eff, cost = self._huber(r_norm, w_edge, self.huber_delta)
+                total_cost += cost
 
                 Ji = np.empty((7, 7), dtype=np.float64)
                 Jj = np.empty((7, 7), dtype=np.float64)
@@ -365,99 +399,21 @@ class Sim3PoseGraph:
                     rij_r, rij_c = np.meshgrid(np.arange(ci, ci + 7), np.arange(cj, cj + 7), indexing="ij")
                     rows_l.extend([ri.ravel(), rj.ravel(), rij_r.ravel(), rij_c.ravel(), np.arange(ci, ci + 7), np.full(7, cw), np.arange(cj, cj + 7), np.full(7, cw), np.array([cw])])
                     cols_l.extend([ci_g.ravel(), cj_g.ravel(), rij_c.ravel(), rij_r.ravel(), np.full(7, cw), np.arange(ci, ci + 7), np.full(7, cw), np.arange(cj, cj + 7), np.array([cw])])
-                    vals_l.extend([Hii.ravel(), Hjj.ravel(), Hij.ravel(), Hij.T.ravel(), Hiw, Hiw, Hjw, Hjw, np.array([Hww])])
+                    # Swapping row/column indices above already transposes the lower block.
+                    vals_l.extend([Hii.ravel(), Hjj.ravel(), Hij.ravel(), Hij.ravel(), Hiw, Hiw, Hjw, Hjw, np.array([Hww])])
 
-            # Optional 2-DoF horizontal-plane gravity tilt priors (prevents staircase multi-floor roll/pitch drift)
-            for idx_g, kid in enumerate(kf_ids):
-                if idx_g == 0 or kid not in self.gravity_priors:
-                    continue
-                u_cam, g_world, w_g = self.gravity_priors[kid]
-                A_k = self.poses[kid][:3, :3]
-                s_k = math.sqrt(max(float(np.sum(A_k * A_k)) / 3.0, 1e-18))
-                R_k = A_k / s_k
-                r_g = R_k @ u_cam - g_world
-                rn_g = float(np.linalg.norm(r_g))
-                # Huber delta = 0.12 (~7 deg) so true slopes/outliers cannot yank the graph
-                w_eff_g = w_g * (1.0 if rn_g <= 0.12 else 0.12 / max(rn_g, 1e-12))
-                total_cost += 0.5 * w_eff_g * (rn_g * rn_g)
-
-                # Right-perturbation Jacobian of R_k @ exp([dw]_x) @ u_cam = -R_k @ [u_cam]_x @ dw (only dims 3..5!)
-                ux, uy, uz = float(u_cam[0]), float(u_cam[1]), float(u_cam[2])
-                u_hat = np.array([[0.0, -uz, uy], [uz, 0.0, -ux], [-uy, ux, 0.0]], dtype=np.float64)
-                J_rot = -(R_k @ u_hat)  # (3, 3)
-                ci_r = 7 * idx_g + 3
-                b[ci_r : ci_r + 3] -= w_eff_g * (J_rot.T @ r_g)
-                H_rr = w_eff_g * (J_rot.T @ J_rot)
+            for col, residual, J, weight, delta in self._prior_terms(kf_ids, self.poses, origin):
+                w_eff, cost = self._huber(float(np.linalg.norm(residual)), weight, delta)
+                total_cost += cost
+                b[col : col + 3] -= w_eff * (J.T @ residual)
+                block = w_eff * (J.T @ J)
                 if use_dense:
-                    H_dense[ci_r : ci_r + 3, ci_r : ci_r + 3] += H_rr
+                    H_dense[col : col + 3, col : col + 3] += block
                 else:
-                    rr, cc = np.meshgrid(np.arange(ci_r, ci_r + 3), np.arange(ci_r, ci_r + 3), indexing="ij")
-                    rows_l.append(rr.ravel()); cols_l.append(cc.ravel()); vals_l.append(H_rr.ravel())
-
-            # Optional 3-DoF IMU orientation priors (authoritative sensor heading + pitch/roll lock)
-            for idx_o, kid in enumerate(kf_ids):
-                if idx_o == 0 or kid not in self.orientation_priors:
-                    continue
-                R_tgt, w_o = self.orientation_priors[kid]
-                A_k = self.poses[kid][:3, :3]
-                s_k = math.sqrt(max(float(np.sum(A_k * A_k)) / 3.0, 1e-18))
-                R_k = A_k / s_k
-                r_o = so3_log(R_tgt.T @ R_k)
-                rn_o = float(np.linalg.norm(r_o))
-                # Wider linear basin when authoritative sensor weight >= 1.0 so PGO never twists away from IMU
-                delta_o = 0.45 if w_o >= 1.0 else 0.20
-                w_eff_o = w_o * (1.0 if rn_o <= delta_o else delta_o / max(rn_o, 1e-12))
-                total_cost += 0.5 * w_eff_o * (rn_o * rn_o)
-                ci_r = 7 * idx_o + 3
-                b[ci_r : ci_r + 3] -= w_eff_o * r_o
-                if use_dense:
-                    H_dense[ci_r : ci_r + 3, ci_r : ci_r + 3] += w_eff_o * np.eye(3, dtype=np.float64)
-                else:
-                    idx3 = np.arange(ci_r, ci_r + 3)
-                    rows_l.append(idx3); cols_l.append(idx3); vals_l.append(np.full(3, w_eff_o))
-
-            # Optional 1-DoF Barometer vertical elevation priors (eliminates multi-floor height & scale drift)
-            t_anchor_0 = self.poses[kf_ids[0]][:3, 3]
-            for idx_a, kid in enumerate(kf_ids):
-                if idx_a == 0 or kid not in self.altitude_priors:
-                    continue
-                z_tgt, g_u, w_a = self.altitude_priors[kid]
-                A_k = self.poses[kid][:3, :3]
-                t_k = self.poses[kid][:3, 3]
-                r_z = float(np.dot(t_k - t_anchor_0, g_u)) - z_tgt
-                ar_z = abs(r_z)
-                w_eff_a = w_a * (1.0 if ar_z <= 0.35 else 0.35 / max(ar_z, 1e-12))
-                total_cost += 0.5 * w_eff_a * (r_z * r_z)
-                # Right-perturbation: d(t_k)/d(dv) = A_k => d(r_z)/d(dv) = g_u^T @ A_k
-                j_row = g_u @ A_k  # (3,)
-                ci_t = 7 * idx_a
-                b[ci_t : ci_t + 3] -= w_eff_a * r_z * j_row
-                H_tt = w_eff_a * np.outer(j_row, j_row)
-                if use_dense:
-                    H_dense[ci_t : ci_t + 3, ci_t : ci_t + 3] += H_tt
-                else:
-                    rr, cc = np.meshgrid(np.arange(ci_t, ci_t + 3), np.arange(ci_t, ci_t + 3), indexing="ij")
-                    rows_l.append(rr.ravel()); cols_l.append(cc.ravel()); vals_l.append(H_tt.ravel())
-
-            # Optional 3-DoF fresh high-accuracy GNSS position priors (curbs long-walk monocular scale drift)
-            for idx_p, kid in enumerate(kf_ids):
-                if idx_p == 0 or kid not in self.position_priors:
-                    continue
-                p_tgt, w_p = self.position_priors[kid]
-                A_k = self.poses[kid][:3, :3]
-                t_k = self.poses[kid][:3, 3]
-                r_p = t_k - p_tgt
-                rn_p = float(np.linalg.norm(r_p))
-                w_eff_p = w_p * (1.0 if rn_p <= 0.60 else 0.60 / max(rn_p, 1e-12))
-                total_cost += 0.5 * w_eff_p * (rn_p * rn_p)
-                ci_t = 7 * idx_p
-                b[ci_t : ci_t + 3] -= w_eff_p * (A_k.T @ r_p)
-                H_pp = w_eff_p * (A_k.T @ A_k)
-                if use_dense:
-                    H_dense[ci_t : ci_t + 3, ci_t : ci_t + 3] += H_pp
-                else:
-                    rr, cc = np.meshgrid(np.arange(ci_t, ci_t + 3), np.arange(ci_t, ci_t + 3), indexing="ij")
-                    rows_l.append(rr.ravel()); cols_l.append(cc.ravel()); vals_l.append(H_pp.ravel())
+                    idx = np.arange(col, col + 3)
+                    rows_l.append(np.repeat(idx, 3))
+                    cols_l.append(np.tile(idx, 3))
+                    vals_l.append(block.ravel())
 
             try:
                 if use_dense:
@@ -499,25 +455,9 @@ class Sim3PoseGraph:
             for ei, ej, wid, _ci, _cj, _cw, Z_inv, g_wi, g_wj, w_edge in active_edges:
                 r = self._edge_residual_fast(Z_inv, g_wi, g_wj, new_invs[ei], new_poses[ej], new_betas[wid])
                 rn = float(np.linalg.norm(r))
-                trial_cost += 0.5 * w_edge * self._huber_weight(rn) * (rn * rn)
-            for idx_g, kid in enumerate(kf_ids):
-                if idx_g == 0 or kid not in self.gravity_priors:
-                    continue
-                u_cam, g_world, w_g = self.gravity_priors[kid]
-                A_k = new_poses[kid][:3, :3]
-                s_k = math.sqrt(max(float(np.sum(A_k * A_k)) / 3.0, 1e-18))
-                rn_g = float(np.linalg.norm((A_k / s_k) @ u_cam - g_world))
-                w_eff_g = w_g * (1.0 if rn_g <= 0.12 else 0.12 / max(rn_g, 1e-12))
-                trial_cost += 0.5 * w_eff_g * (rn_g * rn_g)
-            for idx_o, kid in enumerate(kf_ids):
-                if idx_o == 0 or kid not in self.orientation_priors:
-                    continue
-                R_tgt, w_o = self.orientation_priors[kid]
-                A_k = new_poses[kid][:3, :3]
-                s_k = math.sqrt(max(float(np.sum(A_k * A_k)) / 3.0, 1e-18))
-                rn_o = float(np.linalg.norm(so3_log(R_tgt.T @ (A_k / s_k))))
-                w_eff_o = w_o * (1.0 if rn_o <= 0.20 else 0.20 / max(rn_o, 1e-12))
-                trial_cost += 0.5 * w_eff_o * (rn_o * rn_o)
+                trial_cost += self._huber(rn, w_edge, self.huber_delta)[1]
+            for _, residual, _, weight, delta in self._prior_terms(kf_ids, new_poses, origin):
+                trial_cost += self._huber(float(np.linalg.norm(residual)), weight, delta)[1]
 
             if trial_cost < total_cost:
                 for kid, pose in new_poses.items():

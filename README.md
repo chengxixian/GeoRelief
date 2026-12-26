@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.3"><img src="https://img.shields.io/badge/Release-v1.7.3-0F766E?style=flat-square&logo=github" alt="Release v1.7.3" /></a>
+  <a href="https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.4"><img src="https://img.shields.io/badge/Release-v1.7.4-0F766E?style=flat-square&logo=github" alt="Release v1.7.4" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-0D9488?style=flat-square&logo=gnu&logoColor=white" alt="License GPL-3.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Windows-x64-0284C7?style=flat-square" alt="Windows x64" /></a>
@@ -145,12 +145,12 @@
 
 ### 一键下载安装（推荐普通用户）
 
-前往 **[GitHub Releases v1.7.3](https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.3)** 直接下载官方预编译安装包：
+前往 **[GitHub Releases v1.7.4](https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.4)** 直接下载官方预编译安装包：
 
 | 平台 | 安装包直链 | 体积 | 核心特性 |
 | :--- | :--- | :---: | :--- |
-| **Android 手机端**<br />(Android 8.0+, API 26+) | [**`GeoRelief-v1.7.3-release.apk`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.3/GeoRelief-v1.7.3-release.apk) | `13.26 MB` | 正式 V2+V3 发行签名（`versionCode = 10`，证书 SHA-256 `599491f8…8eab`）；新增 **100 Hz 无磁 6 轴硬件 IMU** + **Camera2 逐帧硬件曝光时间戳** + **30 Hz 遥测与固定 30 FPS 录像**，可直接覆盖升级保留全部测区数据 |
-| **Windows 电脑端**<br />(Windows 10/11 x64) | [**`GeoRelief-Desktop-Setup-x64.exe`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.3/GeoRelief-Desktop-Setup-x64.exe) | `18.82 MB` | 开源 NSIS 3 单用户安装包，**无需管理员 UAC**；支持**直接选择已有安装目录覆盖升级**（自动退出旧程序与 `:18765` Sidecar，保留偏好、模型与虚拟环境） |
+| **Android 手机端**<br />(Android 8.0+, API 26+) | [**`GeoRelief-v1.7.3-release.apk`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.4/GeoRelief-v1.7.3-release.apk) | `13.26 MiB` | 正式 V2+V3 发行签名（`versionCode = 10`，证书 SHA-256 `599491f8…8eab`）；新增 **100 Hz 无磁 6 轴硬件 IMU** + **Camera2 逐帧硬件曝光时间戳** + **30 Hz 遥测与固定 30 FPS 录像**，可直接覆盖升级保留全部测区数据 |
+| **Windows 电脑端**<br />(Windows 10/11 x64) | [**`GeoRelief-Desktop-Setup-x64.exe`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.4/GeoRelief-Desktop-Setup-x64.exe) | `18.83 MiB` | 开源 NSIS 3 单用户安装包，**无需管理员 UAC**；支持**直接选择已有安装目录覆盖升级**（自动退出旧程序与 `:18765` Sidecar，保留偏好、模型与虚拟环境） |
 
 **三步上手工作流：**
 1. **外业采集**：打开 Android 端 GeoRelief，进入相机切换至 **「SLAM 扫描」**，围绕目标地貌匀速移动拍摄，随后在「记录」页导出 **测区 ZIP v2**（也可直接导入任意手持 MP4/MOV 视频）。
@@ -234,8 +234,9 @@ powershell -ExecutionPolicy Bypass -File desktop/installer/build_installer.ps1 -
 </details>
 
 <details>
-<summary><strong>移动端核心测绘算法与版本演进（v1.4.0 – v1.7.3）</strong></summary>
+<summary><strong>移动端核心测绘算法与版本演进（v1.4.0 – v1.7.4）</strong></summary>
 
+- **v1.7.4** 改进桌面端点云融合，实时预览和导出使用相同的多视图去重规则，修复相机位姿更新后旧点残留和长序列末段缺失。已有扫描可导入原测区 ZIP 或录像重新重建。
 - **v1.7.3**：**手机端与桌面端双端 VIO 精度协同升级**——手机端新增 `SlamImuRecorder`（**100 Hz 无磁 6 轴 `TYPE_GAME_ROTATION_VECTOR` 四元数 + 原始陀螺仪/线加速度 `imu.jsonl`**）、Camera2 `onCaptureStarted` **逐帧硬件曝光时间戳（`video_frames.jsonl`，`< 1 ms` 同源时钟同步）**、`30 Hz` 遥测 1:1 匹配固定 `30 FPS` 录像与 GNSS 更新时间戳；桌面端全面接入 `100 Hz` 原始 IMU 与真实容器 PTS（消除 VFR 漂移与 `15 Hz` 帧率错位误差），升级为 **VIO 互补融合 + `±4.5°` 有界旋转 3D 点图 ICP 精配准 + 5 ms 在线时钟细化 + 位姿图内气压计高程/室外 GNSS 尺度位置约束**，显著收敛双层墙重影与长序列尺度漂移。
 - **v1.7.2**：全面升级为**软件记录传感器姿态权威驱动（Sensor-Authoritative KV-SLAM）**——相机 3D 朝向与重力水平直接由手机端记录的 15 Hz 姿态遥测主导（全序列中位重力误差 `0.00°`、航向误差 `< 1°`），配合**固定旋转已知姿态 3D 点图平移配准（`SENSOR_LOCK`）**与**气压计/GNSS/速度先验无死锁桥接（`SENSOR_BRIDGE`）**，彻底解决旧版防爆点云拦截后永久冻结不出点云及 AI 错判转向导致爆点云的难题；同步重构桌面端 3D 视口 HUD、工作台进度条与时光回溯栏自适应布局，彻底消除窄屏/分屏下的控件相互遮挡。
 - **v1.7.1**：新增**视频方向实时预览缩略图与手动矫正**（`自动 / 顺转90° / 倒置180° / 逆转90°`），配合 IMU 滚转角自动覆盖错误 MP4 旋转标签、启动期按键晃动跳过与 IMU 错标自愈；新增**原生 Direct3D 11 核显硬件 3D 点云渲染器**（双卡优先核显 + 保留 Windows 核显合成偏好，无核显台式机自动无缝回退独显/Canvas）；新增**单轴锁定（`锁X / 锁Y / 锁Z` 及导航球单轴拖动）**精确旋转与严格防爆点云门控。
@@ -301,7 +302,7 @@ GeoRelief/
 │       ├── service/                        # SurveyForegroundService (息屏持续测绘前台服务)
 │       └── ui/                             # screens/ (Survey, Topo2D, Terrain3D, Records, SurveyCamera), components/, theme/ (4 套 M3E 配色)
 ├── desktop/
-│   ├── app/                                # Flutter Windows x64 M3E 工作站 (1.7.3+1)
+│   ├── app/                                # Flutter Windows x64 M3E 工作站 (1.7.4+1)
 │   │   ├── pubspec.yaml
 │   │   └── lib/                            # main.dart, models/, screens/ (workspace, models_export, setup_wizard, settings), services/, state/, theme/, widgets/ (3D 视口, 2D DEM)
 │   ├── engine/                             # Python KV-SLAM + GeoRelief 地理配准引擎
@@ -342,7 +343,7 @@ GeoRelief/
 @software{georelief_suite,
   title   = {GeoRelief: Open-Source Mobile Multi-Sensor Terrain Surveying and Real-Time KV-SLAM 3D Reconstruction Suite},
   author  = {GeoRelief Contributors},
-  version = {1.7.3},
+  version = {1.7.4},
   year    = {2026},
   license = {GPL-3.0},
   url     = {https://github.com/chengxixian/GeoRelief}

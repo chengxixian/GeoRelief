@@ -7,6 +7,7 @@ integrated with GeoRelief GNSS/Baro georeferencing and 8 GB VRAM CPU offloading.
 from __future__ import annotations
 
 import base64
+import copy
 from collections import deque
 import math
 import queue
@@ -42,7 +43,11 @@ from .georef import (
 )
 from .loop_closure import LoopClosureDetector
 from .pose_graph import Sim3FactorEdge, Sim3PoseGraph
-from .postprocess import DemGridResult, build_dem_from_pointcloud, clean_point_cloud, clean_point_cloud_gpu
+from .multiview import MultiViewFilter
+from .postprocess import (
+    DemGridResult, build_dem_from_pointcloud, clean_point_cloud, clean_point_cloud_gpu,
+    sample_cloud_uniformly,
+)
 from .selector import (
     evaluate_geometric_support,
     evaluate_geometric_support_batch,
@@ -88,7 +93,7 @@ class PipelineProgress:
     keyframe_pose_mat: Optional[List[float]] = None
     point_batch_xyz: Optional[List[float]] = None # flattened [x,y,z,...] for incremental 3D view
     point_batch_rgb: Optional[List[int]] = None   # flattened [r,g,b,...]
-    replace_cloud: bool = False                   # True after global PGO or rollback so UI refreshes cleanly
+    replace_cloud: bool = False                   # Atomic preview refresh after pose or depth updates
     all_keyframes: Optional[List[List[float]]] = None
     all_keyframe_mats: Optional[List[List[float]]] = None
     all_trajectory: Optional[List[List[float]]] = None
@@ -359,8 +364,8 @@ def _encode_preview_jpeg(rgb_u8: np.ndarray, max_width: int = 440) -> Optional[s
 class _CpuPointmapFusionWorker:
     """Dedicated CPU background worker for Eq. (7) ray-consistent historical pointmap fusion.
 
-    Runs 100% asynchronously on CPU cores while the discrete GPU immediately proceeds to
-    the next tracking frame (zero GPU stalls, zero CUDA multithreading hazards).
+    Overlaps CPU fusion with the next network inference. Geometric matching
+    consumes the complete update after drain().
     """
 
     def __init__(self, fusion_depth_rel: float, fusion_ray_deg: float) -> None:
@@ -379,8 +384,12 @@ class _CpuPointmapFusionWorker:
     ) -> None:
         self._q.put((kf, new_pts_cpu, new_conf_cpu, float(scale_ratio)))
 
-    def close(self) -> None:
+    def drain(self) -> None:
+        """Wait for a complete set of support maps before matching."""
         self._q.join()
+
+    def close(self) -> None:
+        self.drain()
         self._q.put(None)
         self._th.join(timeout=2.0)
 
@@ -528,8 +537,12 @@ class _AsyncProgressDispatcher:
                 if cloud_task is not None:
                     kind, payload = cloud_task
                     if kind == "kf_sample":
-                        kf, pose_w = payload  # type: ignore[misc]
-                        px, pr = KVSlamPipeline._sample_keyframe_preview_points(kf, pose_w, self._tau_conf)
+                        ids, kf_map, wp_map = payload  # type: ignore[misc]
+                        kid = ids[-1]
+                        visibility = MultiViewFilter(ids, kf_map, wp_map, self._tau_conf)
+                        px, pr = KVSlamPipeline._sample_keyframe_preview_points(
+                            kf_map[kid], wp_map[kid], self._tau_conf, visibility=visibility,
+                        )
                         prog.point_batch_xyz = px
                         prog.point_batch_rgb = pr
                     elif kind == "full_snap":
@@ -578,6 +591,24 @@ def _estimate_intrinsics_from_pointmap(pts_hw3: np.ndarray, conf_hw: np.ndarray,
     cx = float(u.mean() - fx * rx.mean())
     cy = float(v.mean() - fy * ry.mean())
     return fx, fy, cx, cy
+
+
+def _validated_intrinsics(pts: torch.Tensor, conf: torch.Tensor, tau_conf: float) -> Optional[np.ndarray]:
+    """For backbones without K, enable reprojection only for a verifiable pinhole fit."""
+    points, weights = pts.numpy(), conf.numpy()
+    fx, fy, cx, cy = _estimate_intrinsics_from_pointmap(points, weights, tau_conf)
+    h, w = weights.shape
+    step = max(1, int(math.sqrt(h * w / 800)))
+    v, u = np.mgrid[0:h:step, 0:w:step]
+    p = points[::step, ::step]
+    ok = np.isfinite(p).all(axis=-1) & (p[..., 2] > 0.08) & (weights[::step, ::step] >= tau_conf)
+    if int(ok.sum()) < 24:
+        return None
+    x, y, z = p[ok].T
+    error = np.hypot(fx * x / z + cx - u[ok] - 0.5, fy * y / z + cy - v[ok] - 0.5)
+    if np.percentile(error, 90) > 1.0:
+        return None
+    return np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=np.float32)
 
 
 def _align_translation_known_rotation(
@@ -660,8 +691,9 @@ def _align_translation_known_rotation(
             zp = P_proj[:, 2]
             in_front = zp > 0.08
             inv_z = np.where(in_front, 1.0 / np.maximum(zp, 1e-4), 0.0)
-            u = np.rint(fx * P_proj[:, 0] * inv_z + cx).astype(np.int32)
-            v = np.rint(fy * P_proj[:, 1] * inv_z + cy).astype(np.int32)
+            # Pointmaps use pixel centers (i + 0.5, j + 0.5).
+            u = np.floor(fx * P_proj[:, 0] * inv_z + cx).astype(np.int32)
+            v = np.floor(fy * P_proj[:, 1] * inv_z + cy).astype(np.int32)
             in_img = in_front & (u >= 0) & (u < W) & (v >= 0) & (v < H)
             if int(in_img.sum()) < 24:
                 break
@@ -736,8 +768,9 @@ def _align_translation_known_rotation(
             zp = P_proj[:, 2]
             in_front = zp > 0.08
             inv_z = np.where(in_front, 1.0 / np.maximum(zp, 1e-4), 0.0)
-            u = np.rint(fx * P_proj[:, 0] * inv_z + cx).astype(np.int32)
-            v = np.rint(fy * P_proj[:, 1] * inv_z + cy).astype(np.int32)
+            # Pointmaps use pixel centers (i + 0.5, j + 0.5).
+            u = np.floor(fx * P_proj[:, 0] * inv_z + cx).astype(np.int32)
+            v = np.floor(fy * P_proj[:, 1] * inv_z + cy).astype(np.int32)
             in_img = in_front & (u >= 0) & (u < W) & (v >= 0) & (v < H)
             if int(in_img.sum()) < 48:
                 break
@@ -860,7 +893,25 @@ class KVSlamPipeline:
             return np.eye(4, dtype=np.float64), 0.0
         if len(active_ids) == 1:
             kid = active_ids[0]
-            return world_poses[kid] @ sim3_inv(local_poses[kid]), 0.0
+            # A new pair inference may have a different depth unit even at the same camera.
+            # Scale about the shared camera center, never the world origin.
+            kf = keyframes[kid]
+            with kf.lock:
+                ref_z = kf.pointmap[..., 2].numpy()
+                conf = kf.confidence.numpy()
+            local_z = local_pointmaps[kid][..., 2].detach().float().cpu().numpy()
+            valid = (np.isfinite(ref_z) & np.isfinite(local_z) & (ref_z > 0.05)
+                     & (local_z > 0.05) & (conf >= self.cfg.tau_conf))
+            anchor = world_poses[kid].copy()
+            if np.count_nonzero(valid) < 32:
+                return anchor @ sim3_inv(local_poses[kid]), float("inf")
+            ratios = ref_z[valid] / local_z[valid]
+            ratio = float(np.median(ratios))
+            if not 0.35 <= ratio <= 3.0:
+                return anchor @ sim3_inv(local_poses[kid]), float("inf")
+            anchor[:3, :3] *= ratio
+            error = float(np.median(np.abs(ratios / ratio - 1.0)))
+            return anchor @ sim3_inv(local_poses[kid]), error
 
         src_3d: List[np.ndarray] = []
         dst_3d: List[np.ndarray] = []
@@ -1155,7 +1206,7 @@ class KVSlamPipeline:
         z = pts_hw3[..., 2]
         # Allow slightly softer confidence (0.5 * tau_conf) on smooth textureless planes (white ceilings/floors)
         soft_conf = max(0.03, 0.5 * tau_conf)
-        valid = np.isfinite(pts_hw3).all(axis=-1) & (z > 0.05) & (z < 60.0) & (conf_hw >= soft_conf)
+        valid = np.isfinite(pts_hw3).all(axis=-1) & (z > 0.05) & (z < 60.0) & np.isfinite(conf_hw) & (conf_hw >= soft_conf)
         if not np.any(valid):
             return valid
         med_z = float(np.median(z[valid]))
@@ -1200,98 +1251,6 @@ class KVSlamPipeline:
         return valid
 
     @staticmethod
-    def _filter_multiview_ghosts(
-        kid: int,
-        pts_w: np.ndarray,
-        conf_v: np.ndarray,
-        all_kf_ids: List[int],
-        keyframes: Dict[int, KeyframeRecord],
-        world_poses: Dict[int, np.ndarray],
-        world_poses_inv: Dict[int, np.ndarray],
-        kf_centers: Dict[int, np.ndarray],
-        tau_conf: float,
-    ) -> np.ndarray:
-        """Occlusion-safe multi-view free-space & double-wall ghost pruning against nearest neighbor KFs."""
-        n_pts = len(pts_w)
-        if n_pts == 0 or len(all_kf_ids) < 2:
-            return np.ones(n_pts, dtype=bool)
-
-        # Pick up to 4 nearest neighbor keyframes with valid intrinsics
-        c_k = kf_centers[kid]
-        dists = []
-        for jid in all_kf_ids:
-            if jid == kid or keyframes[jid].intrinsic is None:
-                continue
-            dists.append((float(np.linalg.norm(kf_centers[jid] - c_k)), jid))
-        if not dists:
-            return np.ones(n_pts, dtype=bool)
-        dists.sort(key=lambda x: x[0])
-        neighbors = [jid for _, jid in dists[:4]]
-
-        keep = np.ones(n_pts, dtype=bool)
-        obs_k = int(keyframes[kid].obs_count.max().item()) if keyframes[kid].obs_count.numel() > 0 else 1
-
-        for jid in neighbors:
-            if not np.any(keep):
-                break
-            kf_j = keyframes[jid]
-            K_j = kf_j.intrinsic
-            if K_j is None:
-                continue
-            H_j, W_j = kf_j.pointmap.shape[0], kf_j.pointmap.shape[1]
-            z_map_j = kf_j.pointmap[..., 2].numpy()
-            c_map_j = kf_j.confidence.numpy()
-            obs_j = int(kf_j.obs_count.max().item()) if kf_j.obs_count.numel() > 0 else 1
-
-            idx_alive = np.flatnonzero(keep)
-            pw = pts_w[idx_alive]
-            T_inv = world_poses_inv[jid]
-            # Transform world points into neighbor j's camera frame (handles Sim(3) scale automatically)
-            pj = (T_inv[:3, :3] @ pw.T).T + T_inv[:3, 3]
-            z_proj = pj[:, 2]
-            in_front = z_proj > 0.05
-            if not np.any(in_front):
-                continue
-
-            fx, fy = float(K_j[0, 0]), float(K_j[1, 1])
-            cx, cy = float(K_j[0, 2]), float(K_j[1, 2])
-            inv_z = np.where(in_front, 1.0 / np.maximum(z_proj, 1e-4), 0.0)
-            u = np.rint(fx * pj[:, 0] * inv_z + cx).astype(np.int32)
-            v = np.rint(fy * pj[:, 1] * inv_z + cy).astype(np.int32)
-
-            in_img = in_front & (u >= 0) & (u < W_j) & (v >= 0) & (v < H_j)
-            if not np.any(in_img):
-                continue
-
-            sub_i = np.flatnonzero(in_img)
-            z_obs = z_map_j[v[sub_i], u[sub_i]]
-            c_obs = c_map_j[v[sub_i], u[sub_i]]
-            valid_j = np.isfinite(z_obs) & (z_obs > 0.05) & (c_obs >= tau_conf)
-            if not np.any(valid_j):
-                continue
-
-            sub_i = sub_i[valid_j]
-            zp = z_proj[sub_i]
-            zo = z_obs[valid_j]
-            co = c_obs[valid_j]
-            ck = conf_v[idx_alive[sub_i]]
-
-            # 1. Occlusion-safe free-space violation: point floats >12% in front of a clearly-seen surface
-            # (strictly antisymmetric with double_wall_ghost so two views can NEVER mutually erase a patch!)
-            freespace_ghost = (zp < 0.88 * zo) & (co >= ck * 0.95)
-
-            # 2. Double-wall micro-ghost (2%..12% depth split): strictly keep the higher-confidence / newer view
-            rel_diff = np.abs(zp - zo) / np.maximum(zo, 1e-4)
-            j_wins = (co > ck + 0.015) | ((np.abs(co - ck) <= 0.015) & ((obs_j > obs_k) | ((obs_j == obs_k) & (jid > kid))))
-            double_wall_ghost = (rel_diff > 0.02) & (rel_diff <= 0.12) & (~freespace_ghost) & j_wins
-
-            drop_local = freespace_ghost | double_wall_ghost
-            if np.any(drop_local):
-                keep[idx_alive[sub_i[drop_local]]] = False
-
-        return keep
-
-    @staticmethod
     @torch.no_grad()
     def _clean_pointmap_mask_torch(
         pts_hw3: torch.Tensor,
@@ -1301,7 +1260,7 @@ class KVSlamPipeline:
         """GPU-vectorized mirror of `_clean_pointmap_mask` (preserves grazing floors/ceilings)."""
         z = pts_hw3[..., 2]
         soft_conf = max(0.03, 0.5 * tau_conf)
-        valid = torch.isfinite(pts_hw3).all(dim=-1) & (z > 0.05) & (z < 60.0) & (conf_hw >= soft_conf)
+        valid = torch.isfinite(pts_hw3).all(dim=-1) & (z > 0.05) & (z < 60.0) & torch.isfinite(conf_hw) & (conf_hw >= soft_conf)
         if not bool(valid.any().item()):
             return valid
         med_z = torch.median(z[valid])
@@ -1342,85 +1301,6 @@ class KVSlamPipeline:
             valid = valid & (~edge)
         return valid
 
-    @staticmethod
-    @torch.no_grad()
-    def _filter_multiview_ghosts_torch(
-        kid: int,
-        pts_w_dev64: torch.Tensor,
-        conf_v_dev: torch.Tensor,
-        all_kf_ids: List[int],
-        keyframes: Dict[int, KeyframeRecord],
-        world_poses_inv_dev64: Dict[int, torch.Tensor],
-        kf_centers: Dict[int, np.ndarray],
-        gpu_z_maps: Dict[int, torch.Tensor],
-        gpu_c_maps: Dict[int, torch.Tensor],
-        obs_max_map: Dict[int, int],
-        tau_conf: float,
-    ) -> torch.Tensor:
-        """GPU-vectorized multi-view free-space & double-wall ghost pruning (~25-40x faster than CPU NumPy)."""
-        n_pts = pts_w_dev64.shape[0]
-        device = pts_w_dev64.device
-        if n_pts == 0 or len(all_kf_ids) < 2:
-            return torch.ones(n_pts, dtype=torch.bool, device=device)
-
-        c_k = kf_centers[kid]
-        dists = []
-        for jid in all_kf_ids:
-            if jid == kid or keyframes[jid].intrinsic is None:
-                continue
-            dists.append((float(np.linalg.norm(kf_centers[jid] - c_k)), jid))
-        if not dists:
-            return torch.ones(n_pts, dtype=torch.bool, device=device)
-        dists.sort(key=lambda x: x[0])
-        neighbors = [jid for _, jid in dists[:4]]
-
-        keep = torch.ones(n_pts, dtype=torch.bool, device=device)
-        obs_k = obs_max_map.get(kid, 1)
-
-        for jid in neighbors:
-            kf_j = keyframes[jid]
-            K_j = kf_j.intrinsic
-            if K_j is None:
-                continue
-            z_map_j = gpu_z_maps.get(jid)
-            c_map_j = gpu_c_maps.get(jid)
-            if z_map_j is None or c_map_j is None:
-                z_map_j = kf_j.pointmap[..., 2].to(device=device, dtype=torch.float32, non_blocking=True)
-                c_map_j = kf_j.confidence.to(device=device, dtype=torch.float32, non_blocking=True)
-            H_j, W_j = z_map_j.shape[0], z_map_j.shape[1]
-            obs_j = obs_max_map.get(jid, 1)
-
-            T_inv = world_poses_inv_dev64[jid]
-            # Float64 world->cam transform preserves millimeter precision even on large ENU offsets
-            pj = (pts_w_dev64 @ T_inv[:3, :3].T + T_inv[:3, 3]).float()
-            z_proj = pj[:, 2]
-            in_front = keep & (z_proj > 0.05)
-
-            fx, fy = float(K_j[0, 0]), float(K_j[1, 1])
-            cx, cy = float(K_j[0, 2]), float(K_j[1, 2])
-            inv_z = torch.where(in_front, 1.0 / z_proj.clamp(min=1e-4), torch.zeros_like(z_proj))
-            u = torch.round(fx * pj[:, 0] * inv_z + cx).long()
-            v = torch.round(fy * pj[:, 1] * inv_z + cy).long()
-
-            in_img = in_front & (u >= 0) & (u < W_j) & (v >= 0) & (v < H_j)
-            u_c = u.clamp(0, W_j - 1)
-            v_c = v.clamp(0, H_j - 1)
-            z_obs = z_map_j[v_c, u_c]
-            c_obs = c_map_j[v_c, u_c]
-            valid_j = in_img & torch.isfinite(z_obs) & (z_obs > 0.05) & (c_obs >= tau_conf)
-
-            freespace_ghost = valid_j & (z_proj < 0.88 * z_obs) & (c_obs >= conf_v_dev * 0.95)
-            rel_diff = (z_proj - z_obs).abs() / z_obs.clamp(min=1e-4)
-            tie_j = (obs_j > obs_k) or ((obs_j == obs_k) and (jid > kid))
-            if tie_j:
-                j_wins = (c_obs > conf_v_dev + 0.015) | ((c_obs - conf_v_dev).abs() <= 0.015)
-            else:
-                j_wins = c_obs > conf_v_dev + 0.015
-            double_wall_ghost = valid_j & (rel_diff > 0.02) & (rel_diff <= 0.12) & (~freespace_ghost) & j_wins
-            keep = keep & (~(freespace_ghost | double_wall_ghost))
-
-        return keep
-
     @classmethod
     def _sample_keyframe_preview_points(
         cls,
@@ -1428,11 +1308,13 @@ class KVSlamPipeline:
         pose_world: np.ndarray,
         tau_conf: float,
         max_pts: int = 2000,
+        visibility: Optional[MultiViewFilter] = None,
     ) -> Tuple[List[float], List[int]]:
         """Sample clean resolution-independent preview points (~2k/KF) without flying depth edges."""
         with kf.lock:
             pm = kf.pointmap
             cf = kf.confidence
+            obs = kf.obs_count
         H, W = pm.shape[0], pm.shape[1]
         stride = max(2, int(round(math.sqrt(max(float(H * W), 1.0) / float(max_pts * 1.6)))))
         pts_hw = pm[::stride, ::stride].numpy()
@@ -1443,11 +1325,11 @@ class KVSlamPipeline:
             return [], []
         pts_m = pts_hw[mask]
         rgb_m = rgb_hw[mask]
-        if len(pts_m) > max_pts:
-            step = max(1, len(pts_m) // max_pts)
-            pts_m = pts_m[::step][:max_pts]
-            rgb_m = rgb_m[::step][:max_pts]
         pts_w = (pose_world[:3, :3] @ pts_m.T).T + pose_world[:3, 3]
+        if visibility is not None:
+            keep = visibility.keep(kf.kf_id, pts_w, conf_hw[mask], obs[::stride, ::stride].numpy()[mask])
+            pts_w, rgb_m = pts_w[keep], rgb_m[keep]
+        pts_w, rgb_m = sample_cloud_uniformly(pts_w, rgb_m, max_pts)
         return np.round(pts_w, 3).astype(np.float32).reshape(-1).tolist(), rgb_m.reshape(-1).tolist()
 
     @classmethod
@@ -1460,43 +1342,20 @@ class KVSlamPipeline:
         max_total_pts: int = 36_000,
     ) -> Tuple[List[float], List[int]]:
         """Rebuild clean live preview point cloud in O(1) time (capped at <=80 strided KFs)."""
-        if not all_kf_ids:
+        if not all_kf_ids or max_total_pts <= 0:
             return [], []
-        kf_step = max(1, len(all_kf_ids) // 80)
-        sampled_kfs = all_kf_ids[::kf_step]
-        if sampled_kfs[-1] != all_kf_ids[-1]:
-            sampled_kfs = list(sampled_kfs) + [all_kf_ids[-1]]
-        per_kf = max(140, max_total_pts // len(sampled_kfs))
-        xyz_parts: List[np.ndarray] = []
-        rgb_parts: List[np.ndarray] = []
-        for kid in sampled_kfs:
-            kf = keyframes[kid]
-            T_w = world_poses[kid]
-            with kf.lock:
-                pm = kf.pointmap
-                cf = kf.confidence
-            H, W = pm.shape[0], pm.shape[1]
-            stride = max(2, int(round(math.sqrt(max(float(H * W), 1.0) / float(per_kf * 1.6)))))
-            pts_hw = pm[::stride, ::stride].numpy()
-            conf_hw = cf[::stride, ::stride].numpy()
-            rgb_hw = (kf.image_rgb_01[:, ::stride, ::stride].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
-            mask = cls._clean_pointmap_mask(pts_hw, conf_hw, tau_conf)
-            if not np.any(mask):
-                continue
-            pts_m = pts_hw[mask]
-            rgb_m = rgb_hw[mask]
-            if len(pts_m) > per_kf:
-                step = max(1, len(pts_m) // per_kf)
-                pts_m = pts_m[::step][:per_kf]
-                rgb_m = rgb_m[::step][:per_kf]
-            pts_w = (T_w[:3, :3] @ pts_m.T).T + T_w[:3, 3]
-            xyz_parts.append(pts_w.astype(np.float32))
-            rgb_parts.append(rgb_m)
-        if not xyz_parts:
-            return [], []
-        all_x = np.concatenate(xyz_parts, axis=0)
-        all_r = np.concatenate(rgb_parts, axis=0)
-        return np.round(all_x, 3).reshape(-1).tolist(), all_r.reshape(-1).tolist()
+        count = min(80, max_total_pts, len(all_kf_ids))
+        indices = np.linspace(0, len(all_kf_ids) - 1, count, dtype=int) if count > 1 else [-1]
+        sampled = [all_kf_ids[i] for i in indices]
+        visibility = MultiViewFilter(sampled, keyframes, world_poses, tau_conf)
+        xyz, rgb = [], []
+        for kid in sampled:
+            x, c = cls._sample_keyframe_preview_points(
+                keyframes[kid], world_poses[kid], tau_conf, max_total_pts // count, visibility,
+            )
+            xyz.extend(x)
+            rgb.extend(c)
+        return xyz, rgb
 
     def run(
         self,
@@ -1517,7 +1376,7 @@ class KVSlamPipeline:
             progress_dispatcher.emit(prog, rgb_u8=rgb_u8, cloud_task=cloud_task)
 
         def _sync_pending_match_caches() -> bool:
-            """Non-blocking GPU upload of any refined strided match caches produced by CPU fusion thread."""
+            """Upload refined strided match caches after the fusion batch completes."""
             updated = False
             for kid in active_ids:
                 kf = keyframes[kid]
@@ -1725,6 +1584,8 @@ class KVSlamPipeline:
             p_cpu = pts_cpu if pts_cpu is not None else pts_t.detach().float().cpu()
             c_cpu = conf_cpu if conf_cpu is not None else conf_t.detach().float().cpu()
             i_np = intr_np if intr_np is not None else (intr_t.detach().float().cpu().numpy() if intr_t is not None else None)
+            if i_np is None:
+                i_np = _validated_intrinsics(p_cpu, c_cpu, self.cfg.tau_conf)
             kf = KeyframeRecord(
                 kf_id=kf_id,
                 frame_idx=f_idx,
@@ -1745,6 +1606,19 @@ class KVSlamPipeline:
             all_match_confs[kf_id] = match_conf_dev
             loop_detector.register_keyframe(kf_id, desc)
             return kf
+
+        def _preview_context(ids: List[int]):
+            # The producer can rewind or reinitialize before dispatch. Freeze
+            # the selected records and poses, sharing the immutable tensor data.
+            if len(ids) > 80:
+                ids = [ids[i] for i in np.linspace(0, len(ids) - 1, 80, dtype=int)]
+            records = {}
+            for k in ids:
+                with keyframes[k].lock:
+                    record = copy.copy(keyframes[k])
+                    record.match_pts_dev = record.match_conf_dev = record.pending_match_cpu = None
+                    records[k] = record
+            return list(ids), records, {k: world_poses[k].copy() for k in ids}
 
         def _alloc_kf_id() -> int:
             nonlocal next_kf_id
@@ -2381,7 +2255,7 @@ class KVSlamPipeline:
                 return
 
             # Wait for any background CPU pointmap fusion tasks before purging keyframes
-            fusion_worker._q.join()
+            fusion_worker.drain()
 
             if target_kf_id in all_kf_ids:
                 pos = all_kf_ids.index(target_kf_id)
@@ -2420,7 +2294,9 @@ class KVSlamPipeline:
                 active_ids = [k0]
                 active_local_poses = {k0: p0_loc}
                 active_local_pts = {k0: rb_res.pointmaps[0].detach().float().cpu()}
-                T_world_local = world_poses[k0] @ sim3_inv(p0_loc)
+                T_world_local, _ = self._estimate_local_to_world(
+                    active_ids, active_local_poses, active_local_pts, world_poses, keyframes,
+                )
             else:
                 rb_imgs = torch.stack([keyframes[k].image_rgb_01 for k in win_ids], dim=0)
                 rb_res = self.backbone.build_cache(rb_imgs)
@@ -2482,7 +2358,7 @@ class KVSlamPipeline:
                     checkpoints=ckpts,
                 ),
                 rgb_u8=kf_rgb_u8,
-                cloud_task=("full_snap", (list(all_kf_ids), dict(keyframes), {k: world_poses[k].copy() for k in all_kf_ids})),
+                cloud_task=("full_snap", _preview_context(all_kf_ids)),
             )
 
         pending_frames: "deque[Tuple[int, float, np.ndarray]]" = deque()
@@ -2590,7 +2466,7 @@ class KVSlamPipeline:
                 active_ids = [kf0_id]
                 active_local_poses = {kf0_id: pose0_loc}
                 active_local_pts = {kf0_id: pts0_cpu}
-                kf0 = _add_kf_record(
+                _add_kf_record(
                     kf0_id, f_idx, t_ms, img_cpu, res0.pointmaps[0], res0.confidences[0],
                     None, res0.descriptors[0],
                     pts_cpu=pts0_cpu, conf_cpu=conf0_cpu, intr_np=intr0_np,
@@ -2614,7 +2490,7 @@ class KVSlamPipeline:
                     latest_pose_mat=_pose_to_mat12(world_poses[kf0_id]),
                     keyframe_pose_mat=_pose_to_mat12(world_poses[kf0_id]),
                     checkpoints=_update_checkpoints_snapshot(),
-                ), rgb_u8=rgb_u8, cloud_task=("kf_sample", (kf0, world_poses[kf0_id].copy())))
+                ), rgb_u8=rgb_u8, cloud_task=("kf_sample", _preview_context([kf0_id])))
                 continue
 
             # Choose adaptive speculative batch size B in {1, 2, 4} to saturate GPU Tensor Cores
@@ -2645,18 +2521,20 @@ class KVSlamPipeline:
             if not frame_batch:
                 break
 
-            # Upload any refined strided match caches finished on the CPU async fusion thread (<0.05ms)
-            if _sync_pending_match_caches():
-                active_gpu_dirty = True
-            _ensure_active_gpu_cache()
-
             # --- Sec. 3.2 Local KV Tracking (Adaptive Speculative Batch B in {1, 2, 4}) ---
             assert kv_cache is not None
-            assert active_ref_poses_gpu64 is not None and active_ref_pts_stack is not None
-            assert active_ref_conf_stack is not None and T_wl_gpu64 is not None
             imgs_cpu_list = [_frame_to_tensor(item[2]) for item in frame_batch]
             imgs_batch_tensor = torch.stack(imgs_cpu_list, dim=0)
             q_batch = self.backbone.query_cache_batch(imgs_batch_tensor, kv_cache)
+
+            # Run inference concurrently with CPU fusion. Before geometric matching
+            # publish a complete update, never a timing-dependent subset of views.
+            fusion_worker.drain()
+            if _sync_pending_match_caches():
+                active_gpu_dirty = True
+            _ensure_active_gpu_cache()
+            assert active_ref_poses_gpu64 is not None and active_ref_pts_stack is not None
+            assert active_ref_conf_stack is not None and T_wl_gpu64 is not None
 
             # Evaluate geometric support for ALL B frames back-to-back on GPU -> 1 single WDDM sync!
             poses_loc_gpu = torch.stack([q.pose_c2w for q in q_batch], dim=0)
@@ -2797,9 +2675,11 @@ class KVSlamPipeline:
                                 kf_a.pointmap = pts_a
                                 kf_a.confidence = conf_a
                                 kf_a.weight_sum = conf_a.clone()
-                                kf_a.obs_count = torch.full_like(conf_a, len(new_active), dtype=torch.int16)
-                                if m_intr_np is not None:
-                                    kf_a.intrinsic = m_intr_np[idx_a]
+                                kf_a.obs_count = torch.ones_like(conf_a, dtype=torch.int16)
+                                kf_a.intrinsic = (
+                                    m_intr_np[idx_a] if m_intr_np is not None
+                                    else _validated_intrinsics(pts_a, conf_a, self.cfg.tau_conf)
+                                )
                                 H_a, W_a = pts_a.shape[0], pts_a.shape[1]
                                 ms_a = compute_match_stride(H_a, W_a)
                                 kf_a.match_pts_dev = m_res.pointmaps[idx_a, ::ms_a, ::ms_a].detach().float().to(device=self.device, non_blocking=True)
@@ -2813,7 +2693,7 @@ class KVSlamPipeline:
                             active_local_pts[new_kid] = m_pts_cpu[last_i]
                             cur_pose_world = T_world_local @ p_new_loc
                             world_poses[new_kid] = cur_pose_world.copy()
-                            kf_new = _add_kf_record(
+                            _add_kf_record(
                                 new_kid, f_idx, t_ms, img_cpu, m_res.pointmaps[last_i], m_res.confidences[last_i],
                                 None, m_res.descriptors[last_i],
                                 pts_cpu=m_pts_cpu[last_i], conf_cpu=m_conf_cpu[last_i],
@@ -2823,11 +2703,7 @@ class KVSlamPipeline:
                             active_gpu_dirty = True
                             cache_changed = True
                             status = "INIT"
-                            cloud_task = ("full_snap", (list(all_kf_ids), keyframes, {k: world_poses[k].copy() for k in all_kf_ids}))
                             replace_cloud = True
-                            all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
-                            all_kf_mats_snap = [_pose_to_mat12(world_poses[k]) for k in all_kf_ids]
-                            all_traj_snap = list(all_kfs_snap)
 
                             if len(active_ids) >= self.cfg.init_keyframes:
                                 wid = pose_graph.allocate_inference_id()
@@ -2893,10 +2769,6 @@ class KVSlamPipeline:
                                 cur_pose_world = last_valid_pose.copy()
                                 cache_changed = True
                                 replace_cloud = True
-                                cloud_task = ("full_snap", (list(all_kf_ids), keyframes, {k: world_poses[k].copy() for k in all_kf_ids}))
-                                all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
-                                all_kf_mats_snap = [_pose_to_mat12(world_poses[k]) for k in all_kf_ids]
-                                all_traj_snap = list(all_kfs_snap)
 
                         # Pure-visual recovery branch (NEVER used to freeze Sensor-Authoritative mode!)
                         tried_reloc_branch = False
@@ -2920,7 +2792,7 @@ class KVSlamPipeline:
                                     min_score=0.20,
                                 )
                                 if reloc_res is not None:
-                                    kf_reloc, reloc_pose_w = reloc_res
+                                    _, reloc_pose_w = reloc_res
                                     cur_pose_world = reloc_pose_w
                                     cache_changed = True
                                     consec_blur_skips = 0
@@ -2928,22 +2800,19 @@ class KVSlamPipeline:
                                     status_note = f"重定位成功(#{reloc_count})，已接回健康地图"
                                     new_kf_pose_list = cur_pose_world[:3, 3].tolist()
                                     new_kf_mat12 = _pose_to_mat12(cur_pose_world)
-                                    cloud_task = ("kf_sample", (kf_reloc, cur_pose_world.copy()))
                                 else:
                                     consec_rejected += 1
                                     status = "LOST"
                                     cur_pose_world = last_valid_pose.copy()
                                     if not status_note:
-                                        status_note = f"等待重定位({consec_rejected}) · 即将自动桥接恢复"
+                                        status_note = f"等待重定位({consec_rejected}) · 寻找重叠视图"
                             elif consec_rejected >= 10 and (not is_blurred):
-                                # Anti-lockout pure-visual bridge: after 10 lost frames, cleanly bridge from
-                                # last healthy KF via 2-view infer_pair (or upright fresh anchor after blackout)
-                                # so pure-visual videos NEVER stop outputting point clouds forever!
+                                # Only bridge a visual gap with verified overlap and a shared depth scale.
+                                # A fresh single-frame map has no known pose in the existing world.
                                 tried_reloc_branch = True
                                 ref_kid_pv = all_kf_ids[-1]
                                 ref_kf_pv = keyframes[ref_kid_pv]
                                 ref_pose_pv = world_poses[ref_kid_pv]
-                                s_rpv, R_rpv, pos_rpv = sim3_to_sRt(ref_pose_pv)
                                 pair_pv = self.backbone.infer_pair(ref_kf_pv.image_rgb_01.unsqueeze(0), img_batch)
                                 T_a_pv = pair_pv.poses_c2w[0].detach().float().cpu().numpy().astype(np.float64)
                                 T_b_pv = pair_pv.poses_c2w[1].detach().float().cpu().numpy().astype(np.float64)
@@ -2956,46 +2825,29 @@ class KVSlamPipeline:
                                     dist_rel_thresh=self.cfg.match_dist_rel_thresh,
                                     n_iters=self.cfg.match_gn_iters,
                                 )
-                                s_zpv, R_zpv, t_zpv = sim3_to_sRt(Z_pv)
+                                s_zpv, _, _ = sim3_to_sRt(Z_pv)
                                 pv_pts_cpu = pair_pv.pointmaps.detach().float().cpu()
                                 pv_conf_cpu = pair_pv.confidences.detach().float().cpu()
                                 pv_intr_np = pair_pv.intrinsics.detach().float().cpu().numpy() if pair_pv.intrinsics is not None else None
-                                pv_ok = (min(p_pv, q_pv) >= 0.12) and (0.65 <= s_zpv <= 1.55)
-                                if pv_ok or consec_rejected >= 18:
-                                    if pv_ok:
-                                        bridge_pose_w = ref_pose_pv @ Z_pv
-                                        kv_cache = pair_pv.kv_cache
-                                        new_kid_pv = _alloc_kf_id()
-                                        world_poses[new_kid_pv] = bridge_pose_w.copy()
-                                        kf_pv = _add_kf_record(
-                                            new_kid_pv, f_idx, t_ms, img_cpu, pair_pv.pointmaps[1], pair_pv.confidences[1],
-                                            None, pair_pv.descriptors[1],
-                                            pts_cpu=pv_pts_cpu[1], conf_cpu=pv_conf_cpu[1],
-                                            intr_np=pv_intr_np[1] if pv_intr_np is not None else None,
-                                        )
-                                        active_ids = [ref_kid_pv, new_kid_pv]
-                                        active_local_poses = {ref_kid_pv: T_a_pv, new_kid_pv: T_b_pv}
-                                        active_local_pts = {ref_kid_pv: pv_pts_cpu[0], new_kid_pv: pv_pts_cpu[1]}
-                                        T_world_local = bridge_pose_w @ sim3_inv(T_b_pv)
-                                    else:
-                                        del pair_pv
-                                        c1_pv = self.backbone.build_cache(torch.cat([img_batch, img_batch], dim=0))
-                                        p0_pv = c1_pv.poses_c2w[0].detach().float().cpu().numpy().astype(np.float64)
-                                        bridge_pose_w = ref_pose_pv.copy()
-                                        new_kid_pv = _alloc_kf_id()
-                                        world_poses[new_kid_pv] = bridge_pose_w.copy()
-                                        kf_pv = _add_kf_record(
-                                            new_kid_pv, f_idx, t_ms, img_cpu, c1_pv.pointmaps[0], c1_pv.confidences[0],
-                                            None, c1_pv.descriptors[0],
-                                            pts_cpu=c1_pv.pointmaps[0].detach().float().cpu(),
-                                            conf_cpu=c1_pv.confidences[0].detach().float().cpu(),
-                                            intr_np=c1_pv.intrinsics[0].detach().float().cpu().numpy() if c1_pv.intrinsics is not None else None,
-                                        )
-                                        kv_cache = c1_pv.kv_cache
-                                        active_ids = [new_kid_pv]
-                                        active_local_poses = {new_kid_pv: p0_pv}
-                                        active_local_pts = {new_kid_pv: kf_pv.pointmap}
-                                        T_world_local = bridge_pose_w @ sim3_inv(p0_pv)
+                                pair_to_world, pair_err = self._estimate_local_to_world(
+                                    [ref_kid_pv], {ref_kid_pv: T_a_pv}, {ref_kid_pv: pv_pts_cpu[0]},
+                                    world_poses, keyframes,
+                                )
+                                if min(p_pv, q_pv) >= 0.12 and 0.65 <= s_zpv <= 1.55 and pair_err <= 0.15:
+                                    bridge_pose_w = pair_to_world @ T_b_pv
+                                    kv_cache = pair_pv.kv_cache
+                                    new_kid_pv = _alloc_kf_id()
+                                    world_poses[new_kid_pv] = bridge_pose_w.copy()
+                                    _add_kf_record(
+                                        new_kid_pv, f_idx, t_ms, img_cpu, pair_pv.pointmaps[1], pair_pv.confidences[1],
+                                        None, pair_pv.descriptors[1],
+                                        pts_cpu=pv_pts_cpu[1], conf_cpu=pv_conf_cpu[1],
+                                        intr_np=pv_intr_np[1] if pv_intr_np is not None else None,
+                                    )
+                                    active_ids = [ref_kid_pv, new_kid_pv]
+                                    active_local_poses = {ref_kid_pv: T_a_pv, new_kid_pv: T_b_pv}
+                                    active_local_pts = {ref_kid_pv: pv_pts_cpu[0], new_kid_pv: pv_pts_cpu[1]}
+                                    T_world_local = pair_to_world
                                     active_gpu_dirty = True
                                     cache_changed = True
                                     consec_rejected = 0
@@ -3006,7 +2858,6 @@ class KVSlamPipeline:
                                     status_note = "纯视觉桥接恢复，继续建图"
                                     new_kf_pose_list = cur_pose_world[:3, 3].tolist()
                                     new_kf_mat12 = _pose_to_mat12(cur_pose_world)
-                                    cloud_task = ("kf_sample", (kf_pv, cur_pose_world.copy()))
                                     wid = pose_graph.allocate_inference_id()
                                     pose_graph.add_keyframe(new_kid_pv, bridge_pose_w)
                                     pose_graph.add_edge(Sim3FactorEdge(
@@ -3137,7 +2988,7 @@ class KVSlamPipeline:
                                     if sensor_auth and need_sensor_kf and len(H_t) >= 3:
                                         R_im_direct = _authoritative_imu_rot(ref_pose_w, ref_t_ms, t_ms)
                                         if R_im_direct is not None:
-                                            kf_sg, pose_sg, tag_sg, note_sg = _commit_sensor_guided_keyframe(
+                                            _, pose_sg, tag_sg, note_sg = _commit_sensor_guided_keyframe(
                                                 cur_img_cpu=img_cpu,
                                                 cur_f_idx=f_idx,
                                                 cur_t_ms=t_ms,
@@ -3151,7 +3002,6 @@ class KVSlamPipeline:
                                             status_note = note_sg
                                             new_kf_pose_list = cur_pose_world[:3, 3].tolist()
                                             new_kf_mat12 = _pose_to_mat12(cur_pose_world)
-                                            cloud_task = ("kf_sample", (kf_sg, cur_pose_world.copy()))
                                             direct_sensor_fallback = True
 
                                     if not direct_sensor_fallback:
@@ -3246,7 +3096,7 @@ class KVSlamPipeline:
                                                     if (not wild_jump and not bad_align)
                                                     else None
                                                 )
-                                                kf_sg, pose_sg, tag_sg, note_sg = _commit_sensor_guided_keyframe(
+                                                _, pose_sg, tag_sg, note_sg = _commit_sensor_guided_keyframe(
                                                     cur_img_cpu=img_cpu,
                                                     cur_f_idx=f_idx,
                                                     cur_t_ms=t_ms,
@@ -3262,7 +3112,6 @@ class KVSlamPipeline:
                                                 status_note = note_sg
                                                 new_kf_pose_list = cur_pose_world[:3, 3].tolist()
                                                 new_kf_mat12 = _pose_to_mat12(cur_pose_world)
-                                                cloud_task = ("kf_sample", (kf_sg, cur_pose_world.copy()))
                                                 accept_visual_kf = False
                                                 reject_reason = ""
                                             else:
@@ -3449,7 +3298,7 @@ class KVSlamPipeline:
                                                 ))
                                                 loop_closure_count += 1
 
-                                            did_global_pgo = False
+                                            poses_updated = False
                                             if loop_found is not None or kfs_since_opt >= self.cfg.n_opt:
                                                 backup_poses = {k: v.copy() for k, v in pose_graph.poses.items()}
                                                 backup_betas = dict(pose_graph.log_betas)
@@ -3481,27 +3330,37 @@ class KVSlamPipeline:
                                                             opt_pose = sim3_from_sRt(s_o, R_o, t_o)
                                                             pose_graph.poses[kid] = opt_pose
                                                         world_poses[kid] = opt_pose.copy()
+                                                    fusion_worker.drain()
                                                     T_world_local, _ = self._estimate_local_to_world(
                                                         active_ids, active_local_poses, active_local_pts, world_poses, keyframes
                                                     )
                                                     cur_pose_world = world_poses[new_kid].copy()
-                                                    did_global_pgo = (loop_found is not None)
+                                                    poses_updated = True
                                                 else:
                                                     pose_graph.poses = backup_poses
                                                     pose_graph.log_betas = backup_betas
                                                 kfs_since_opt = 0
                                             _maybe_defrag_vram()
 
-                                            if did_global_pgo:
-                                                cloud_task = ("full_snap", (list(all_kf_ids), keyframes, {k: world_poses[k].copy() for k in all_kf_ids}))
+                                            if poses_updated:
                                                 replace_cloud = True
-                                                all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
-                                                all_kf_mats_snap = [_pose_to_mat12(world_poses[k]) for k in all_kf_ids]
-                                                all_traj_snap = list(all_kfs_snap)
                                             else:
                                                 new_kf_pose_list = cur_pose_world[:3, 3].tolist()
                                                 new_kf_mat12 = _pose_to_mat12(cur_pose_world)
-                                                cloud_task = ("kf_sample", (kf_new, cur_pose_world.copy()))
+
+                # Changed poses invalidate old preview points. Refresh periodically
+                # as new observations also refine previously emitted keyframes.
+                periodic_refresh = new_kf_pose_list is not None and len(all_kf_ids) % 16 == 0
+                if progress_cb is not None and (replace_cloud or periodic_refresh):
+                    new_kf_pose_list = new_kf_mat12 = None
+                    all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
+                    all_kf_mats_snap = [_pose_to_mat12(world_poses[k]) for k in all_kf_ids]
+                    if replace_cloud:
+                        all_traj_snap = list(all_kfs_snap)
+                    replace_cloud = True
+                    cloud_task = ("full_snap", _preview_context(all_kf_ids))
+                elif progress_cb is not None and new_kf_pose_list is not None:
+                    cloud_task = ("kf_sample", _preview_context(all_kf_ids[-9:]))
 
                 if status not in ("LOST", "ROLLBACK"):
                     last_valid_pose = cur_pose_world.copy()
@@ -3678,124 +3537,7 @@ class KVSlamPipeline:
             message="正在融合去噪稠密点云并生成高精度 DEM...",
         ))
 
-        all_xyz: List[np.ndarray] = []
-        all_rgb: List[np.ndarray] = []
-        stride_fuse = 2 if len(all_kf_ids) > 40 else 1
-        world_poses_inv = {kid: sim3_inv(world_poses[kid]) for kid in all_kf_ids}
-        kf_centers = {kid: world_poses[kid][:3, 3].astype(np.float64) for kid in all_kf_ids}
-
-        if self.device.type == "cuda" and len(all_kf_ids) > 0:
-            # 100% GPU-resident fusion + multi-view ghost pruning + 27-voxel outlier filter -> 1 single CPU copy!
-            world_poses_inv_dev64 = {
-                kid: torch.from_numpy(world_poses_inv[kid]).to(device=self.device, dtype=torch.float64, non_blocking=True)
-                for kid in all_kf_ids
-            }
-            obs_max_map = {
-                kid: (int(keyframes[kid].obs_count.max().item()) if keyframes[kid].obs_count.numel() > 0 else 1)
-                for kid in all_kf_ids
-            }
-            gpu_z_maps: Dict[int, torch.Tensor] = {}
-            gpu_c_maps: Dict[int, torch.Tensor] = {}
-            if len(all_kf_ids) <= 120:
-                for kid in all_kf_ids:
-                    kf_j = keyframes[kid]
-                    if kf_j.intrinsic is not None:
-                        gpu_z_maps[kid] = kf_j.pointmap[..., 2].to(device=self.device, dtype=torch.float32, non_blocking=True)
-                        gpu_c_maps[kid] = kf_j.confidence.to(device=self.device, dtype=torch.float32, non_blocking=True)
-
-            all_xyz_gpu: List[torch.Tensor] = []
-            all_rgb_gpu: List[torch.Tensor] = []
-            for kid in all_kf_ids:
-                kf = keyframes[kid]
-                T_w_dev64 = torch.from_numpy(world_poses[kid]).to(device=self.device, dtype=torch.float64, non_blocking=True)
-                pts_hw = kf.pointmap[::stride_fuse, ::stride_fuse].to(device=self.device, dtype=torch.float32, non_blocking=True)
-                conf_hw = kf.confidence[::stride_fuse, ::stride_fuse].to(device=self.device, dtype=torch.float32, non_blocking=True)
-                valid = self._clean_pointmap_mask_torch(pts_hw, conf_hw, self.cfg.tau_conf)
-                pts_w64 = pts_hw[valid].double() @ T_w_dev64[:3, :3].T + T_w_dev64[:3, 3]
-                if pts_w64.shape[0] == 0:
-                    continue
-                conf_v = conf_hw[valid]
-                rgb_hw_dev = (
-                    kf.image_rgb_01[:, ::stride_fuse, ::stride_fuse]
-                    .to(device=self.device, dtype=torch.float32, non_blocking=True)
-                    .permute(1, 2, 0)
-                    .mul_(255.0)
-                    .clamp_(0.0, 255.0)
-                    .to(torch.uint8)
-                )
-                rgb_v_dev = rgb_hw_dev[valid]
-                if len(all_kf_ids) >= 2:
-                    mv_keep = self._filter_multiview_ghosts_torch(
-                        kid=kid,
-                        pts_w_dev64=pts_w64,
-                        conf_v_dev=conf_v,
-                        all_kf_ids=all_kf_ids,
-                        keyframes=keyframes,
-                        world_poses_inv_dev64=world_poses_inv_dev64,
-                        kf_centers=kf_centers,
-                        gpu_z_maps=gpu_z_maps,
-                        gpu_c_maps=gpu_c_maps,
-                        obs_max_map=obs_max_map,
-                        tau_conf=self.cfg.tau_conf,
-                    )
-                    pts_kept = pts_w64[mv_keep]
-                    if pts_kept.shape[0] > 0:
-                        pts_w64 = pts_kept
-                        rgb_v_dev = rgb_v_dev[mv_keep]
-                all_xyz_gpu.append(pts_w64.float())
-                all_rgb_gpu.append(rgb_v_dev)
-            del gpu_z_maps, gpu_c_maps, world_poses_inv_dev64
-
-            if all_xyz_gpu:
-                raw_xyz_gpu = torch.cat(all_xyz_gpu, dim=0)
-                raw_rgb_gpu = torch.cat(all_rgb_gpu, dim=0)
-                del all_xyz_gpu, all_rgb_gpu
-                pts_clean, rgb_clean = clean_point_cloud_gpu(raw_xyz_gpu, raw_rgb_gpu, max_points=600_000)
-                del raw_xyz_gpu, raw_rgb_gpu
-            else:
-                pts_clean = np.zeros((0, 3), dtype=np.float32)
-                rgb_clean = np.zeros((0, 3), dtype=np.uint8)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        else:
-            for kid in all_kf_ids:
-                kf = keyframes[kid]
-                T_w = world_poses[kid]
-                pts_hw = kf.pointmap[::stride_fuse, ::stride_fuse].numpy()
-                conf_hw = kf.confidence[::stride_fuse, ::stride_fuse].numpy()
-                rgb_hw = (kf.image_rgb_01[:, ::stride_fuse, ::stride_fuse].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
-                valid = self._clean_pointmap_mask(pts_hw, conf_hw, self.cfg.tau_conf)
-                if not np.any(valid):
-                    continue
-                pts_w = (T_w[:3, :3] @ pts_hw[valid].T).T + T_w[:3, 3]
-                conf_v = conf_hw[valid]
-                rgb_v = rgb_hw[valid]
-                if len(all_kf_ids) >= 2:
-                    mv_keep = self._filter_multiview_ghosts(
-                        kid=kid,
-                        pts_w=pts_w,
-                        conf_v=conf_v,
-                        all_kf_ids=all_kf_ids,
-                        keyframes=keyframes,
-                        world_poses=world_poses,
-                        world_poses_inv=world_poses_inv,
-                        kf_centers=kf_centers,
-                        tau_conf=self.cfg.tau_conf,
-                    )
-                    if np.any(mv_keep):
-                        pts_w = pts_w[mv_keep]
-                        rgb_v = rgb_v[mv_keep]
-                all_xyz.append(pts_w.astype(np.float32))
-                all_rgb.append(rgb_v)
-
-            if all_xyz:
-                raw_xyz = np.concatenate(all_xyz, axis=0)
-                raw_rgb = np.concatenate(all_rgb, axis=0)
-                pts_clean, rgb_clean = clean_point_cloud(raw_xyz, raw_rgb, max_points=600_000)
-            else:
-                pts_clean = np.zeros((0, 3), dtype=np.float32)
-                rgb_clean = np.zeros((0, 3), dtype=np.uint8)
-
+        pts_clean, rgb_clean = self._fuse_dense_cloud(all_kf_ids, keyframes, world_poses)
         dem = build_dem_from_pointcloud(
             pts_clean,
             cell_size=self.cfg.dem_cell_size_m,
@@ -3837,3 +3579,96 @@ class KVSlamPipeline:
             rollback_count=rollback_count,
             reloc_count=reloc_count,
         )
+
+    def _fuse_dense_cloud(
+        self,
+        all_kf_ids: List[int],
+        keyframes: Dict[int, KeyframeRecord],
+        world_poses: Dict[int, np.ndarray],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Apply the same visibility rules to the CPU and GPU reconstructions."""
+        all_xyz: List[np.ndarray] = []
+        all_rgb: List[np.ndarray] = []
+        stride_fuse = 2 if len(all_kf_ids) > 40 else 1
+        on_gpu = self.device.type == "cuda" and bool(all_kf_ids)
+        visibility = MultiViewFilter(
+            all_kf_ids, keyframes, world_poses, self.cfg.tau_conf, self.device if on_gpu else None,
+        )
+
+        if on_gpu:
+            all_xyz_gpu: List[torch.Tensor] = []
+            all_rgb_gpu: List[torch.Tensor] = []
+            for kid in all_kf_ids:
+                kf = keyframes[kid]
+                T_w_dev64 = torch.from_numpy(world_poses[kid]).to(device=self.device, dtype=torch.float64, non_blocking=True)
+                pts_hw = kf.pointmap[::stride_fuse, ::stride_fuse].to(device=self.device, dtype=torch.float32, non_blocking=True)
+                conf_hw = kf.confidence[::stride_fuse, ::stride_fuse].to(device=self.device, dtype=torch.float32, non_blocking=True)
+                valid = self._clean_pointmap_mask_torch(pts_hw, conf_hw, self.cfg.tau_conf)
+                pts_w64 = pts_hw[valid].double() @ T_w_dev64[:3, :3].T + T_w_dev64[:3, 3]
+                if pts_w64.shape[0] == 0:
+                    continue
+                conf_v = conf_hw[valid]
+                rgb_hw_dev = (
+                    kf.image_rgb_01[:, ::stride_fuse, ::stride_fuse]
+                    .to(device=self.device, dtype=torch.float32, non_blocking=True)
+                    .permute(1, 2, 0)
+                    .mul_(255.0)
+                    .clamp_(0.0, 255.0)
+                    .to(torch.uint8)
+                )
+                rgb_v_dev = rgb_hw_dev[valid]
+                if len(all_kf_ids) >= 2:
+                    obs = kf.obs_count[::stride_fuse, ::stride_fuse].to(self.device, non_blocking=True)
+                    mv_keep = visibility.keep(kid, pts_w64, conf_v, obs[valid])
+                    pts_kept = pts_w64[mv_keep]
+                    if pts_kept.shape[0] == 0:
+                        continue
+                    pts_w64 = pts_kept
+                    rgb_v_dev = rgb_v_dev[mv_keep]
+                all_xyz_gpu.append(pts_w64.float())
+                all_rgb_gpu.append(rgb_v_dev)
+            del visibility
+
+            if all_xyz_gpu:
+                raw_xyz_gpu = torch.cat(all_xyz_gpu, dim=0)
+                raw_rgb_gpu = torch.cat(all_rgb_gpu, dim=0)
+                del all_xyz_gpu, all_rgb_gpu
+                pts_clean, rgb_clean = clean_point_cloud_gpu(raw_xyz_gpu, raw_rgb_gpu, max_points=600_000)
+                del raw_xyz_gpu, raw_rgb_gpu
+            else:
+                pts_clean = np.zeros((0, 3), dtype=np.float32)
+                rgb_clean = np.zeros((0, 3), dtype=np.uint8)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        else:
+            for kid in all_kf_ids:
+                kf = keyframes[kid]
+                T_w = world_poses[kid]
+                pts_hw = kf.pointmap[::stride_fuse, ::stride_fuse].numpy()
+                conf_hw = kf.confidence[::stride_fuse, ::stride_fuse].numpy()
+                rgb_hw = (kf.image_rgb_01[:, ::stride_fuse, ::stride_fuse].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+                valid = self._clean_pointmap_mask(pts_hw, conf_hw, self.cfg.tau_conf)
+                if not np.any(valid):
+                    continue
+                pts_w = (T_w[:3, :3] @ pts_hw[valid].T).T + T_w[:3, 3]
+                conf_v = conf_hw[valid]
+                rgb_v = rgb_hw[valid]
+                if len(all_kf_ids) >= 2:
+                    obs = kf.obs_count[::stride_fuse, ::stride_fuse].numpy()
+                    mv_keep = visibility.keep(kid, pts_w, conf_v, obs[valid])
+                    if not np.any(mv_keep):
+                        continue
+                    pts_w = pts_w[mv_keep]
+                    rgb_v = rgb_v[mv_keep]
+                all_xyz.append(pts_w.astype(np.float32))
+                all_rgb.append(rgb_v)
+
+            if all_xyz:
+                raw_xyz = np.concatenate(all_xyz, axis=0)
+                raw_rgb = np.concatenate(all_rgb, axis=0)
+                pts_clean, rgb_clean = clean_point_cloud(raw_xyz, raw_rgb, max_points=600_000)
+            else:
+                pts_clean = np.zeros((0, 3), dtype=np.float32)
+                rgb_clean = np.zeros((0, 3), dtype=np.uint8)
+
+        return pts_clean, rgb_clean
