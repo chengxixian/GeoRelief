@@ -25,6 +25,8 @@ class WorkspaceScreen extends StatefulWidget {
 class _WorkspaceScreenState extends State<WorkspaceScreen> {
   final TextEditingController _pathCtrl = TextEditingController();
   bool _showSplitVideo = true;
+  int? _selectedRewindKfIdx; // 0-based index into controller.checkpoints
+  int _rewindSkipFrames = 0;
 
   @override
   void dispose() {
@@ -388,11 +390,35 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               SizedBox(
                 height: 54,
                 child: c.isRunning
-                    ? FilledButton.icon(
-                        style: FilledButton.styleFrom(backgroundColor: cs.error, foregroundColor: cs.onError),
-                        onPressed: c.stopReconstruction,
-                        icon: const Icon(Icons.stop_circle_rounded),
-                        label: const Text('停止重建并保存已处理成果'),
+                    ? Row(
+                        children: [
+                          Expanded(
+                            child: SizedBox(
+                              height: 54,
+                              child: c.isPaused
+                                  ? FilledButton.icon(
+                                      onPressed: c.resumeReconstruction,
+                                      icon: const Icon(Icons.play_arrow_rounded),
+                                      label: const Text('继续重建'),
+                                    )
+                                  : FilledButton.tonalIcon(
+                                      onPressed: c.pauseReconstruction,
+                                      icon: const Icon(Icons.pause_rounded),
+                                      label: const Text('暂停 / 回溯'),
+                                    ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          SizedBox(
+                            height: 54,
+                            child: FilledButton.icon(
+                              style: FilledButton.styleFrom(backgroundColor: cs.error, foregroundColor: cs.onError),
+                              onPressed: c.stopReconstruction,
+                              icon: const Icon(Icons.stop_circle_rounded),
+                              label: const Text('停止'),
+                            ),
+                          ),
+                        ],
                       )
                     : FilledButton.icon(
                         onPressed: (info == null || !c.engineReady) ? null : c.startReconstruction,
@@ -470,6 +496,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                               overflow: TextOverflow.ellipsis,
                             ),
                           ),
+                          if (c.isRunning) ...[
+                            FilledButton.tonalIcon(
+                              onPressed: c.isPaused ? c.resumeReconstruction : c.pauseReconstruction,
+                              icon: Icon(c.isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded, size: 16),
+                              label: Text(c.isPaused ? '继续重建' : '暂停纠错'),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
                           if (c.liveVideoFrame != null) ...[
                             TextButton.icon(
                               onPressed: () => setState(() => _showSplitVideo = !_showSplitVideo),
@@ -504,6 +538,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                         borderRadius: BorderRadius.circular(8),
                         minHeight: 6,
                       ),
+                      // Manual Time-Travel Rewind Panel (visible immediately whenever Paused!)
+                      if (c.isRunning && c.isPaused && c.checkpoints.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        _buildRewindControlStrip(cs, c),
+                      ],
                     ],
                   ),
                 ),
@@ -530,11 +569,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                           const SizedBox(width: 12),
                           Expanded(
                             flex: 6,
-                            child: PointCloudViewport(cloud: c.pointCloud),
+                            child: PointCloudViewport(cloud: c.pointCloud, isRunning: c.isRunning),
                           ),
                         ],
                       )
-                    : PointCloudViewport(cloud: c.pointCloud),
+                    : PointCloudViewport(cloud: c.pointCloud, isRunning: c.isRunning),
               ),
             ],
           ),
@@ -580,6 +619,109 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       c.jobConfig.backbone = modelId;
       c.notifyConfigChanged();
     }
+  }
+
+  Widget _buildRewindControlStrip(ColorScheme cs, AppController c) {
+    final ckpts = c.checkpoints;
+    final maxIdx = ckpts.length - 1;
+    final selIdx = (_selectedRewindKfIdx ?? maxIdx).clamp(0, maxIdx);
+    final sel = ckpts[selIdx];
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: cs.secondaryContainer.withValues(alpha: 0.42),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: cs.primary.withValues(alpha: 0.30)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.history_rounded, size: 17, color: cs.primary),
+              const SizedBox(width: 6),
+              Text(
+                '人工时光回溯 · 目标检查点：关键帧 #${sel.index} / ${ckpts.length}（视频帧 ${sel.frameIdx} · ${sel.timeSec.toStringAsFixed(1)}s）',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: cs.onSurface),
+              ),
+              const Spacer(),
+              OutlinedButton(
+                onPressed: selIdx > 0
+                    ? () => setState(() => _selectedRewindKfIdx = (selIdx - 1).clamp(0, maxIdx))
+                    : null,
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                child: const Text('退回 1 个 KF', style: TextStyle(fontSize: 11)),
+              ),
+              const SizedBox(width: 6),
+              OutlinedButton(
+                onPressed: selIdx > 0
+                    ? () => setState(() => _selectedRewindKfIdx = (selIdx - 3).clamp(0, maxIdx))
+                    : null,
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                child: const Text('退回 3 个 KF', style: TextStyle(fontSize: 11)),
+              ),
+            ],
+          ),
+          if (maxIdx > 0)
+            Slider(
+              value: selIdx.toDouble(),
+              min: 0,
+              max: maxIdx.toDouble(),
+              divisions: maxIdx,
+              label: 'KF #${sel.index} (帧 ${sel.frameIdx})',
+              onChanged: (v) => setState(() => _selectedRewindKfIdx = v.round().clamp(0, maxIdx)),
+            ),
+          Row(
+            children: [
+              Text('恢复时跳过故障片段：', style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
+              const SizedBox(width: 6),
+              for (final skipOpt in const [0, 5, 15, 30]) ...[
+                ChoiceChip(
+                  label: Text(skipOpt == 0 ? '不跳过' : '+$skipOpt 帧', style: const TextStyle(fontSize: 11)),
+                  selected: _rewindSkipFrames == skipOpt,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: (_) => setState(() => _rewindSkipFrames = skipOpt),
+                ),
+                const SizedBox(width: 5),
+              ],
+              const Spacer(),
+              FilledButton.tonalIcon(
+                onPressed: c.isRewinding
+                    ? null
+                    : () {
+                        setState(() => _selectedRewindKfIdx = null);
+                        c.rewindToKeyframe(sel.kfId, skipFrames: _rewindSkipFrames, resumeAfter: false);
+                      },
+                icon: const Icon(Icons.undo_rounded, size: 16),
+                label: Text(c.isRewinding ? '回溯中...' : '回溯并预览', style: const TextStyle(fontSize: 12)),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: c.isRewinding
+                    ? null
+                    : () {
+                        setState(() => _selectedRewindKfIdx = null);
+                        if (selIdx < maxIdx || _rewindSkipFrames > 0) {
+                          c.rewindToKeyframe(sel.kfId, skipFrames: _rewindSkipFrames, resumeAfter: true);
+                        } else {
+                          c.resumeReconstruction();
+                        }
+                      },
+                icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                label: const Text('从此位置继续重建', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _pill(ColorScheme cs, String text) => Container(

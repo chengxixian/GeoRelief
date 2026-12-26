@@ -231,7 +231,7 @@ class _MainShellState extends State<_MainShell> {
                                     onOpen3DTab: () => setState(() => _selectedIndex = 1),
                                     onOpenExportTab: () => setState(() => _selectedIndex = 3),
                                   ),
-                                1 => PointCloudViewport(cloud: c.pointCloud),
+                                1 => PointCloudViewport(cloud: c.pointCloud, isRunning: c.isRunning),
                                 2 => Dem2DViewer(dem: c.demGrid, georef: c.lastSummary?.georef),
                                 3 => ModelsExportScreen(controller: c),
                                 _ => SettingsScreen(controller: c),

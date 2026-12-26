@@ -92,6 +92,25 @@ class SlamApiClient {
     _ensureOk(res);
   }
 
+  Future<void> pauseJob(String jobId) async {
+    final res = await _http.post(Uri.parse('$baseUrl/api/jobs/$jobId/pause'));
+    _ensureOk(res);
+  }
+
+  Future<void> resumeJob(String jobId) async {
+    final res = await _http.post(Uri.parse('$baseUrl/api/jobs/$jobId/resume'));
+    _ensureOk(res);
+  }
+
+  Future<void> rewindJob(String jobId, int targetKfId, {int skipFrames = 0}) async {
+    final res = await _http.post(
+      Uri.parse('$baseUrl/api/jobs/$jobId/rewind'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'target_kf_id': targetKfId, 'skip_frames': skipFrames}),
+    );
+    _ensureOk(res);
+  }
+
   WebSocketChannel connectJobStream(String jobId) {
     return WebSocketChannel.connect(Uri.parse('$wsBaseUrl/ws/jobs/$jobId'));
   }
@@ -110,11 +129,28 @@ class SlamApiClient {
     final kfs = ((j['keyframes'] as List?) ?? const [])
         .map((p) => (p as List).map((v) => (v as num).toDouble()).toList())
         .toList();
+    final kfMats = ((j['keyframe_mats'] as List?) ?? const [])
+        .whereType<List>()
+        .where((m) => m.length >= 12)
+        .map((m) => m.take(12).map((v) => (v as num).toDouble()).toList())
+        .toList();
+    final rawLatestMat = j['latest_pose_mat'] as List?;
+    final latestMat = (rawLatestMat != null && rawLatestMat.length >= 12)
+        ? rawLatestMat.take(12).map((v) => (v as num).toDouble()).toList()
+        : null;
+    final surveyPts = ((j['survey_points'] as List?) ?? const [])
+        .whereType<List>()
+        .where((p) => p.length >= 3)
+        .map((p) => [(p[0] as num).toDouble(), (p[1] as num).toDouble(), (p[2] as num).toDouble()])
+        .toList();
     return PointCloudBuffer(
       xyz: Float32List.fromList(rawXyz),
       rgb: Uint8List.fromList(rawRgb),
       trajectory: traj,
       keyframes: kfs,
+      keyframeMats: kfMats,
+      currentPoseMat: latestMat,
+      surveyPoints: surveyPts,
       georefAligned: j['georef_aligned'] == true,
       totalOriginalPoints: (j['total_point_count'] as num?)?.toInt() ?? (rawXyz.length ~/ 3),
     );

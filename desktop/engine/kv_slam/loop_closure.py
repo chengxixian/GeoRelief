@@ -84,6 +84,49 @@ class LoopClosureDetector:
         self._desc_sum = d.clone() if self._desc_sum is None else (self._desc_sum + d)
         self._desc_count += 1
 
+    def unregister_keyframe(self, kf_id: int) -> None:
+        """Remove a rolled-back poisoned keyframe from the descriptor index cleanly."""
+        if kf_id not in self._descriptors:
+            return
+        self._descriptors.pop(kf_id, None)
+        self._desc_ids = [kid for kid in self._desc_ids if kid != kf_id]
+        self._accepted_loop_j = [j for j in self._accepted_loop_j if j != kf_id]
+        if self._desc_ids:
+            self._desc_mat = torch.stack([self._descriptors[k] for k in self._desc_ids], dim=0)
+            self._desc_sum = self._desc_mat.sum(dim=0)
+            self._desc_count = len(self._desc_ids)
+        else:
+            self._desc_mat = None
+            self._desc_sum = None
+            self._desc_count = 0
+
+    def retrieve_reloc_candidates(
+        self,
+        query_desc: torch.Tensor,
+        top_k: int = 4,
+    ) -> List[int]:
+        """Retrieve top-K visually closest historical healthy keyframes for LOST relocalization."""
+        if self._desc_mat is None or not self._desc_ids:
+            return []
+        q_raw = F.normalize(query_desc.detach().float().cpu(), dim=-1)
+        ref_mat = self._desc_mat
+        if self._desc_sum is not None and self._desc_count >= 8:
+            mean_d = self._desc_sum / float(self._desc_count)
+            q_cmp = F.normalize(q_raw - mean_d, dim=-1)
+            ref_mat = F.normalize(ref_mat - mean_d.unsqueeze(0), dim=-1)
+        else:
+            q_cmp = q_raw
+        dists = torch.linalg.norm(ref_mat - q_cmp.unsqueeze(0), dim=-1).numpy()
+        order = np.argsort(dists)
+        out: List[int] = []
+        for idx in order:
+            kid = self._desc_ids[int(idx)]
+            if all(abs(kid - prev) >= 2 for prev in out):
+                out.append(kid)
+                if len(out) >= top_k:
+                    break
+        return out
+
     def detect_and_verify(
         self,
         cur_kf_id: int,

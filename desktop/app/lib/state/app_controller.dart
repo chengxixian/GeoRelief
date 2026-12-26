@@ -26,6 +26,9 @@ class AppController extends ChangeNotifier {
 
   String? activeJobId;
   bool isRunning = false;
+  bool isPaused = false;
+  bool isRewinding = false;
+  List<KeyframeCheckpoint> checkpoints = const [];
   SlamProgress progress = const SlamProgress();
   SlamSummary? lastSummary;
   PointCloudBuffer pointCloud = PointCloudBuffer.empty();
@@ -40,6 +43,8 @@ class AppController extends ChangeNotifier {
   final List<int> _streamRgb = [];
   final List<List<double>> _streamTraj = [];
   final List<List<double>> _streamKfs = [];
+  final List<List<double>> _streamKfMats = [];
+  List<double>? _streamCurrentMat;
   int _streamAccumulatedPoints = 0;
 
   AppController() {
@@ -229,6 +234,9 @@ class AppController extends ChangeNotifier {
     try {
       bannerMessage = null;
       isRunning = true;
+      isPaused = false;
+      isRewinding = false;
+      checkpoints = const [];
       lastSummary = null;
       demGrid = null;
       liveVideoFrame = null;
@@ -237,6 +245,8 @@ class AppController extends ChangeNotifier {
       _streamRgb.clear();
       _streamTraj.clear();
       _streamKfs.clear();
+      _streamKfMats.clear();
+      _streamCurrentMat = null;
       _streamAccumulatedPoints = 0;
       pointCloud = PointCloudBuffer.empty();
       progress = const SlamProgress(stage: 'loading', trackingStatus: 'INIT', message: '正在提交重建任务...');
@@ -260,11 +270,57 @@ class AppController extends ChangeNotifier {
     final id = activeJobId;
     if (id == null || !isRunning) return;
     try {
+      isPaused = false;
       await api.stopJob(id);
       bannerMessage = '正在停止并保存当前已建图结果...';
       notifyListeners();
     } catch (e) {
       bannerMessage = '停止任务失败: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> pauseReconstruction() async {
+    final id = activeJobId;
+    if (id == null || !isRunning || isPaused) return;
+    try {
+      await api.pauseJob(id);
+      isPaused = true;
+      notifyListeners();
+    } catch (e) {
+      bannerMessage = '暂停失败: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> resumeReconstruction() async {
+    final id = activeJobId;
+    if (id == null || !isRunning || !isPaused) return;
+    try {
+      await api.resumeJob(id);
+      isPaused = false;
+      notifyListeners();
+    } catch (e) {
+      bannerMessage = '恢复重建失败: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> rewindToKeyframe(int targetKfId, {int skipFrames = 0, bool resumeAfter = false}) async {
+    final id = activeJobId;
+    if (id == null || !isRunning) return;
+    try {
+      isRewinding = true;
+      notifyListeners();
+      await api.rewindJob(id, targetKfId, skipFrames: skipFrames);
+      if (resumeAfter && isPaused) {
+        await api.resumeJob(id);
+        isPaused = false;
+      }
+      notifyListeners();
+    } catch (e) {
+      isRewinding = false;
+      bannerMessage = '回溯关键帧失败: $e';
       notifyListeners();
     }
   }
@@ -281,6 +337,17 @@ class AppController extends ChangeNotifier {
           final type = j['type']?.toString();
           if (type == 'progress') {
             progress = SlamProgress.fromJson(j);
+            isPaused = progress.isPaused;
+            if (isRewinding && (j['replace_cloud'] == true || progress.trackingStatus == 'REWIND' || progress.trackingStatus == 'PAUSED')) {
+              isRewinding = false;
+            }
+            final rawCkpts = j['checkpoints'] as List?;
+            if (rawCkpts != null) {
+              checkpoints = rawCkpts
+                  .whereType<Map>()
+                  .map((m) => KeyframeCheckpoint.fromJson(Map<String, dynamic>.from(m)))
+                  .toList();
+            }
             final frameB64 = j['preview_frame_jpeg_b64']?.toString();
             if (frameB64 != null && frameB64.isNotEmpty) {
               try {
@@ -289,6 +356,12 @@ class AppController extends ChangeNotifier {
             }
             bool cloudUpdated = false;
             final replaceCloud = j['replace_cloud'] == true;
+
+            final rawLatestMat = j['latest_pose_mat'] as List?;
+            if (rawLatestMat != null && rawLatestMat.length >= 12) {
+              _streamCurrentMat = rawLatestMat.take(12).map((v) => (v as num).toDouble()).toList();
+              cloudUpdated = true;
+            }
 
             if (replaceCloud) {
               _streamXyz.clear();
@@ -301,6 +374,15 @@ class AppController extends ChangeNotifier {
                       .whereType<List>()
                       .where((p) => p.length >= 3)
                       .map((p) => [(p[0] as num).toDouble(), (p[1] as num).toDouble(), (p[2] as num).toDouble()]));
+              }
+              final allKfMats = j['all_keyframe_mats'] as List?;
+              if (allKfMats != null) {
+                _streamKfMats
+                  ..clear()
+                  ..addAll(allKfMats
+                      .whereType<List>()
+                      .where((m) => m.length >= 12)
+                      .map((m) => m.take(12).map((v) => (v as num).toDouble()).toList()));
               }
               final allTraj = j['all_trajectory'] as List?;
               if (allTraj != null) {
@@ -329,6 +411,11 @@ class AppController extends ChangeNotifier {
                   (kfPose[1] as num).toDouble(),
                   (kfPose[2] as num).toDouble(),
                 ]);
+                cloudUpdated = true;
+              }
+              final kfMat = j['keyframe_pose_mat'] as List?;
+              if (kfMat != null && kfMat.length >= 12) {
+                _streamKfMats.add(kfMat.take(12).map((v) => (v as num).toDouble()).toList());
                 cloudUpdated = true;
               }
             }
@@ -375,6 +462,8 @@ class AppController extends ChangeNotifier {
                 rgb: Uint8List.fromList(_streamRgb),
                 trajectory: List.of(_streamTraj),
                 keyframes: List.of(_streamKfs),
+                keyframeMats: List.of(_streamKfMats),
+                currentPoseMat: _streamCurrentMat,
                 totalOriginalPoints: _streamAccumulatedPoints,
               );
             } else if (cloudUpdated) {
@@ -384,6 +473,9 @@ class AppController extends ChangeNotifier {
                 rgb: pointCloud.rgb,
                 trajectory: List.of(_streamTraj),
                 keyframes: List.of(_streamKfs),
+                keyframeMats: List.of(_streamKfMats),
+                currentPoseMat: _streamCurrentMat,
+                surveyPoints: pointCloud.surveyPoints,
                 georefAligned: pointCloud.georefAligned,
                 totalOriginalPoints: _streamAccumulatedPoints > 0
                     ? _streamAccumulatedPoints
@@ -393,6 +485,8 @@ class AppController extends ChangeNotifier {
             notifyListeners();
           } else if (type == 'completed') {
             isRunning = false;
+            isPaused = false;
+            isRewinding = false;
             if (j['summary'] is Map) {
               lastSummary = SlamSummary.fromJson(Map<String, dynamic>.from(j['summary'] as Map));
             }
@@ -400,6 +494,8 @@ class AppController extends ChangeNotifier {
             await _fetchFinalOutputs(jobId);
           } else if (type == 'error') {
             isRunning = false;
+            isPaused = false;
+            isRewinding = false;
             bannerMessage = '重建出错: ${j['message']}';
             notifyListeners();
           }

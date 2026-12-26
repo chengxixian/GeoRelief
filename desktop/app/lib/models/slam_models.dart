@@ -246,6 +246,27 @@ class SlamJobConfig {
       };
 }
 
+class KeyframeCheckpoint {
+  final int kfId;
+  final int index;
+  final int frameIdx;
+  final double timeSec;
+
+  const KeyframeCheckpoint({
+    required this.kfId,
+    required this.index,
+    required this.frameIdx,
+    required this.timeSec,
+  });
+
+  factory KeyframeCheckpoint.fromJson(Map<String, dynamic> j) => KeyframeCheckpoint(
+        kfId: (j['kf_id'] as num?)?.toInt() ?? 0,
+        index: (j['index'] as num?)?.toInt() ?? 1,
+        frameIdx: (j['frame_idx'] as num?)?.toInt() ?? 0,
+        timeSec: (j['time_s'] as num?)?.toDouble() ?? 0.0,
+      );
+}
+
 class SlamProgress {
   final String stage;
   final int frameIdx;
@@ -259,6 +280,7 @@ class SlamProgress {
   final String trackingStatus;
   final String message;
   final String computeDevice;
+  final bool isPaused;
 
   const SlamProgress({
     this.stage = 'idle',
@@ -273,6 +295,7 @@ class SlamProgress {
     this.trackingStatus = 'IDLE',
     this.message = '',
     this.computeDevice = '',
+    this.isPaused = false,
   });
 
   double get fraction => totalFrames > 0 ? (frameIdx / totalFrames).clamp(0.0, 1.0) : 0.0;
@@ -290,6 +313,7 @@ class SlamProgress {
         trackingStatus: (j['tracking_status'] ?? 'TRACKING').toString(),
         message: (j['message'] ?? '').toString(),
         computeDevice: (j['compute_device'] ?? '').toString(),
+        isPaused: j['is_paused'] == true || (j['stage']?.toString() == 'paused'),
       );
 }
 
@@ -373,6 +397,9 @@ class PointCloudBuffer {
   Uint8List rgb;
   List<List<double>> trajectory;
   List<List<double>> keyframes;
+  List<List<double>> keyframeMats;
+  List<double>? currentPoseMat;
+  List<List<double>> surveyPoints;
   bool georefAligned;
   int totalOriginalPoints;
 
@@ -381,6 +408,9 @@ class PointCloudBuffer {
     required this.rgb,
     required this.trajectory,
     required this.keyframes,
+    this.keyframeMats = const [],
+    this.currentPoseMat,
+    this.surveyPoints = const [],
     this.georefAligned = false,
     this.totalOriginalPoints = 0,
   });
@@ -392,6 +422,8 @@ class PointCloudBuffer {
         rgb: Uint8List(0),
         trajectory: const [],
         keyframes: const [],
+        keyframeMats: const [],
+        surveyPoints: const [],
       );
 }
 

@@ -88,6 +88,11 @@ class ExportRequest(BaseModel):
     formats: List[str] = ["ply", "asc", "geojson", "tum", "kvmap"]
 
 
+class RewindRequest(BaseModel):
+    target_kf_id: int
+    skip_frames: int = 0
+
+
 class JobState:
     def __init__(self, job_id: str, cfg: KVSlamConfig, source_path: str) -> None:
         from kv_slam.pipeline import KVSlamPipeline
@@ -397,6 +402,45 @@ def api_stop_job(job_id: str) -> dict:
     return {"job_id": job_id, "cancelling": True}
 
 
+@app.post("/api/jobs/{job_id}/pause")
+def api_pause_job(job_id: str) -> dict:
+    job = _JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    job.pipeline.request_pause()
+    return {"job_id": job_id, "paused": True}
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def api_resume_job(job_id: str) -> dict:
+    job = _JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    job.pipeline.request_resume()
+    return {"job_id": job_id, "paused": False}
+
+
+@app.post("/api/jobs/{job_id}/rewind")
+def api_rewind_job(job_id: str, req: RewindRequest) -> dict:
+    job = _JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    job.pipeline.request_rewind(req.target_kf_id, skip_frames=req.skip_frames)
+    return {"job_id": job_id, "rewinding": True, "target_kf_id": req.target_kf_id, "skip_frames": req.skip_frames}
+
+
+@app.get("/api/jobs/{job_id}/checkpoints")
+def api_job_checkpoints(job_id: str) -> dict:
+    job = _JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {
+        "job_id": job_id,
+        "paused": job.pipeline.is_paused,
+        "checkpoints": job.pipeline.get_checkpoints(),
+    }
+
+
 @app.get("/api/jobs/{job_id}")
 def api_get_job(job_id: str) -> dict:
     job = _JOBS.get(job_id)
@@ -413,6 +457,8 @@ def api_get_job(job_id: str) -> dict:
 
 @app.get("/api/jobs/{job_id}/pointcloud")
 def api_get_pointcloud(job_id: str, max_points: int = 120_000) -> dict:
+    from kv_slam.pipeline import _pose_to_mat12
+
     job = _JOBS.get(job_id)
     if not job or not job.result:
         raise HTTPException(status_code=404, detail="暂无重建结果")
@@ -423,7 +469,10 @@ def api_get_pointcloud(job_id: str, max_points: int = 120_000) -> dict:
     pts_sub = pts[::step][:max_points]
     cols_sub = cols[::step][:max_points]
     traj = [T[:3, 3].tolist() for T in res.frame_poses_world]
-    kf_pos = [res.keyframe_poses_world[k][:3, 3].tolist() for k in sorted(res.keyframe_poses_world.keys())]
+    sorted_kfs = sorted(res.keyframe_poses_world.keys())
+    kf_pos = [res.keyframe_poses_world[k][:3, 3].tolist() for k in sorted_kfs]
+    kf_mats = [_pose_to_mat12(res.keyframe_poses_world[k]) for k in sorted_kfs]
+    latest_mat = _pose_to_mat12(res.frame_poses_world[-1]) if res.frame_poses_world else (kf_mats[-1] if kf_mats else None)
     return {
         "point_count": int(len(pts_sub)),
         "total_point_count": int(len(pts)),
@@ -432,6 +481,9 @@ def api_get_pointcloud(job_id: str, max_points: int = 120_000) -> dict:
         "rgb": cols_sub.reshape(-1).tolist(),
         "trajectory": traj,
         "keyframes": kf_pos,
+        "keyframe_mats": kf_mats,
+        "latest_pose_mat": latest_mat,
+        "survey_points": res.survey_points_enu if res.georef.aligned else [],
     }
 
 

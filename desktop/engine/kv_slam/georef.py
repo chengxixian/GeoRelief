@@ -621,3 +621,50 @@ class ImuAttitudeModel:
             return None
         u_cam = (R_e @ self.R_mount).T @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
         return u_cam / max(float(np.linalg.norm(u_cam)), 1e-9)
+
+    def query_relative_rot(self, t_prev_ms: float, t_cur_ms: float) -> Optional[np.ndarray]:
+        """Short-baseline 3-DoF relative camera rotation dR_imu = R_cam(prev)^T @ R_cam(cur).
+
+        Over short spans (0.1s - 3s), phone gyro/rotation-vector relative yaw & pitch/roll is
+        accurate to ~1 deg and completely immune to global magnetic North offset, blank walls,
+        and glass/mirror visual reflections.
+        """
+        if not self.calibrated:
+            return None
+        R0 = self.query_enu_rot(t_prev_ms)
+        R1 = self.query_enu_rot(t_cur_ms)
+        if R0 is None or R1 is None:
+            return None
+        Rm = self.R_mount
+        return (R0 @ Rm).T @ (R1 @ Rm)
+
+    def rotation_discrepancy_deg(
+        self,
+        R_prev_world: np.ndarray,
+        R_cur_world: np.ndarray,
+        t_prev_ms: float,
+        t_cur_ms: float,
+        gravity_world: Optional[np.ndarray] = None,
+    ) -> Optional[Tuple[float, float, float]]:
+        """Decompose visual-vs-IMU relative rotation error into (total_deg, yaw_deg, tilt_deg).
+
+        - yaw_deg:  horizontal heading discrepancy around Earth vertical g_world
+        - tilt_deg: vertical pitch/roll discrepancy perpendicular to g_world
+        """
+        dR_imu = self.query_relative_rot(t_prev_ms, t_cur_ms)
+        if dR_imu is None:
+            return None
+        R_expected = R_prev_world @ dR_imu
+        # World-frame rotation error vector: R_cur_world = exp(w_err) @ R_expected
+        R_err_w = R_cur_world @ R_expected.T
+        w_err = so3_log(R_err_w)
+        total_deg = math.degrees(float(np.linalg.norm(w_err)))
+        g_w = self.g_world if gravity_world is None else gravity_world
+        g_norm = float(np.linalg.norm(g_w))
+        if g_norm > 1e-6:
+            g_u = g_w / g_norm
+            yaw_rad = abs(float(np.dot(w_err, g_u)))
+            tilt_vec = w_err - float(np.dot(w_err, g_u)) * g_u
+            tilt_rad = float(np.linalg.norm(tilt_vec))
+            return total_deg, math.degrees(yaw_rad), math.degrees(tilt_rad)
+        return total_deg, total_deg, total_deg

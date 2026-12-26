@@ -210,19 +210,101 @@ class _Quat {
   int get hashCode => Object.hash(w, x, y, z);
 }
 
-/// Smooth 60 FPS Blender-style 3-axis quaternion interactive 3D point cloud, trajectory & keyframe viewport.
+/// Smooth 60 FPS Blender-style 3-axis quaternion interactive 3D point cloud, camera frustum & follow-video viewport.
 class PointCloudViewport extends StatefulWidget {
   final PointCloudBuffer cloud;
   final bool compact;
+  final bool isRunning;
 
   const PointCloudViewport({
     super.key,
     required this.cloud,
     this.compact = false,
+    this.isRunning = false,
   });
 
   @override
   State<PointCloudViewport> createState() => _PointCloudViewportState();
+}
+
+({double meanX, double meanY, double meanZ, double radius, double minElev, double maxElev}) _computeSceneBounds(
+    PointCloudBuffer cloud) {
+  final n = cloud.count;
+  final xyz = cloud.xyz;
+  final zIsUp = cloud.georefAligned;
+  double meanX = 0, meanY = 0, meanZ = 0;
+  double minElev = double.infinity, maxElev = double.negativeInfinity;
+
+  if (n > 0) {
+    final sampleStep = math.max(1, n ~/ 2000);
+    int cnt = 0;
+    for (int i = 0; i < n; i += sampleStep) {
+      final x = xyz[i * 3];
+      final y = xyz[i * 3 + 1];
+      final z = xyz[i * 3 + 2];
+      meanX += x;
+      meanY += y;
+      meanZ += z;
+      final elev = zIsUp ? z : -y;
+      if (elev < minElev) minElev = elev;
+      if (elev > maxElev) maxElev = elev;
+      cnt++;
+    }
+    meanX /= math.max(cnt, 1);
+    meanY /= math.max(cnt, 1);
+    meanZ /= math.max(cnt, 1);
+  }
+
+  double radius = 1.0;
+  if (n > 0) {
+    final sampleStep = math.max(1, n ~/ 1000);
+    double sumSq = 0;
+    int cnt = 0;
+    for (int i = 0; i < n; i += sampleStep) {
+      final dx = xyz[i * 3] - meanX;
+      final dy = xyz[i * 3 + 1] - meanY;
+      final dz = xyz[i * 3 + 2] - meanZ;
+      sumSq += dx * dx + dy * dy + dz * dz;
+      cnt++;
+    }
+    radius = math.sqrt(sumSq / math.max(cnt, 1)).clamp(0.2, 5000.0);
+  }
+  return (meanX: meanX, meanY: meanY, meanZ: meanZ, radius: radius, minElev: minElev, maxElev: maxElev);
+}
+
+/// Convert OpenCV 12-float c2w pose into exact Blender Z-Up viewport camera quaternion + basis.
+({_Quat rot, double fwdX, double fwdY, double fwdZ, double upX, double upY, double upZ, double posX, double posY, double posZ})
+    _poseMat12ToBlenderView(List<double> m12, bool zIsUp) {
+  double zupX(double vx, double vy, double vz) => vx;
+  double zupY(double vx, double vy, double vz) => zIsUp ? vy : vz;
+  double zupZ(double vx, double vy, double vz) => zIsUp ? vz : -vy;
+
+  // OpenCV c2w columns: +X=right, +Y=down (so -Y=up), +Z=forward (so -Z=back toward viewer)
+  final rx = zupX(m12[0], m12[4], m12[8]);
+  final ry = zupY(m12[0], m12[4], m12[8]);
+  final rz = zupZ(m12[0], m12[4], m12[8]);
+
+  final ux = zupX(-m12[1], -m12[5], -m12[9]);
+  final uy = zupY(-m12[1], -m12[5], -m12[9]);
+  final uz = zupZ(-m12[1], -m12[5], -m12[9]);
+
+  final fx = zupX(m12[2], m12[6], m12[10]);
+  final fy = zupY(m12[2], m12[6], m12[10]);
+  final fz = zupZ(m12[2], m12[6], m12[10]);
+
+  final rot = _Quat.fromBasis(rx, ry, rz, ux, uy, uz, -fx, -fy, -fz);
+  return (
+    rot: rot,
+    fwdX: fx,
+    fwdY: fy,
+    fwdZ: fz,
+    upX: ux,
+    upY: uy,
+    upZ: uz,
+    posX: m12[3],
+    posY: m12[7],
+    posZ: m12[11],
+  );
 }
 
 class _PointCloudViewportState extends State<PointCloudViewport> with SingleTickerProviderStateMixin {
@@ -239,7 +321,9 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
   OrbitControlMode _orbitMode = OrbitControlMode.trackball;
   bool _isOrtho = false;
   bool _showTrajectory = true;
+  bool _showCameras = true;
   bool _showGrid = true;
+  bool _followCamera = false;
 
   bool _isPanning = false;
   bool _isOrbiting = false;
@@ -262,6 +346,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
   @override
   void initState() {
     super.initState();
+    _followCamera = widget.isRunning;
     _animCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 240),
@@ -280,6 +365,74 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
   }
 
   @override
+  void didUpdateWidget(covariant PointCloudViewport oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isRunning && widget.isRunning) {
+      // Auto-lock 3D camera onto the live video perspective whenever reconstruction starts!
+      _followCamera = true;
+      _isOrtho = false;
+      _syncFollowCamera(smooth: false);
+    } else if (oldWidget.isRunning && !widget.isRunning) {
+      // Smoothly release follow lock at completion so user can freely orbit the final cloud
+      _followCamera = false;
+    } else if (_followCamera && widget.cloud.currentPoseMat != oldWidget.cloud.currentPoseMat) {
+      _syncFollowCamera(smooth: true);
+    }
+  }
+
+  void _syncFollowCamera({required bool smooth}) {
+    final mat = widget.cloud.currentPoseMat;
+    if (mat == null || mat.length < 12) return;
+    if (_animCtrl.isAnimating) _animCtrl.stop();
+
+    final bounds = _computeSceneBounds(widget.cloud);
+    final zIsUp = widget.cloud.georefAligned;
+    final view = _poseMat12ToBlenderView(mat, zIsUp);
+
+    // Camera center in radius-normalized Blender Z-Up coordinates
+    final camX = (view.posX - bounds.meanX) / bounds.radius;
+    final camY = (zIsUp ? (view.posY - bounds.meanY) : (view.posZ - bounds.meanZ)) / bounds.radius;
+    final camZ = (zIsUp ? (view.posZ - bounds.meanZ) : -(view.posY - bounds.meanY)) / bounds.radius;
+
+    // Place viewport eye right behind & slightly above the real shooting camera frustum
+    // so 3D point growth matches the left-hand live video orientation left/right/up/down!
+    const double followZoom = 1.55;
+    const double camDistNorm = 2.8 / followZoom;
+    const double trailDist = 0.36;
+    const double liftUp = 0.12;
+    final ahead = camDistNorm - trailDist;
+
+    final goalTX = camX + ahead * view.fwdX + liftUp * view.upX;
+    final goalTY = camY + ahead * view.fwdY + liftUp * view.upY;
+    final goalTZ = camZ + ahead * view.fwdZ + liftUp * view.upZ;
+
+    if (!smooth) {
+      _rot = view.rot;
+      _zoom = followZoom;
+      _targetX = goalTX;
+      _targetY = goalTY;
+      _targetZ = goalTZ;
+    } else {
+      const double alpha = 0.38;
+      _rot = _Quat.slerp(_rot, view.rot, alpha);
+      _zoom = _zoom + (followZoom - _zoom) * 0.25;
+      _targetX = _targetX + (goalTX - _targetX) * alpha;
+      _targetY = _targetY + (goalTY - _targetY) * alpha;
+      _targetZ = _targetZ + (goalTZ - _targetZ) * alpha;
+    }
+  }
+
+  void _toggleFollowCamera() {
+    setState(() {
+      _followCamera = !_followCamera;
+      if (_followCamera) {
+        _isOrtho = false;
+        _syncFollowCamera(smooth: false);
+      }
+    });
+  }
+
+  @override
   void dispose() {
     _animCtrl.dispose();
     _focusNode.dispose();
@@ -287,6 +440,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
   }
 
   void _animateTo(_Quat targetRot, {double? targetZoom, bool resetTarget = false}) {
+    _followCamera = false;
     _animStartRot = _rot;
     _animEndRot = targetRot.normalized();
     _animStartZoom = _zoom;
@@ -319,6 +473,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
     const double sens = 0.0075;
     final mode = forceMode ?? _orbitMode;
     setState(() {
+      _followCamera = false;
       if (mode == OrbitControlMode.trackball) {
         // True 3-axis Blender Trackball: rotate around screen axis perpendicular to mouse motion
         final mag = math.sqrt(delta.dx * delta.dx + delta.dy * delta.dy);
@@ -358,6 +513,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
       dAngle = (curPos.dx - prevPos.dx) * 0.008;
     }
     setState(() {
+      _followCamera = false;
       _rot = _Quat.fromAxisAngle(0.0, 0.0, 1.0, dAngle) * _rot;
     });
   }
@@ -365,6 +521,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
   void _applyRollDegrees(double deg) {
     if (_animCtrl.isAnimating) _animCtrl.stop();
     setState(() {
+      _followCamera = false;
       _rot = _Quat.fromAxisAngle(0.0, 0.0, 1.0, deg * math.pi / 180.0) * _rot;
     });
   }
@@ -382,6 +539,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
     final dx = screenDelta.dx * normPerPx;
     final dy = screenDelta.dy * normPerPx;
     setState(() {
+      _followCamera = false;
       _targetX += -dx * rxX + dy * upX;
       _targetY += -dx * rxY + dy * upY;
       _targetZ += -dx * rxZ + dy * upZ;
@@ -539,6 +697,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                     if (event is PointerScrollEvent) {
                       if (_animCtrl.isAnimating) _animCtrl.stop();
                       setState(() {
+                        _followCamera = false;
                         final factor = event.scrollDelta.dy > 0 ? 0.89 : 1.12;
                         _zoom = (_zoom * factor).clamp(0.15, 20.0);
                       });
@@ -565,6 +724,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                               pointSize: _pointSize,
                               colorMode: _colorMode,
                               showTrajectory: _showTrajectory,
+                              showCameras: _showCameras,
                               showGrid: _showGrid,
                               showPivotCrosshair: isInteracting,
                               accentColor: cs.primary,
@@ -648,6 +808,16 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
+                            if (widget.cloud.currentPoseMat != null || widget.isRunning) ...[
+                              _hudModeChip(
+                                icon: _followCamera ? Icons.videocam_rounded : Icons.videocam_outlined,
+                                label: _followCamera ? '跟随视角中' : '跟随视角',
+                                tooltip: '锁定 3D 视口与左侧视频拍摄视角完全一致（拖动鼠标随时切回自由视角）',
+                                active: _followCamera,
+                                onTap: _toggleFollowCamera,
+                              ),
+                              const SizedBox(width: 6),
+                            ],
                             _hudModeChip(
                               icon: _orbitMode == OrbitControlMode.trackball
                                   ? Icons.threed_rotation_rounded
@@ -670,6 +840,13 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                             ),
                             const SizedBox(width: 6),
                             _hudButton(Icons.center_focus_strong_rounded, '复位视角 (Home / 双击)', _resetCamera),
+                            const SizedBox(width: 6),
+                            _hudButton(
+                              Icons.photo_camera_front_rounded,
+                              '显示/隐藏拍摄机位与相机视锥',
+                              () => setState(() => _showCameras = !_showCameras),
+                              active: _showCameras,
+                            ),
                             const SizedBox(width: 6),
                             _hudButton(
                               Icons.route_rounded,
@@ -1101,6 +1278,7 @@ class _PointCloudPainter extends CustomPainter {
   final double pointSize;
   final PointColorMode colorMode;
   final bool showTrajectory;
+  final bool showCameras;
   final bool showGrid;
   final bool showPivotCrosshair;
   final Color accentColor;
@@ -1117,6 +1295,7 @@ class _PointCloudPainter extends CustomPainter {
     required this.pointSize,
     required this.colorMode,
     required this.showTrajectory,
+    required this.showCameras,
     required this.showGrid,
     required this.showPivotCrosshair,
     required this.accentColor,
@@ -1131,45 +1310,14 @@ class _PointCloudPainter extends CustomPainter {
     final xyz = cloud.xyz;
     final rgb = cloud.rgb;
 
-    // Compute scene centroid & bounding radius
-    double meanX = 0, meanY = 0, meanZ = 0;
-    double minElev = double.infinity, maxElev = double.negativeInfinity;
+    final bounds = _computeSceneBounds(cloud);
+    final meanX = bounds.meanX;
+    final meanY = bounds.meanY;
+    final meanZ = bounds.meanZ;
+    final radius = bounds.radius;
+    final minElev = bounds.minElev;
+    final maxElev = bounds.maxElev;
     final zIsUp = cloud.georefAligned;
-
-    if (n > 0) {
-      final sampleStep = math.max(1, n ~/ 2000);
-      int cnt = 0;
-      for (int i = 0; i < n; i += sampleStep) {
-        final x = xyz[i * 3];
-        final y = xyz[i * 3 + 1];
-        final z = xyz[i * 3 + 2];
-        meanX += x;
-        meanY += y;
-        meanZ += z;
-        final elev = zIsUp ? z : -y;
-        if (elev < minElev) minElev = elev;
-        if (elev > maxElev) maxElev = elev;
-        cnt++;
-      }
-      meanX /= math.max(cnt, 1);
-      meanY /= math.max(cnt, 1);
-      meanZ /= math.max(cnt, 1);
-    }
-
-    double radius = 1.0;
-    if (n > 0) {
-      final sampleStep = math.max(1, n ~/ 1000);
-      double sumSq = 0;
-      int cnt = 0;
-      for (int i = 0; i < n; i += sampleStep) {
-        final dx = xyz[i * 3] - meanX;
-        final dy = xyz[i * 3 + 1] - meanY;
-        final dz = xyz[i * 3 + 2] - meanZ;
-        sumSq += dx * dx + dy * dy + dz * dz;
-        cnt++;
-      }
-      radius = math.sqrt(sumSq / math.max(cnt, 1)).clamp(0.2, 5000.0);
-    }
 
     final m = rot.toMatrix3();
     final r00 = m[0], r01 = m[1], r02 = m[2];
@@ -1369,8 +1517,157 @@ class _PointCloudPainter extends CustomPainter {
       for (final kf in cloud.keyframes) {
         final o = projectWorld(kf[0], kf[1], kf[2]);
         if (o != null) {
-          canvas.drawCircle(o, 4.0, kfPaint);
+          canvas.drawCircle(o, 3.2, kfPaint);
         }
+      }
+    }
+
+    // Draw 3D Camera Frustums (shooting positions + exact optical axis orientation!) & ZIP Survey Points
+    if (showCameras) {
+      void drawFrustum(List<double> m12, double scale, Color strokeColor, double strokeW, {bool isCurrent = false}) {
+        if (m12.length < 12) return;
+        final tx = m12[3], ty = m12[7], tz = m12[11];
+        // OpenCV c2w axes in raw world space: +X right, +Y down, +Z forward
+        final rx = m12[0], ry = m12[4], rz = m12[8];
+        final dx = m12[1], dy = m12[5], dz = m12[9];
+        final fx = m12[2], fy = m12[6], fz = m12[10];
+
+        final d = scale;
+        final hw = scale * 0.72; // 16:9 horizontal half-width
+        final hh = scale * 0.42; // 16:9 vertical half-height
+
+        final apex = projectWorld(tx, ty, tz);
+        final tl = projectWorld(tx + d * fx - hw * rx - hh * dx, ty + d * fy - hw * ry - hh * dy, tz + d * fz - hw * rz - hh * dz);
+        final tr = projectWorld(tx + d * fx + hw * rx - hh * dx, ty + d * fy + hw * ry - hh * dy, tz + d * fz + hw * rz - hh * dz);
+        final br = projectWorld(tx + d * fx + hw * rx + hh * dx, ty + d * fy + hw * ry + hh * dy, tz + d * fz + hw * rz + hh * dz);
+        final bl = projectWorld(tx + d * fx - hw * rx + hh * dx, ty + d * fy - hw * ry + hh * dy, tz + d * fz - hw * rz + hh * dz);
+        if (apex == null || tl == null || tr == null || br == null || bl == null) return;
+
+        if (isCurrent) {
+          final fillPath = Path()
+            ..moveTo(tl.dx, tl.dy)
+            ..lineTo(tr.dx, tr.dy)
+            ..lineTo(br.dx, br.dy)
+            ..lineTo(bl.dx, bl.dy)
+            ..close();
+          canvas.drawPath(fillPath, Paint()..color = strokeColor.withValues(alpha: 0.16));
+        }
+
+        final linePaint = Paint()
+          ..color = strokeColor
+          ..strokeWidth = strokeW
+          ..strokeCap = StrokeCap.round;
+
+        // 4 rays from camera center to image plane corners
+        canvas.drawLine(apex, tl, linePaint);
+        canvas.drawLine(apex, tr, linePaint);
+        canvas.drawLine(apex, br, linePaint);
+        canvas.drawLine(apex, bl, linePaint);
+        // Image plane rectangle
+        canvas.drawLine(tl, tr, linePaint);
+        canvas.drawLine(tr, br, linePaint);
+        canvas.drawLine(br, bl, linePaint);
+        canvas.drawLine(bl, tl, linePaint);
+
+        // Top-up orientation fin (-Y_cam) so upright/roll orientation is immediately obvious
+        final upTip = projectWorld(
+          tx + d * fx - (hh * 1.45) * dx,
+          ty + d * fy - (hh * 1.45) * dy,
+          tz + d * fz - (hh * 1.45) * dz,
+        );
+        if (upTip != null) {
+          canvas.drawLine(tl, upTip, linePaint);
+          canvas.drawLine(tr, upTip, linePaint);
+        }
+
+        if (isCurrent) {
+          // Glowing optical-axis forward sightline ray showing exact shooting direction
+          final rayEnd = projectWorld(tx + d * 3.2 * fx, ty + d * 3.2 * fy, tz + d * 3.2 * fz);
+          if (rayEnd != null) {
+            canvas.drawLine(
+              apex,
+              rayEnd,
+              Paint()
+                ..color = strokeColor.withValues(alpha: 0.72)
+                ..strokeWidth = 1.6
+                ..strokeCap = StrokeCap.round,
+            );
+          }
+          canvas.drawCircle(apex, 5.2, Paint()..color = strokeColor);
+          canvas.drawCircle(apex, 2.4, Paint()..color = Colors.white);
+        }
+      }
+
+      // Draw keyframe shooting frustums (evenly thinned to <= 48 so long scans stay clean)
+      final kfMats = cloud.keyframeMats;
+      if (kfMats.isNotEmpty) {
+        final step = math.max(1, kfMats.length ~/ 48);
+        final kfScale = radius * 0.055;
+        for (int i = 0; i < kfMats.length; i += step) {
+          final isFirst = i == 0;
+          drawFrustum(
+            kfMats[i],
+            isFirst ? kfScale * 1.35 : kfScale,
+            isFirst ? const Color(0xFF4ADE80) : const Color(0xFFFFB598).withValues(alpha: 0.72),
+            isFirst ? 1.8 : 1.15,
+          );
+        }
+        // Highlight starting shooting position badge at KF 0
+        final p0 = projectWorld(kfMats.first[3], kfMats.first[7], kfMats.first[11]);
+        if (p0 != null) {
+          canvas.drawCircle(p0, 5.5, Paint()..color = const Color(0xFF4ADE80));
+          canvas.drawCircle(
+            p0,
+            8.5,
+            Paint()
+              ..color = const Color(0xFF4ADE80).withValues(alpha: 0.55)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.5,
+          );
+          final tp = TextPainter(
+            text: const TextSpan(
+              text: '起点',
+              style: TextStyle(color: Color(0xFF86EFAC), fontSize: 10, fontWeight: FontWeight.w700),
+            ),
+            textDirection: TextDirection.ltr,
+          )..layout();
+          tp.paint(canvas, p0 + const Offset(10, -6));
+        }
+      }
+
+      // Draw GeoRelief ZIP survey/control photo markers when ENU georef-aligned
+      if (cloud.surveyPoints.isNotEmpty) {
+        final sStep = math.max(1, cloud.surveyPoints.length ~/ 60);
+        final fillP = Paint()..color = const Color(0xFFFBBF24).withValues(alpha: 0.85);
+        final rimP = Paint()
+          ..color = Colors.black.withValues(alpha: 0.7)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.1;
+        for (int i = 0; i < cloud.surveyPoints.length; i += sStep) {
+          final sp = cloud.surveyPoints[i];
+          final o = projectWorld(sp[0], sp[1], sp[2]);
+          if (o != null) {
+            final diamond = Path()
+              ..moveTo(o.dx, o.dy - 4.5)
+              ..lineTo(o.dx + 4.5, o.dy)
+              ..lineTo(o.dx, o.dy + 4.5)
+              ..lineTo(o.dx - 4.5, o.dy)
+              ..close();
+            canvas.drawPath(diamond, fillP);
+            canvas.drawPath(diamond, rimP);
+          }
+        }
+      }
+
+      // Draw current live shooting camera frustum prominently on top
+      if (cloud.currentPoseMat != null && cloud.currentPoseMat!.length >= 12) {
+        drawFrustum(
+          cloud.currentPoseMat!,
+          radius * 0.105,
+          const Color(0xFF22D3EE),
+          2.1,
+          isCurrent: true,
+        );
       }
     }
 
@@ -1428,6 +1725,7 @@ class _PointCloudPainter extends CustomPainter {
       old.pointSize != pointSize ||
       old.colorMode != colorMode ||
       old.showTrajectory != showTrajectory ||
+      old.showCameras != showCameras ||
       old.showGrid != showGrid ||
       old.showPivotCrosshair != showPivotCrosshair;
 }

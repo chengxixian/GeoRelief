@@ -142,6 +142,14 @@ class Sim3PoseGraph:
     def add_keyframe(self, kf_id: int, pose_c2w: np.ndarray) -> None:
         self.poses[kf_id] = np.asarray(pose_c2w, dtype=np.float64).copy()
 
+    def remove_keyframe(self, kf_id: int) -> None:
+        """Cleanly purge a rolled-back poisoned keyframe and all incident edges/priors."""
+        self.poses.pop(kf_id, None)
+        self.gravity_priors.pop(kf_id, None)
+        self.orientation_priors.pop(kf_id, None)
+        self.edges = [e for e in self.edges if e.i != kf_id and e.j != kf_id]
+        self._edge_pairs = {(min(e.i, e.j), max(e.i, e.j)) for e in self.edges}
+
     def has_edge(self, i: int, j: int) -> bool:
         return (min(i, j), max(i, j)) in self._edge_pairs
 
