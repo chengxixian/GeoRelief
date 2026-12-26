@@ -3,10 +3,30 @@
 
 from __future__ import annotations
 
+import gc
 import os
+import threading
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+
+_BACKBONE_LOCK = threading.Lock()
+_CACHED_BACKBONE_KEY: Optional[Tuple[str, str, str]] = None
+_CACHED_BACKBONE_OBJ: Optional["GeometryBackbone"] = None
+
+
+def clear_backbone_cache() -> None:
+    global _CACHED_BACKBONE_KEY, _CACHED_BACKBONE_OBJ
+    with _BACKBONE_LOCK:
+        _CACHED_BACKBONE_KEY = None
+        _CACHED_BACKBONE_OBJ = None
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 if TYPE_CHECKING:
     import torch
@@ -265,6 +285,8 @@ def download_model(
 def delete_model(model_id: str) -> bool:
     import shutil
 
+    if _CACHED_BACKBONE_KEY is not None and _CACHED_BACKBONE_KEY[0] == model_id:
+        clear_backbone_cache()
     target_dir = get_local_model_dir(model_id)
     if target_dir.exists():
         shutil.rmtree(target_dir, ignore_errors=True)
@@ -279,6 +301,7 @@ def create_backbone(
     hf_endpoint: Optional[str] = None,
     allow_noncommercial: bool = False,
 ) -> "GeometryBackbone":
+    global _CACHED_BACKBONE_KEY, _CACHED_BACKBONE_OBJ
     import torch
 
     if device is None:
@@ -293,6 +316,18 @@ def create_backbone(
     else:
         dtype = torch.float32
 
+    cache_key = (model_id, str(device), str(dtype))
+    with _BACKBONE_LOCK:
+        if _CACHED_BACKBONE_KEY == cache_key and _CACHED_BACKBONE_OBJ is not None:
+            return _CACHED_BACKBONE_OBJ
+        # Switching model or device: release old GPU weights cleanly before loading new ones
+        if _CACHED_BACKBONE_OBJ is not None:
+            _CACHED_BACKBONE_KEY = None
+            _CACHED_BACKBONE_OBJ = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
     if not is_model_downloaded(model_id):
         download_model(
             model_id=model_id,
@@ -301,29 +336,35 @@ def create_backbone(
         )
 
     local_dir = get_local_model_dir(model_id)
+    bb: GeometryBackbone
     if model_id in ("da3-small", "da3-base"):
         from .da3_kv import DA3KVBackbone
 
-        return DA3KVBackbone(model_id=model_id, model_dir=local_dir, device=device, dtype=dtype)
-    if model_id == "vggt-omega":
+        bb = DA3KVBackbone(model_id=model_id, model_dir=local_dir, device=device, dtype=dtype)
+    elif model_id == "vggt-omega":
         if not allow_noncommercial:
             raise PermissionError("VGGT-Omega 遵循 FAIR 非商用研究协议，必须显式确认第三方协议开关。")
         _ensure_vggt_omega_package()
         from .vggt_omega_kv import VGGTOmegaKVBackbone
 
-        return VGGTOmegaKVBackbone(model_dir=local_dir, device=device, dtype=dtype)
-    if model_id == "vggt-1b":
+        bb = VGGTOmegaKVBackbone(model_dir=local_dir, device=device, dtype=dtype)
+    elif model_id == "vggt-1b":
         if not allow_noncommercial:
             raise PermissionError("VGGT-1B 遵循 Meta VGGT 协议，必须显式确认第三方协议开关。")
         _ensure_vggt_package()
         from .vggt_kv import VGGTKVBackbone
 
-        return VGGTKVBackbone(model_dir=local_dir, device=device, dtype=dtype)
-    if model_id == "pi3x":
+        bb = VGGTKVBackbone(model_dir=local_dir, device=device, dtype=dtype)
+    elif model_id == "pi3x":
         if not allow_noncommercial:
             raise PermissionError("π³X 权重遵循 CC BY-NC 4.0，必须显式启用非商用确认开关。")
         from .pi3x_kv import Pi3XKVBackbone
 
-        return Pi3XKVBackbone(model_dir=local_dir, device=device, dtype=dtype)
+        bb = Pi3XKVBackbone(model_dir=local_dir, device=device, dtype=dtype)
+    else:
+        raise ValueError(f"Unsupported backbone: {model_id}")
 
-    raise ValueError(f"Unsupported backbone: {model_id}")
+    with _BACKBONE_LOCK:
+        _CACHED_BACKBONE_KEY = cache_key
+        _CACHED_BACKBONE_OBJ = bb
+    return bb

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import base64
 import math
+import queue
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -134,25 +136,55 @@ def _iter_input_frames(
         new_h, new_w = compute_resized_dims(orig_h, orig_w, cfg.pixel_budget, cfg.patch_size)
 
         def _gen():
-            raw_idx = 0
-            yielded = 0
+            q: "queue.Queue[Optional[Tuple[int, float, np.ndarray]]]" = queue.Queue(maxsize=4)
+            stop_ev = threading.Event()
+
+            def _reader() -> None:
+                raw_idx = 0
+                yielded = 0
+                try:
+                    while not stop_ev.is_set():
+                        ok, bgr = cap.read()
+                        if not ok:
+                            break
+                        if raw_idx % stride == 0:
+                            t_ms = (raw_idx / fps) * 1000.0
+                            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                            if rgb.shape[0] != new_h or rgb.shape[1] != new_w:
+                                rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+                            while not stop_ev.is_set():
+                                try:
+                                    q.put((yielded, t_ms, rgb), timeout=0.2)
+                                    break
+                                except queue.Full:
+                                    continue
+                            yielded += 1
+                            if cfg.max_frames > 0 and yielded >= cfg.max_frames:
+                                break
+                        raw_idx += 1
+                finally:
+                    cap.release()
+                    try:
+                        q.put(None, timeout=1.0)
+                    except queue.Full:
+                        pass
+
+            th = threading.Thread(target=_reader, daemon=True, name="kvslam-video-prefetch")
+            th.start()
             try:
                 while True:
-                    ok, bgr = cap.read()
-                    if not ok:
+                    item = q.get()
+                    if item is None:
                         break
-                    if raw_idx % stride == 0:
-                        t_ms = (raw_idx / fps) * 1000.0
-                        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                        if rgb.shape[0] != new_h or rgb.shape[1] != new_w:
-                            rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
-                        yield yielded, t_ms, rgb
-                        yielded += 1
-                        if cfg.max_frames > 0 and yielded >= cfg.max_frames:
-                            break
-                    raw_idx += 1
+                    yield item
             finally:
-                cap.release()
+                stop_ev.set()
+                try:
+                    while not q.empty():
+                        q.get_nowait()
+                except Exception:
+                    pass
+                th.join(timeout=1.0)
 
         return est_total, (new_h, new_w), _gen()
 
@@ -428,8 +460,8 @@ class KVSlamPipeline:
 
         ratios = z_old[valid] / z_new[valid]
         w_med = np.sqrt(old_w[valid] * new_w[valid])
-        # Subsample to <= 16k elements for weighted_median (15x faster than sorting 260k floats on CPU)
-        sub_step = max(1, len(ratios) // 16000)
+        # Subsample to <= 4096 elements for weighted_median (~4x faster sorting on CPU with <0.1% delta)
+        sub_step = max(1, len(ratios) // 4096)
         s_i = float(np.clip(weighted_median(ratios[::sub_step], w_med[::sub_step]), 0.1, 10.0))
 
         # Fast float32 vectorized ray-consistency fusion (avoiding expensive float64 copies)

@@ -23,10 +23,12 @@ Not bundled in GeoRelief GPL-3.0 releases; dynamically imports the user-installe
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+import os
 import types
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -35,7 +37,7 @@ from safetensors.torch import load_file as safetensors_load
 
 from ..geometry import backproject_depth_to_pointmap
 from .base import BackboneCacheResult, BackboneQueryResult, GeometryBackbone, KVCache
-from .da3_kv import _gem_descriptor
+from .da3_kv import _gem_descriptor, _img_fingerprint
 
 
 RopeCosSin = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -67,7 +69,12 @@ class FP8Linear(nn.Module):
     tracking frames for zero extra reduction kernels.
     """
 
-    def __init__(self, linear: nn.Linear, out_dtype: torch.dtype = torch.bfloat16) -> None:
+    def __init__(
+        self,
+        linear: nn.Linear,
+        out_dtype: torch.dtype = torch.bfloat16,
+        empty_shell: bool = False,
+    ) -> None:
         super().__init__()
         self.in_features = linear.in_features
         self.out_features = linear.out_features
@@ -75,20 +82,29 @@ class FP8Linear(nn.Module):
         self._calibrating = True
         self._has_scale = False
 
-        w = linear.weight.detach().float()
-        w_scale = (w.abs().amax().clamp(min=1e-12) / 448.0).to(dtype=torch.float32)
-        w_f8 = (w / w_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        # Store row-major (out, in); .t() produces column-major (in, out) expected by _scaled_mm
-        self.register_buffer("w_f8", w_f8)
-        self.register_buffer("w_scale", w_scale)
-        if linear.bias is not None:
-            eff_bias = linear.bias.detach()
-            # Preserve DINOv3 / VGGT-Omega LinearKMaskedBias zeroed K-bias slice exactly
-            if hasattr(linear, "bias_mask") and linear.bias_mask is not None:
-                eff_bias = eff_bias * linear.bias_mask.detach().to(dtype=eff_bias.dtype)
-            self.register_buffer("bias", eff_bias.to(dtype=out_dtype))
+        if empty_shell:
+            # Zero-cost shell for instant pre-quantized FP8 checkpoint loading (avoids quantizing random weights!)
+            self.register_buffer("w_f8", torch.empty((self.out_features, self.in_features), dtype=torch.float8_e4m3fn))
+            self.register_buffer("w_scale", torch.ones((), dtype=torch.float32))
+            if linear.bias is not None:
+                self.register_buffer("bias", torch.empty((self.out_features,), dtype=out_dtype))
+            else:
+                self.bias = None
         else:
-            self.bias = None
+            w = linear.weight.detach().float()
+            w_scale = (w.abs().amax().clamp(min=1e-12) / 448.0).to(dtype=torch.float32)
+            w_f8 = (w / w_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            # Store row-major (out, in); .t() produces column-major (in, out) expected by _scaled_mm
+            self.register_buffer("w_f8", w_f8)
+            self.register_buffer("w_scale", w_scale)
+            if linear.bias is not None:
+                eff_bias = linear.bias.detach()
+                # Preserve DINOv3 / VGGT-Omega LinearKMaskedBias zeroed K-bias slice exactly
+                if hasattr(linear, "bias_mask") and linear.bias_mask is not None:
+                    eff_bias = eff_bias * linear.bias_mask.detach().to(dtype=eff_bias.dtype)
+                self.register_buffer("bias", eff_bias.to(dtype=out_dtype))
+            else:
+                self.bias = None
         self.register_buffer("x_scale", torch.tensor(1.0 / 448.0, dtype=torch.float32))
         self.register_buffer("inv_x_scale", torch.tensor(448.0, dtype=out_dtype))
 
@@ -123,16 +139,20 @@ class FP8Linear(nn.Module):
         return out.view(*orig_shape[:-1], out.shape[-1])
 
 
-def _quantize_linears_fp8_cpu(module: nn.Module, out_dtype: torch.dtype) -> List[FP8Linear]:
+def _quantize_linears_fp8_cpu(
+    module: nn.Module,
+    out_dtype: torch.dtype,
+    empty_shell: bool = False,
+) -> List[FP8Linear]:
     """Replace eligible Linear layers with FP8Linear on CPU before GPU upload."""
     layers: List[FP8Linear] = []
     for name, child in list(module.named_children()):
         if isinstance(child, nn.Linear) and child.in_features % 16 == 0 and child.out_features % 16 == 0:
-            fp8_mod = FP8Linear(child, out_dtype=out_dtype)
+            fp8_mod = FP8Linear(child, out_dtype=out_dtype, empty_shell=empty_shell)
             setattr(module, name, fp8_mod)
             layers.append(fp8_mod)
         else:
-            layers.extend(_quantize_linears_fp8_cpu(child, out_dtype=out_dtype))
+            layers.extend(_quantize_linears_fp8_cpu(child, out_dtype=out_dtype, empty_shell=empty_shell))
     return layers
 
 
@@ -305,9 +325,14 @@ class VGGTKVBackbone(GeometryBackbone):
         if self._device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = False
             if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
                 torch.backends.cuda.enable_cudnn_sdp(True)
 
+        self._patch_cache: "OrderedDict[bytes, torch.Tensor]" = OrderedDict()
+        self._cg_pool: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
+        self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if self._device.type == "cuda" else None
+        self._cg_disabled: bool = False
         self.model.eval()
 
         # Hardware FP8 quantization on Ada/Hopper/Blackwell (SM >= 8.9): quantize aggregator &
@@ -407,8 +432,9 @@ class VGGTKVBackbone(GeometryBackbone):
         images_01: torch.Tensor,
         kv_in: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
         capture_kv: bool = False,
-    ) -> Tuple[List[Optional[torch.Tensor]], int, torch.Tensor, Dict[int, Tuple[torch.Tensor, torch.Tensor]]]:
-        """Execute VGGT Aggregator with zero-sync 2D RoPE and KV-SLAM Eq. (1) / Eq. (2)."""
+        frame_keys: Optional[List[bytes]] = None,
+    ) -> Tuple[List[Optional[torch.Tensor]], int, torch.Tensor, Dict[int, Tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
+        """Execute VGGT Aggregator with zero-sync 2D RoPE, single-frame patch cache, and KV-SLAM Eq. (1)/(2)."""
         agg = self.model.aggregator
         B, S, C_in, H, W = images_01.shape
 
@@ -416,8 +442,41 @@ class VGGTKVBackbone(GeometryBackbone):
         if self._use_lowp:
             imgs_norm = imgs_norm.to(dtype=self._dtype)
         imgs_flat = imgs_norm.view(B * S, C_in, H, W)
-        # Chunk DINOv2-ViT-Large patch_embed on high-res multi-view batches to cap peak VRAM
-        if B * S > 3 and H * W > 140_000:
+        # Single-frame DINOv2-ViT-L patch_embed LRU cache: skips 83-100% of patch_embed calls during build_cache!
+        if frame_keys is not None and B == 1:
+            cached_list: List[Optional[torch.Tensor]] = []
+            miss_idx: List[int] = []
+            for idx_s, fk in enumerate(frame_keys):
+                ct = self._patch_cache.get(fk)
+                if ct is not None:
+                    self._patch_cache.move_to_end(fk)
+                    cached_list.append(ct.to(device=imgs_flat.device, dtype=imgs_flat.dtype, non_blocking=True))
+                else:
+                    cached_list.append(None)
+                    miss_idx.append(idx_s)
+            if miss_idx:
+                miss_imgs = imgs_flat[miss_idx]
+                if len(miss_idx) > 3 and H * W > 140_000:
+                    pe_chunks = []
+                    for s0 in range(0, len(miss_idx), 2):
+                        out_c = agg.patch_embed(miss_imgs[s0 : s0 + 2])
+                        if isinstance(out_c, dict):
+                            out_c = out_c["x_norm_patchtokens"]
+                        pe_chunks.append(out_c)
+                    miss_toks = torch.cat(pe_chunks, dim=0)
+                else:
+                    miss_toks = agg.patch_embed(miss_imgs)
+                    if isinstance(miss_toks, dict):
+                        miss_toks = miss_toks["x_norm_patchtokens"]
+                for loc_j, idx_s in enumerate(miss_idx):
+                    tok_j = miss_toks[loc_j : loc_j + 1]
+                    cached_list[idx_s] = tok_j
+                    fk = frame_keys[idx_s]
+                    self._patch_cache[fk] = tok_j.detach().cpu()
+                    while len(self._patch_cache) > 48:
+                        self._patch_cache.popitem(last=False)
+            patch_tokens = torch.cat([t for t in cached_list if t is not None], dim=0)
+        elif B * S > 3 and H * W > 140_000:
             pe_chunks = []
             for s0 in range(0, B * S, 2):
                 out_c = agg.patch_embed(imgs_flat[s0 : s0 + 2])
@@ -503,7 +562,7 @@ class VGGTKVBackbone(GeometryBackbone):
                 else:
                     output_list.append(None)
 
-        return output_list, agg.patch_start_idx, descriptors, saved_kv_map
+        return output_list, agg.patch_start_idx, descriptors, saved_kv_map, patch_tokens
 
     def _decode_outputs(
         self,
@@ -582,24 +641,21 @@ class VGGTKVBackbone(GeometryBackbone):
 
     @torch.no_grad()
     def build_cache(self, images_rgb_01: torch.Tensor) -> BackboneCacheResult:
+        frame_keys = [_img_fingerprint(images_rgb_01[i]) for i in range(images_rgb_01.shape[0])]
         imgs_f32 = images_rgb_01.to(device=self._device, dtype=torch.float32, non_blocking=True).unsqueeze(0)
         _, N, _, H, W = imgs_f32.shape
 
-        # Refresh FP8 activation scales on initial builds and every 4th keyframe window
-        # (adapts to scene lighting changes while skipping redundant amax reductions on 75% of KFs)
         if self._fp8_layers:
-            should_cal = (self._build_count < 2) or (self._build_count % 4 == 0)
+            should_cal = (self._build_count < 3) or (self._build_count % 8 == 0)
             self._set_fp8_calibrating(should_cal)
         self._build_count += 1
 
-        # Avoid torch.autocast for native BF16: autocast upcasts LayerNorm/q_norm/k_norm to FP32,
-        # which doubles K-cache VRAM and disables FlashAttention BF16 Tensor Cores!
         use_autocast = self._use_lowp and self._dtype != torch.bfloat16
         with torch.autocast(device_type=self._device.type, dtype=self._dtype, enabled=use_autocast):
-            agg_tokens, ps_idx, descriptors, kv_map = self._run_aggregator_kv(imgs_f32, kv_in=None, capture_kv=True)
+            agg_tokens, ps_idx, descriptors, kv_map, _ = self._run_aggregator_kv(
+                imgs_f32, kv_in=None, capture_kv=True, frame_keys=frame_keys
+            )
 
-        # Save reference camera tokens (1, N, 1, 2048) (~24 KB) so query_cache CameraHead
-        # can perform cross-view self-attention against the cached reference views.
         last_tokens = agg_tokens[-1]
         ref_cam_tokens = last_tokens[:, :, 0:1, :].detach().contiguous() if last_tokens is not None else None
 
@@ -618,37 +674,114 @@ class VGGTKVBackbone(GeometryBackbone):
             kv_cache=cache,
         )
 
+    def _run_query_once(
+        self,
+        imgs_f32: torch.Tensor,
+        kv_layers: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+        ref_cam_tokens: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        use_autocast = self._use_lowp and self._dtype != torch.bfloat16
+        with torch.autocast(device_type=self._device.type, dtype=self._dtype, enabled=use_autocast):
+            agg_tokens, ps_idx, descriptors, _, patch_toks = self._run_aggregator_kv(
+                imgs_f32, kv_in=kv_layers, capture_kv=False, frame_keys=None
+            )
+        poses_c2w, pointmaps, conf, intr = self._decode_outputs(
+            agg_tokens, imgs_f32, ps_idx, ref_cam_tokens=ref_cam_tokens
+        )
+        return poses_c2w[0], pointmaps[0], conf[0], descriptors[0], intr[0], patch_toks
+
     @torch.no_grad()
     def query_cache(self, image_rgb_01: torch.Tensor, kv_cache: KVCache) -> BackboneQueryResult:
+        img_cpu = image_rgb_01[0] if image_rgb_01.ndim == 4 else image_rgb_01
+        fkey = _img_fingerprint(img_cpu)
         img = image_rgb_01.to(device=self._device, dtype=torch.float32, non_blocking=True)
         if img.ndim == 3:
             img = img.unsqueeze(0)
         imgs_f32 = img.unsqueeze(0)
+        _, _, _, H, W = imgs_f32.shape
 
-        # Reuse freshly calibrated FP8 activation scales with zero amax() reduction overhead
         if self._fp8_layers:
             self._set_fp8_calibrating(False)
 
-        use_autocast = self._use_lowp and self._dtype != torch.bfloat16
-        with torch.autocast(device_type=self._device.type, dtype=self._dtype, enabled=use_autocast):
-            agg_tokens, ps_idx, descriptors, _ = self._run_aggregator_kv(
-                imgs_f32, kv_in=kv_cache.layers, capture_kv=False
-            )
-
         ref_cam_tokens = kv_cache.extra.get("ref_cam_tokens")
-        poses_c2w, pointmaps, conf, intr = self._decode_outputs(
-            agg_tokens,
+        if (
+            self._device.type == "cuda"
+            and not self._cg_disabled
+            and H * W <= 140_000
+            and kv_cache.layers
+            and kv_cache.num_ref_views >= 3
+            and isinstance(ref_cam_tokens, torch.Tensor)
+        ):
+            cg_key = (H, W, kv_cache.num_ref_views)
+            entry = self._cg_pool.get(cg_key)
+            if entry is None:
+                try:
+                    while len(self._cg_pool) >= 5:
+                        self._cg_pool.popitem(last=False)
+                    s_img = imgs_f32.clone()
+                    s_kv = {k: (v[0].clone(), v[1].clone()) for k, v in kv_cache.layers.items()}
+                    s_ref = ref_cam_tokens.clone()
+                    cap_s = torch.cuda.Stream()
+                    cap_s.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(cap_s):
+                        _ = self._run_query_once(s_img, s_kv, s_ref)
+                    torch.cuda.current_stream().wait_stream(cap_s)
+                    torch.cuda.synchronize()
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=self._cg_mem_pool, stream=cap_s):
+                        s_out = self._run_query_once(s_img, s_kv, s_ref)
+                    entry = {
+                        "graph": g,
+                        "s_img": s_img,
+                        "s_kv": s_kv,
+                        "s_ref": s_ref,
+                        "s_out": s_out,
+                        "last_kv_id": id(kv_cache),
+                    }
+                    self._cg_pool[cg_key] = entry
+                except Exception:
+                    self._cg_disabled = True
+                    entry = None
+
+            if entry is not None:
+                self._cg_pool.move_to_end(cg_key)
+                entry["s_img"].copy_(imgs_f32, non_blocking=True)
+                if entry["last_kv_id"] != id(kv_cache):
+                    s_kv = entry["s_kv"]
+                    for k, (kr, vr) in kv_cache.layers.items():
+                        s_kv[k][0].copy_(kr, non_blocking=True)
+                        s_kv[k][1].copy_(vr, non_blocking=True)
+                    entry["s_ref"].copy_(ref_cam_tokens, non_blocking=True)
+                    entry["last_kv_id"] = id(kv_cache)
+                entry["graph"].replay()
+                p_out, pm_out, c_out, d_out, k_out, p_toks = entry["s_out"]
+                if fkey not in self._patch_cache:
+                    self._patch_cache[fkey] = p_toks.detach().cpu()
+                    while len(self._patch_cache) > 48:
+                        self._patch_cache.popitem(last=False)
+                return BackboneQueryResult(
+                    pose_c2w=p_out.clone(),
+                    pointmap=pm_out.clone(),
+                    confidence=c_out.clone(),
+                    descriptor=d_out.clone(),
+                    intrinsic=k_out.clone(),
+                )
+
+        p_out, pm_out, c_out, d_out, k_out, p_toks = self._run_query_once(
             imgs_f32,
-            ps_idx,
-            ref_cam_tokens=ref_cam_tokens if isinstance(ref_cam_tokens, torch.Tensor) else None,
+            kv_cache.layers,
+            ref_cam_tokens if isinstance(ref_cam_tokens, torch.Tensor) else None,
         )
-        del agg_tokens
+        if fkey not in self._patch_cache:
+            self._patch_cache[fkey] = p_toks.detach().cpu()
+            while len(self._patch_cache) > 48:
+                self._patch_cache.popitem(last=False)
         return BackboneQueryResult(
-            pose_c2w=poses_c2w[0],
-            pointmap=pointmaps[0],
-            confidence=conf[0],
-            descriptor=descriptors[0],
-            intrinsic=intr[0],
+            pose_c2w=p_out,
+            pointmap=pm_out,
+            confidence=c_out,
+            descriptor=d_out,
+            intrinsic=k_out,
         )
 
     @torch.no_grad()

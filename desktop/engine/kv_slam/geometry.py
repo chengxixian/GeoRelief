@@ -331,8 +331,8 @@ def backproject_depth_to_pointmap(
     return torch.stack([x, y, depth], dim=-1)
 
 
-def compute_match_stride(height: int, width: int, target_pixels: int = 5500) -> int:
-    """Choose resolution-adaptive stride so iterative pointmap matching stays ~5.5k pts (<2ms)."""
+def compute_match_stride(height: int, width: int, target_pixels: int = 2400) -> int:
+    """Choose resolution-adaptive stride so iterative pointmap matching stays ~2.4k pts (<3ms)."""
     return max(2, int(round(math.sqrt(max(float(height * width), 1.0) / float(target_pixels)))))
 
 

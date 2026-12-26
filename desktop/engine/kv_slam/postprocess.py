@@ -43,7 +43,7 @@ def clean_point_cloud(
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
 
     # Pre-cap raw multi-million-point cloud before Open3D conversion for fast <0.5s postprocessing
-    pre_cap = max(max_points * 2, 1_200_000)
+    pre_cap = max(max_points, 550_000)
     if len(points_xyz) > pre_cap:
         pre_step = max(1, len(points_xyz) // pre_cap)
         points_xyz = points_xyz[::pre_step]
@@ -77,9 +77,9 @@ def clean_point_cloud(
         if len(pts) > 1_200_000 and voxel_size > 0:
             pcd = pcd.voxel_down_sample(voxel_size=voxel_size)
         if remove_outliers and len(pcd.points) > 100:
-            # Gentle SOR (std_ratio=2.8) removes isolated floating specks while preserving exact structured
-            # coordinates, sharp RGB colors, and grazing-angle floors/ceilings.
-            pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=12, std_ratio=2.8)
+            # Fast gentle SOR (nb_neighbors=8, std_ratio=2.8) removes isolated floating specks in <0.4s
+            # while preserving exact structured coordinates, sharp RGB colors, and grazing-angle floors/ceilings.
+            pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=8, std_ratio=2.8)
         pts = np.asarray(pcd.points, dtype=np.float32)
         cols = np.clip(np.asarray(pcd.colors) * 255.0, 0, 255).astype(np.uint8)
     except Exception:

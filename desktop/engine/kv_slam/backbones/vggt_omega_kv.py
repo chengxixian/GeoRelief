@@ -24,9 +24,11 @@ Key Architecture & 8 GB GPU Optimizations:
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import os
 import types
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -34,7 +36,7 @@ import torch.nn.functional as F
 
 from ..geometry import backproject_depth_to_pointmap
 from .base import BackboneCacheResult, BackboneQueryResult, GeometryBackbone, KVCache
-from .da3_kv import _gem_descriptor
+from .da3_kv import _gem_descriptor, _img_fingerprint
 from .vggt_kv import (
     FP8Linear,
     _cast_non_fp8_to_dtype,
@@ -120,6 +122,11 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         self._frame_rope_cache: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
         self._dense_pos_cache: Dict[Tuple[int, int, int, int, int, torch.dtype], torch.Tensor] = {}
         self._fp8_layers: List[FP8Linear] = []
+        self._build_count: int = 0
+        self._patch_cache: "OrderedDict[bytes, torch.Tensor]" = OrderedDict()
+        self._cg_pool: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
+        self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if self._device.type == "cuda" else None
+        self._cg_disabled: bool = False
         self.quantization_mode: str = "float32"
 
         try:
@@ -153,64 +160,125 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         if wt_path is None:
             raise FileNotFoundError(f"未在 {model_dir} 找到 VGGT-Omega 权重文件 (vggt_omega_1b_512.pt)")
 
-        self.model = VGGTOmega(
-            patch_size=16,
-            embed_dim=1024,
-            enable_camera=True,
-            enable_depth=True,
-            enable_alignment=False,
-            use_checkpoint=False,
-            autocast=False,
-        )
-
-        if wt_path.suffix == ".safetensors":
-            from safetensors.torch import load_file as safetensors_load
-            state = safetensors_load(str(wt_path), device="cpu")
-        else:
-            state = torch.load(str(wt_path), map_location="cpu", weights_only=True)
-            if isinstance(state, dict):
-                for key in ("model", "state_dict"):
-                    if key in state and isinstance(state[key], dict):
-                        state = state[key]
-                        break
-
-        filtered = {
-            k: v for k, v in state.items()
-            if not k.startswith("text_alignment_head.")
-        }
-        missing, _ = self.model.load_state_dict(filtered, strict=False)
-        del state, filtered
-        if len(missing) > 10:
-            raise RuntimeError(f"VGGT-Omega checkpoint mismatch: {len(missing)} missing keys (e.g. {missing[:3]})")
-
         if self._device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = False
             if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
                 torch.backends.cuda.enable_cudnn_sdp(True)
 
-        self.model.eval()
         use_fp8 = self._use_lowp and self._dtype == torch.bfloat16 and _supports_hardware_fp8(self._device)
-        if use_fp8:
-            self._fp8_layers = _quantize_linears_fp8_cpu(self.model.aggregator, out_dtype=torch.bfloat16)
-            if self.model.camera_head is not None:
-                self._fp8_layers.extend(_quantize_linears_fp8_cpu(self.model.camera_head, out_dtype=torch.bfloat16))
-            _cast_non_fp8_keep_rope_fp32(self.model.aggregator, torch.bfloat16)
-            if self.model.camera_head is not None:
-                _cast_non_fp8_to_dtype(self.model.camera_head, torch.bfloat16)
-            if self.model.dense_head is not None:
-                self.model.dense_head.to(dtype=torch.bfloat16)
-            self.quantization_mode = "fp8_e4m3fn"
-        elif self._use_lowp:
-            _cast_non_fp8_keep_rope_fp32(self.model.aggregator, self._dtype)
-            if self.model.camera_head is not None:
-                self.model.camera_head.to(dtype=self._dtype)
-            if self.model.dense_head is not None:
-                self.model.dense_head.to(dtype=self._dtype)
-            self.quantization_mode = "bfloat16" if self._dtype == torch.bfloat16 else "float16"
-        else:
-            self.model.to(dtype=torch.float32)
-            self.quantization_mode = "float32"
+        fp8_cache_path = wt_path.with_name(wt_path.stem + ".fp8_bf16_v2.pt")
+
+        loaded_from_fp8_cache = False
+        if use_fp8 and fp8_cache_path.is_file():
+            try:
+                # Ultra-fast cold startup (~4.5s vs 27s): build on meta device + empty FP8 shells + exact buffer restore
+                fp8_payload = torch.load(str(fp8_cache_path), map_location="cpu", weights_only=True)
+                if isinstance(fp8_payload, dict) and fp8_payload.get("v") == 2:
+                    with torch.device("meta"):
+                        self.model = VGGTOmega(
+                            patch_size=16,
+                            embed_dim=1024,
+                            enable_camera=True,
+                            enable_depth=True,
+                            enable_alignment=False,
+                            use_checkpoint=False,
+                            autocast=False,
+                        )
+                    self._fp8_layers = _quantize_linears_fp8_cpu(
+                        self.model.aggregator, out_dtype=torch.bfloat16, empty_shell=True
+                    )
+                    if self.model.camera_head is not None:
+                        self._fp8_layers.extend(
+                            _quantize_linears_fp8_cpu(self.model.camera_head, out_dtype=torch.bfloat16, empty_shell=True)
+                        )
+                    self.model.to_empty(device="cpu")
+                    self.model.load_state_dict(fp8_payload["state_dict"], strict=False, assign=True)
+                    # Restore ALL buffers (including persistent=False like _resnet_mean/std & RoPE periods!)
+                    saved_bufs = fp8_payload.get("buffers", {})
+                    for full_name, buf_val in saved_bufs.items():
+                        parts = full_name.split(".")
+                        mod = self.model
+                        for part in parts[:-1]:
+                            mod = getattr(mod, part)
+                        mod._buffers[parts[-1]] = buf_val
+                    del fp8_payload, saved_bufs
+                    for mod in self._fp8_layers:
+                        mod._has_scale = False
+                    self.model.eval()
+                    self.quantization_mode = "fp8_e4m3fn"
+                    loaded_from_fp8_cache = True
+            except Exception:
+                loaded_from_fp8_cache = False
+
+        if not loaded_from_fp8_cache:
+            self.model = VGGTOmega(
+                patch_size=16,
+                embed_dim=1024,
+                enable_camera=True,
+                enable_depth=True,
+                enable_alignment=False,
+                use_checkpoint=False,
+                autocast=False,
+            )
+            self.model.eval()
+            if wt_path.suffix == ".safetensors":
+                from safetensors.torch import load_file as safetensors_load
+                state = safetensors_load(str(wt_path), device="cpu")
+            else:
+                state = torch.load(str(wt_path), map_location="cpu", weights_only=True)
+                if isinstance(state, dict):
+                    for key in ("model", "state_dict"):
+                        if key in state and isinstance(state[key], dict):
+                            state = state[key]
+                            break
+
+            filtered = {
+                k: v for k, v in state.items()
+                if not k.startswith("text_alignment_head.")
+            }
+            missing, _ = self.model.load_state_dict(filtered, strict=False)
+            del state, filtered
+            if len(missing) > 10:
+                raise RuntimeError(f"VGGT-Omega checkpoint mismatch: {len(missing)} missing keys (e.g. {missing[:3]})")
+
+            if use_fp8:
+                self._fp8_layers = _quantize_linears_fp8_cpu(self.model.aggregator, out_dtype=torch.bfloat16)
+                if self.model.camera_head is not None:
+                    self._fp8_layers.extend(_quantize_linears_fp8_cpu(self.model.camera_head, out_dtype=torch.bfloat16))
+                _cast_non_fp8_keep_rope_fp32(self.model.aggregator, torch.bfloat16)
+                if self.model.camera_head is not None:
+                    _cast_non_fp8_to_dtype(self.model.camera_head, torch.bfloat16)
+                if self.model.dense_head is not None:
+                    self.model.dense_head.to(dtype=torch.bfloat16)
+                self.quantization_mode = "fp8_e4m3fn"
+                try:
+                    # Save state_dict + ALL buffers (incl. persistent=False) atomically for ~4s cold restarts!
+                    payload = {
+                        "v": 2,
+                        "state_dict": self.model.state_dict(),
+                        "buffers": {k: v.detach().cpu() for k, v in self.model.named_buffers() if v is not None},
+                    }
+                    tmp_fp8 = fp8_cache_path.with_suffix(".tmp")
+                    torch.save(payload, str(tmp_fp8))
+                    os.replace(str(tmp_fp8), str(fp8_cache_path))
+                    # Remove legacy v1 cache if present
+                    legacy_v1 = wt_path.with_name(wt_path.stem + ".fp8_bf16.pt")
+                    if legacy_v1.is_file():
+                        legacy_v1.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            elif self._use_lowp:
+                _cast_non_fp8_keep_rope_fp32(self.model.aggregator, self._dtype)
+                if self.model.camera_head is not None:
+                    self.model.camera_head.to(dtype=self._dtype)
+                if self.model.dense_head is not None:
+                    self.model.dense_head.to(dtype=self._dtype)
+                self.quantization_mode = "bfloat16" if self._dtype == torch.bfloat16 else "float16"
+            else:
+                self.model.to(dtype=torch.float32)
+                self.quantization_mode = "float32"
 
         if self.model.dense_head is not None:
             self._install_cached_dense_pos_embed(self.model.dense_head)
@@ -266,16 +334,50 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         images_01: torch.Tensor,
         kv_in: Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor]]] = None,
         capture_kv: bool = False,
-    ) -> Tuple[List[Optional[torch.Tensor]], int, torch.Tensor, Dict[int, Tuple[torch.Tensor, torch.Tensor]]]:
-        """Run VGGT-Omega Aggregator with native Global + Register Attention KV-Cache."""
+        frame_keys: Optional[List[bytes]] = None,
+    ) -> Tuple[List[Optional[torch.Tensor]], int, torch.Tensor, Dict[int, Tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
+        """Run VGGT-Omega Aggregator with native Global + Register KV-Cache & single-frame DINOv3 cache."""
         agg = self.model.aggregator
         B, S, C_in, H, W = images_01.shape
 
         imgs_norm = (images_01 - agg._resnet_mean.to(images_01.dtype)) / agg._resnet_std.to(images_01.dtype)
         imgs_flat = imgs_norm.view(B * S, C_in, H, W)
 
-        # Chunk DINOv3 patch_embed on large high-res multi-view batches to bound peak VRAM
-        if B * S > 3 and H * W > 140_000:
+        # Single-frame DINOv3 ViT-L patch_embed LRU cache: skips 83-100% of patch_embed calls during build_cache!
+        if frame_keys is not None and B == 1:
+            cached_list: List[Optional[torch.Tensor]] = []
+            miss_idx: List[int] = []
+            for idx_s, fk in enumerate(frame_keys):
+                ct = self._patch_cache.get(fk)
+                if ct is not None:
+                    self._patch_cache.move_to_end(fk)
+                    cached_list.append(ct.to(device=images_01.device, dtype=images_01.dtype, non_blocking=True))
+                else:
+                    cached_list.append(None)
+                    miss_idx.append(idx_s)
+            if miss_idx:
+                miss_imgs = imgs_flat[miss_idx]
+                if len(miss_idx) > 3 and H * W > 140_000:
+                    chunks = []
+                    for s0 in range(0, len(miss_idx), 2):
+                        oc = agg.patch_embed(miss_imgs[s0 : s0 + 2])
+                        if isinstance(oc, dict):
+                            oc = oc["x_norm_patchtokens"]
+                        chunks.append(oc)
+                    miss_toks = torch.cat(chunks, dim=0)
+                else:
+                    miss_toks = agg.patch_embed(miss_imgs)
+                    if isinstance(miss_toks, dict):
+                        miss_toks = miss_toks["x_norm_patchtokens"]
+                for loc_j, idx_s in enumerate(miss_idx):
+                    tok_j = miss_toks[loc_j : loc_j + 1]
+                    cached_list[idx_s] = tok_j
+                    fk = frame_keys[idx_s]
+                    self._patch_cache[fk] = tok_j.detach().cpu()
+                    while len(self._patch_cache) > 48:
+                        self._patch_cache.popitem(last=False)
+            patch_tokens = torch.cat([t for t in cached_list if t is not None], dim=0)
+        elif B * S > 3 and H * W > 140_000:
             pe_chunks = []
             for s0 in range(0, B * S, 2):
                 out_c = agg.patch_embed(imgs_flat[s0 : s0 + 2])
@@ -354,7 +456,7 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
             else:
                 outputs.append(None)
 
-        return outputs, patch_start, descriptors, saved_kv_map
+        return outputs, patch_start, descriptors, saved_kv_map, patch_tokens
 
     def _run_camera_head_fast(
         self,
@@ -387,15 +489,19 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
 
         depth_chunks: List[torch.Tensor] = []
         conf_chunks: List[torch.Tensor] = []
-        for s_idx in range(S):
+        # Batch DenseHead chunks (3 views at 224/308, 1 at 512) for 2-3x fewer kernel launches in build_cache
+        chunk_sz = 1 if (H * W > 140_000 or S == 1) else min(3, S)
+        for s0 in range(0, S, chunk_sz):
+            s1 = min(s0 + chunk_sz, S)
+            cur_s = s1 - s0
             ms_feats: List[torch.Tensor] = []
             for f_idx, layer_idx in enumerate(dh.intermediate_layer_idx):
                 x = agg_tokens[layer_idx]
                 assert x is not None
-                x = x[:, s_idx : s_idx + 1, patch_token_start:]
-                x = x.reshape(B, -1, x.shape[-1])
+                x = x[:, s0:s1, patch_token_start:]
+                x = x.reshape(B * cur_s, -1, x.shape[-1])
                 x = dh.norm(x)
-                x = x.permute(0, 2, 1).reshape(B, x.shape[-1], patch_h, patch_w)
+                x = x.permute(0, 2, 1).reshape(B * cur_s, x.shape[-1], patch_h, patch_w)
                 x = dh.projects[f_idx](x)
                 x = dh._apply_pos_embed(x, W, H)
                 x = dh.resize_layers[f_idx](x)
@@ -407,8 +513,8 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
             d_logits = F.pixel_shuffle(dh.proj(fused), dh.final_shuffle_factor).permute(0, 2, 3, 1).float()
             c_logits = F.pixel_shuffle(dh.proj_conf(fused), dh.final_shuffle_factor).permute(0, 2, 3, 1).squeeze(-1).float()
 
-            depth_s = torch.exp(d_logits).view(B, 1, *d_logits.shape[1:])
-            conf_s = (1.0 + torch.exp(c_logits)).view(B, 1, *c_logits.shape[1:])
+            depth_s = torch.exp(d_logits).view(B, cur_s, *d_logits.shape[1:])
+            conf_s = (1.0 + torch.exp(c_logits)).view(B, cur_s, *c_logits.shape[1:])
             depth_chunks.append(depth_s)
             conf_chunks.append(conf_s)
 
@@ -445,6 +551,7 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
 
     @torch.no_grad()
     def build_cache(self, images_rgb_01: torch.Tensor) -> BackboneCacheResult:
+        frame_keys = [_img_fingerprint(images_rgb_01[i]) for i in range(images_rgb_01.shape[0])]
         imgs_in = images_rgb_01.to(
             device=self._device,
             dtype=self._dtype if self._use_lowp else torch.float32,
@@ -453,8 +560,12 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         _, N, _, H, W = imgs_in.shape
 
         if self._fp8_layers:
-            self._set_fp8_calibrating(True)
-        agg_tokens, ps_idx, descriptors, kv_map = self._run_aggregator_kv(imgs_in, kv_in=None, capture_kv=True)
+            should_cal = (self._build_count < 3) or (self._build_count % 8 == 0)
+            self._set_fp8_calibrating(should_cal)
+        self._build_count += 1
+        agg_tokens, ps_idx, descriptors, kv_map, _ = self._run_aggregator_kv(
+            imgs_in, kv_in=None, capture_kv=True, frame_keys=frame_keys
+        )
 
         assert agg_tokens[-1] is not None
         ref_cam_reg_tokens = agg_tokens[-1][:, :, :ps_idx].detach()
@@ -477,8 +588,24 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
             kv_cache=cache,
         )
 
+    def _run_query_once(
+        self,
+        imgs_in: torch.Tensor,
+        kv_layers: Dict[int, Tuple[torch.Tensor, torch.Tensor]],
+        ref_cam_reg_tokens: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        agg_tokens, ps_idx, descriptors, _, patch_toks = self._run_aggregator_kv(
+            imgs_in, kv_in=kv_layers, capture_kv=False, frame_keys=None
+        )
+        poses_c2w, pointmaps, conf, intr = self._decode_outputs(
+            agg_tokens, imgs_in, ps_idx, ref_cam_reg_tokens=ref_cam_reg_tokens
+        )
+        return poses_c2w[0], pointmaps[0], conf[0], descriptors[0], intr[0], patch_toks
+
     @torch.no_grad()
     def query_cache(self, image_rgb_01: torch.Tensor, kv_cache: KVCache) -> BackboneQueryResult:
+        img_cpu = image_rgb_01[0] if image_rgb_01.ndim == 4 else image_rgb_01
+        fkey = _img_fingerprint(img_cpu)
         img = image_rgb_01.to(
             device=self._device,
             dtype=self._dtype if self._use_lowp else torch.float32,
@@ -487,22 +614,91 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         if img.ndim == 3:
             img = img.unsqueeze(0)
         imgs_in = img.unsqueeze(0)
+        _, _, _, H, W = imgs_in.shape
 
         if self._fp8_layers:
             self._set_fp8_calibrating(False)
-        agg_tokens, ps_idx, descriptors, _ = self._run_aggregator_kv(imgs_in, kv_in=kv_cache.layers, capture_kv=False)
 
         ref_cam_reg_tokens = kv_cache.extra.get("ref_cam_reg_tokens")
-        poses_c2w, pointmaps, conf, intr = self._decode_outputs(
-            agg_tokens, imgs_in, ps_idx, ref_cam_reg_tokens=ref_cam_reg_tokens
+        # Native CUDA Graph replay with shared workspace pool (skip transient init N_ref <= 2!)
+        if (
+            self._device.type == "cuda"
+            and not self._cg_disabled
+            and H * W <= 140_000
+            and kv_cache.layers
+            and kv_cache.num_ref_views >= 3
+            and isinstance(ref_cam_reg_tokens, torch.Tensor)
+        ):
+            cg_key = (H, W, kv_cache.num_ref_views)
+            entry = self._cg_pool.get(cg_key)
+            if entry is None:
+                try:
+                    while len(self._cg_pool) >= 5:
+                        self._cg_pool.popitem(last=False)
+                    s_img = imgs_in.clone()
+                    s_kv = {k: (v[0].clone(), v[1].clone()) for k, v in kv_cache.layers.items()}
+                    s_ref = ref_cam_reg_tokens.clone()
+                    cap_s = torch.cuda.Stream()
+                    cap_s.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(cap_s):
+                        _ = self._run_query_once(s_img, s_kv, s_ref)
+                    torch.cuda.current_stream().wait_stream(cap_s)
+                    torch.cuda.synchronize()
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=self._cg_mem_pool, stream=cap_s):
+                        s_out = self._run_query_once(s_img, s_kv, s_ref)
+                    entry = {
+                        "graph": g,
+                        "s_img": s_img,
+                        "s_kv": s_kv,
+                        "s_ref": s_ref,
+                        "s_out": s_out,
+                        "last_kv_id": id(kv_cache),
+                    }
+                    self._cg_pool[cg_key] = entry
+                except Exception:
+                    self._cg_disabled = True
+                    entry = None
+
+            if entry is not None:
+                self._cg_pool.move_to_end(cg_key)
+                entry["s_img"].copy_(imgs_in, non_blocking=True)
+                if entry["last_kv_id"] != id(kv_cache):
+                    s_kv = entry["s_kv"]
+                    for k, (kr, vr) in kv_cache.layers.items():
+                        s_kv[k][0].copy_(kr, non_blocking=True)
+                        s_kv[k][1].copy_(vr, non_blocking=True)
+                    entry["s_ref"].copy_(ref_cam_reg_tokens, non_blocking=True)
+                    entry["last_kv_id"] = id(kv_cache)
+                entry["graph"].replay()
+                p_out, pm_out, c_out, d_out, k_out, p_toks = entry["s_out"]
+                if fkey not in self._patch_cache:
+                    self._patch_cache[fkey] = p_toks.detach().cpu()
+                    while len(self._patch_cache) > 48:
+                        self._patch_cache.popitem(last=False)
+                return BackboneQueryResult(
+                    pose_c2w=p_out.clone(),
+                    pointmap=pm_out.clone(),
+                    confidence=c_out.clone(),
+                    descriptor=d_out.clone(),
+                    intrinsic=k_out.clone(),
+                )
+
+        p_out, pm_out, c_out, d_out, k_out, p_toks = self._run_query_once(
+            imgs_in,
+            kv_cache.layers,
+            ref_cam_reg_tokens if isinstance(ref_cam_reg_tokens, torch.Tensor) else None,
         )
-        del agg_tokens
+        if fkey not in self._patch_cache:
+            self._patch_cache[fkey] = p_toks.detach().cpu()
+            while len(self._patch_cache) > 48:
+                self._patch_cache.popitem(last=False)
         return BackboneQueryResult(
-            pose_c2w=poses_c2w[0],
-            pointmap=pointmaps[0],
-            confidence=conf[0],
-            descriptor=descriptors[0],
-            intrinsic=intr[0],
+            pose_c2w=p_out,
+            pointmap=pm_out,
+            confidence=c_out,
+            descriptor=d_out,
+            intrinsic=k_out,
         )
 
     @torch.no_grad()
