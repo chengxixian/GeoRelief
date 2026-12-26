@@ -1,7 +1,7 @@
 name: georelief_desktop
 description: GeoRelief Desktop - KV-SLAM Real-Time Monocular Dense SLAM & Topographic Reconstruction Studio (GNU GPL v3.0)
 publish_to: 'none'
-version: 1.6.0+1
+version: 1.7.0+1
 
 environment:
   sdk: ^3.10.0

@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/chengxixian/GeoRelief/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/Release-v1.6.0-0F766E?style=flat-square&logo=github" alt="Release v1.6.0" /></a>
+  <a href="https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/Release-v1.7.0-0F766E?style=flat-square&logo=github" alt="Release v1.7.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-0D9488?style=flat-square&logo=gnu&logoColor=white" alt="License GPL-3.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Windows-x64-0284C7?style=flat-square" alt="Windows x64" /></a>
@@ -145,12 +145,12 @@ All numbers below are directly measured end-to-end on real handheld field video 
 
 ### One-Click Prebuilt Releases (Recommended)
 
-Download ready-to-use binaries from **[GitHub Releases v1.6.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.6.0)**:
+Download ready-to-use binaries from **[GitHub Releases v1.7.0](https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.0)**:
 
 | Platform | Direct Download | Size | Highlights |
 | :--- | :--- | :---: | :--- |
-| **Android Field App**<br />(Android 8.0+, API 26+) | [**`GeoRelief-v1.6.0-release.apk`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.6.0/GeoRelief-v1.6.0-release.apk) | `13.25 MB` | V2+V3 release-signed (`versionCode = 8`, cert SHA-256 `599491f8…8eab`); direct upgrade over `v1.5.x` with full data retention |
-| **Windows Workstation**<br />(Windows 10/11 x64) | [**`GeoRelief-Desktop-Setup-x64.exe`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.6.0/GeoRelief-Desktop-Setup-x64.exe) | `18.45 MB` | Open-source NSIS 3 per-user installer (**no admin UAC**); **overwrite-safe upgrades** into existing folders (auto-stops app & `:18765` sidecar; preserves settings, models, and venv) |
+| **Android Field App**<br />(Android 8.0+, API 26+) | [**`GeoRelief-v1.7.0-release.apk`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.0/GeoRelief-v1.7.0-release.apk) | `13.25 MB` | V2+V3 release-signed (`versionCode = 9`, cert SHA-256 `599491f8…8eab`); direct upgrade over `v1.5.x / v1.6.x` with full data retention |
+| **Windows Workstation**<br />(Windows 10/11 x64) | [**`GeoRelief-Desktop-Setup-x64.exe`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.0/GeoRelief-Desktop-Setup-x64.exe) | `18.76 MB` | Open-source NSIS 3 per-user installer (**no admin UAC**); **overwrite-safe upgrades** into existing folders (auto-stops app & `:18765` sidecar; preserves settings, models, and venv) |
 
 **3-Step Field-to-3D Workflow:**
 1. **Capture on Android**: Open GeoRelief Camera, toggle **SLAM Scan**, walk smoothly around your site, and export a **Survey ZIP v2** from the Records tab (standard handheld MP4/MOV clips are also supported).
@@ -234,8 +234,9 @@ powershell -ExecutionPolicy Bypass -File desktop/installer/build_installer.ps1 -
 </details>
 
 <details>
-<summary><strong>Android Surveying Highlights &amp; Release History (v1.4.0 – v1.6.0)</strong></summary>
+<summary><strong>Android Surveying Highlights &amp; Release History (v1.4.0 – v1.7.0)</strong></summary>
 
+- **v1.7.0**: **Anti-poisoning 3-axis IMU horizontal/vertical hard gate & active drift stabilization**, freeze-on-LOST global relocalization + automatic poisoned-keyframe rollback; **manual Pause & Time-Travel Keyframe Rewind** (slider rewind + skip glitch frames + live preview resume); **3D camera frustums & ZIP survey markers** + synchronized **Follow-Video** view; Blender-style XYZ quaternion orbit & interactive navigation gizmo; GPU-saturated inference pipeline + leak-free multi-model VRAM unloading; upgraded Android GNSS/barometer/compass fusion & landscape attitude logging.
 - **v1.6.0**: Full KV-SLAM mobile acquisition integration (dual-mode Camera2, EIS-off 30fps video + 15 Hz telemetry + intrinsics, SQLite v4, ZIP v2) and GeoRelief Desktop (Flutter M3E workstation, GPU/CPU switcher, in-app PyTorch setup, RTX 40/50 hardware FP8 acceleration, 9-format export, overwrite-safe NSIS installer).
 - **v1.5.0 / v1.5.1**: Monochrome isometric relief prism adaptive icon; decoupled high-frequency orientation vs. GNSS/baro telemetry streams; Keep-Alive tab shell with `GeoMotion` spring physics; async pre-baked 2D topo canvas & dedicated EGL14 `TextureView` 3D terrain engine.
 - **v1.4.0**: One-click Survey ZIP export/sharing and static control-point MAD outlier rejection + inverse-variance adjustment (≥5 observations).
@@ -288,7 +289,7 @@ GeoRelief/
 ├── README.md / README_EN.md                # Bilingual flagship documentation
 ├── docs/assets/                            # Adaptive dark/light SVG visuals
 ├── app/                                    # Android client (Kotlin + Jetpack Compose M3E + Camera2 + GLES2)
-│   ├── build.gradle.kts                    # v1.6.0 (versionCode 8), minSdk 26, targetSdk 35
+│   ├── build.gradle.kts                    # v1.7.0 (versionCode 9), minSdk 26, targetSdk 35
 │   └── src/main/java/com/georelief/survey/
 │       ├── MainActivity.kt                 # Permissions, Keep-Alive spring tab shell & camera overlay
 │       ├── data/                           # SurveyDatabase (SQLite v4), SlamCaptureWriter, SurveyExporter (ZIP v2), PhotoMetadataHelper
@@ -297,7 +298,7 @@ GeoRelief/
 │       ├── service/                        # SurveyForegroundService (screen-off continuous telemetry)
 │       └── ui/                             # screens/ (Survey, Topo2D, Terrain3D, Records, SurveyCamera), components/, theme/ (4 M3E palettes)
 ├── desktop/
-│   ├── app/                                # Flutter Windows x64 M3E Workstation (1.6.0+1)
+│   ├── app/                                # Flutter Windows x64 M3E Workstation (1.7.0+1)
 │   │   ├── pubspec.yaml
 │   │   └── lib/                            # main.dart, models/, screens/ (workspace, models_export, setup_wizard, settings), services/, state/, theme/, widgets/ (3D viewport, 2D DEM)
 │   ├── engine/                             # Python KV-SLAM + GeoRelief Georeferencing Engine
@@ -338,7 +339,7 @@ If GeoRelief or its KV-SLAM engineering stack assists your research or field dep
 @software{georelief_suite,
   title   = {GeoRelief: Open-Source Mobile Multi-Sensor Terrain Surveying and Real-Time KV-SLAM 3D Reconstruction Suite},
   author  = {GeoRelief Contributors},
-  version = {1.6.0},
+  version = {1.7.0},
   year    = {2026},
   license = {GPL-3.0},
   url     = {https://github.com/chengxixian/GeoRelief}

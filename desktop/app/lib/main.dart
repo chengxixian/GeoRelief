@@ -44,7 +44,7 @@ class _GeoReliefDesktopAppState extends State<GeoReliefDesktopApp> {
       animation: _controller,
       builder: (context, _) {
         return MaterialApp(
-          title: 'GeoRelief Desktop · KV-SLAM 三维测绘工作站',
+          title: 'GeoRelief Desktop v1.7.0 · KV-SLAM 三维测绘工作站',
           debugShowCheckedModeBanner: false,
           themeMode: _controller.themeMode.toFlutter(),
           theme: GeoReliefTheme.build(_controller.palette, Brightness.light),
@@ -105,7 +105,7 @@ class _MainShellState extends State<_MainShell> {
                   style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12, color: cs.onSurface),
                 ),
                 Text(
-                  'KV-SLAM',
+                  'KV-SLAM v1.7.0',
                   style: GeoReliefTheme.monoMetric.copyWith(fontSize: 9.5, color: cs.primary),
                 ),
                 const SizedBox(height: 16),

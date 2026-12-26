@@ -371,7 +371,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Icon(Icons.gavel_rounded, color: cs.primary, size: 20),
                     const SizedBox(width: 8),
                     Text(
-                      '开源协议与学术致谢 (GNU GPL v3.0)',
+                      'GeoRelief Desktop v1.7.0 · 开源协议与学术致谢 (GNU GPL v3.0)',
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
                     ),
                   ],
