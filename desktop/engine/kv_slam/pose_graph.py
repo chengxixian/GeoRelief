@@ -103,8 +103,36 @@ class Sim3PoseGraph:
         self._edge_pairs: set[Tuple[int, int]] = set()
         self.gravity_priors: Dict[int, Tuple[np.ndarray, np.ndarray, float]] = {}
         self.orientation_priors: Dict[int, Tuple[np.ndarray, float]] = {}
+        self.altitude_priors: Dict[int, Tuple[float, np.ndarray, float]] = {}
+        self.position_priors: Dict[int, Tuple[np.ndarray, float]] = {}
         self._next_inf_id: int = 0
         self.pending_updates: int = 0
+
+    def add_altitude_prior(
+        self,
+        kf_id: int,
+        target_rel_z_world: float,
+        g_world: np.ndarray,
+        weight: float = 0.55,
+    ) -> None:
+        """Barometer vertical-elevation prior pinning dot(t_k - t_0, g_world) to curb long-walk scale/height drift."""
+        g = np.asarray(g_world, dtype=np.float64)
+        gn = float(np.linalg.norm(g))
+        if math.isfinite(target_rel_z_world) and gn > 1e-6:
+            self.altitude_priors[kf_id] = (float(target_rel_z_world), g / gn, float(weight))
+            self.pending_updates += 1
+
+    def add_position_prior(
+        self,
+        kf_id: int,
+        target_pos_world: np.ndarray,
+        weight: float = 0.35,
+    ) -> None:
+        """Soft Huber-weighted 3D GNSS position prior curbing long-trajectory monocular scale & position drift."""
+        p = np.asarray(target_pos_world, dtype=np.float64).reshape(3)
+        if np.all(np.isfinite(p)):
+            self.position_priors[kf_id] = (p.copy(), float(weight))
+            self.pending_updates += 1
 
     def add_orientation_prior(
         self,
@@ -147,6 +175,8 @@ class Sim3PoseGraph:
         self.poses.pop(kf_id, None)
         self.gravity_priors.pop(kf_id, None)
         self.orientation_priors.pop(kf_id, None)
+        self.altitude_priors.pop(kf_id, None)
+        self.position_priors.pop(kf_id, None)
         self.edges = [e for e in self.edges if e.i != kf_id and e.j != kf_id]
         self._edge_pairs = {(min(e.i, e.j), max(e.i, e.j)) for e in self.edges}
 
@@ -385,6 +415,49 @@ class Sim3PoseGraph:
                 else:
                     idx3 = np.arange(ci_r, ci_r + 3)
                     rows_l.append(idx3); cols_l.append(idx3); vals_l.append(np.full(3, w_eff_o))
+
+            # Optional 1-DoF Barometer vertical elevation priors (eliminates multi-floor height & scale drift)
+            t_anchor_0 = self.poses[kf_ids[0]][:3, 3]
+            for idx_a, kid in enumerate(kf_ids):
+                if idx_a == 0 or kid not in self.altitude_priors:
+                    continue
+                z_tgt, g_u, w_a = self.altitude_priors[kid]
+                A_k = self.poses[kid][:3, :3]
+                t_k = self.poses[kid][:3, 3]
+                r_z = float(np.dot(t_k - t_anchor_0, g_u)) - z_tgt
+                ar_z = abs(r_z)
+                w_eff_a = w_a * (1.0 if ar_z <= 0.35 else 0.35 / max(ar_z, 1e-12))
+                total_cost += 0.5 * w_eff_a * (r_z * r_z)
+                # Right-perturbation: d(t_k)/d(dv) = A_k => d(r_z)/d(dv) = g_u^T @ A_k
+                j_row = g_u @ A_k  # (3,)
+                ci_t = 7 * idx_a
+                b[ci_t : ci_t + 3] -= w_eff_a * r_z * j_row
+                H_tt = w_eff_a * np.outer(j_row, j_row)
+                if use_dense:
+                    H_dense[ci_t : ci_t + 3, ci_t : ci_t + 3] += H_tt
+                else:
+                    rr, cc = np.meshgrid(np.arange(ci_t, ci_t + 3), np.arange(ci_t, ci_t + 3), indexing="ij")
+                    rows_l.append(rr.ravel()); cols_l.append(cc.ravel()); vals_l.append(H_tt.ravel())
+
+            # Optional 3-DoF fresh high-accuracy GNSS position priors (curbs long-walk monocular scale drift)
+            for idx_p, kid in enumerate(kf_ids):
+                if idx_p == 0 or kid not in self.position_priors:
+                    continue
+                p_tgt, w_p = self.position_priors[kid]
+                A_k = self.poses[kid][:3, :3]
+                t_k = self.poses[kid][:3, 3]
+                r_p = t_k - p_tgt
+                rn_p = float(np.linalg.norm(r_p))
+                w_eff_p = w_p * (1.0 if rn_p <= 0.60 else 0.60 / max(rn_p, 1e-12))
+                total_cost += 0.5 * w_eff_p * (rn_p * rn_p)
+                ci_t = 7 * idx_p
+                b[ci_t : ci_t + 3] -= w_eff_p * (A_k.T @ r_p)
+                H_pp = w_eff_p * (A_k.T @ A_k)
+                if use_dense:
+                    H_dense[ci_t : ci_t + 3, ci_t : ci_t + 3] += H_pp
+                else:
+                    rr, cc = np.meshgrid(np.arange(ci_t, ci_t + 3), np.arange(ci_t, ci_t + 3), indexing="ij")
+                    rows_l.append(rr.ravel()); cols_l.append(cc.ravel()); vals_l.append(H_pp.ravel())
 
             try:
                 if use_dense:

@@ -96,6 +96,7 @@ import com.georelief.survey.data.SlamCaptureWriter
 import com.georelief.survey.domain.fusion.OrientationMath
 import com.georelief.survey.domain.model.CameraAttitudeState
 import com.georelief.survey.domain.model.LiveTelemetry
+import com.georelief.survey.sensor.SlamImuRecorder
 import com.georelief.survey.ui.SurveyViewModel
 import com.georelief.survey.ui.components.RollingCountText
 import com.georelief.survey.ui.components.pressScale
@@ -194,6 +195,7 @@ fun SurveyCameraScreen(
     var slamStartMs by remember { mutableLongStateOf(0L) }
     var activeSlamWriter by remember { mutableStateOf<SlamCaptureWriter?>(null) }
     var activeSlamTarget by remember { mutableStateOf<SurveyViewModel.PreparedSlamTarget?>(null) }
+    var activeImuRecorder by remember { mutableStateOf<SlamImuRecorder?>(null) }
     var flashPulse by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
 
@@ -233,7 +235,8 @@ fun SurveyCameraScreen(
         )
     }
 
-    // 15 Hz synchronized GNSS + Barometer + 3D Attitude logger during KV-SLAM video scan
+    // 30 Hz synchronized GNSS + Barometer + 3D Attitude logger matching 30 FPS video 1:1
+    // (paired with dedicated 100 Hz hardware-timestamped SlamImuRecorder in imu.jsonl!)
     LaunchedEffect(isSlamRecording, activeSlamWriter) {
         val writer = activeSlamWriter
         if (!isSlamRecording || writer == null) return@LaunchedEffect
@@ -256,13 +259,14 @@ fun SurveyCameraScreen(
             count++
             slamSampleCount = count
             slamElapsedSec = ((nowUtc - slamStartMs) / 1000L).toInt().coerceAtLeast(0)
-            delay(66L)
+            delay(33L)
         }
     }
 
     fun finishActiveSlamScan() {
         val writer = activeSlamWriter
         val target = activeSlamTarget
+        val imuRec = activeImuRecorder
         if (!isSlamRecording || writer == null || target == null || isSlamBusy) return
         isSlamBusy = true
         isSlamRecording = false
@@ -270,15 +274,18 @@ fun SurveyCameraScreen(
         val videoH = hwInfo?.videoSize?.height ?: 720
         val started = slamStartMs
         controller.stopSlamRecording { ok ->
+            val imuSamples = imuRec?.stop() ?: 0
             val ended = System.currentTimeMillis()
             val stats = writer.finish(
                 endedAtMs = ended,
                 width = videoW,
                 height = videoH,
-                fps = 30
+                fps = 30,
+                imuSampleCount = imuSamples
             )
             activeSlamWriter = null
             activeSlamTarget = null
+            activeImuRecorder = null
             isSlamBusy = false
             if (ok && stats.videoSizeBytes > 0L) {
                 latestOnSlamFinished(target, started, videoW, videoH, 30, stats)
@@ -294,9 +301,11 @@ fun SurveyCameraScreen(
         onDispose {
             if (isSlamRecording) {
                 runCatching { controller.stopSlamRecordingSync() }
+                runCatching { activeImuRecorder?.stop() }
                 activeSlamWriter?.abortAndCleanup()
                 activeSlamWriter = null
                 activeSlamTarget = null
+                activeImuRecorder = null
             }
             controller.release()
         }
@@ -707,8 +716,11 @@ fun SurveyCameraScreen(
                                         cameraError = "初始化 SLAM 日志失败：${err.message}"
                                         return@launch
                                     }
+                                    val imuRec = SlamImuRecorder(context, writer.imuFile)
+                                    runCatching { imuRec.start() }
                                     activeSlamTarget = target
                                     activeSlamWriter = writer
+                                    activeImuRecorder = imuRec
                                     slamStartMs = startedMs
                                     slamElapsedSec = 0
                                     slamSampleCount = 0
@@ -717,14 +729,22 @@ fun SurveyCameraScreen(
                                         zoomRatio = zoomRatio,
                                         flashMode = flashMode,
                                         orientationHintDeg = recOrient,
+                                        onRecorderStarted = { recMonoNs ->
+                                            writer.markRecorderStarted(recMonoNs)
+                                        },
+                                        onFrameTimestamp = { frameMonoNs ->
+                                            writer.recordVideoFrame(frameMonoNs)
+                                        },
                                         onStarted = {
                                             isSlamBusy = false
                                             isSlamRecording = true
                                         },
                                         onFailed = { errMsg ->
+                                            runCatching { imuRec.stop() }
                                             writer.abortAndCleanup()
                                             activeSlamWriter = null
                                             activeSlamTarget = null
+                                            activeImuRecorder = null
                                             isSlamBusy = false
                                             isSlamRecording = false
                                             cameraError = errMsg
@@ -1349,6 +1369,8 @@ private class Camera2SessionController(
         zoomRatio: Float,
         flashMode: CameraFlashMode,
         orientationHintDeg: Int,
+        onRecorderStarted: (Long) -> Unit = {},
+        onFrameTimestamp: (Long) -> Unit = {},
         onStarted: () -> Unit,
         onFailed: (String) -> Unit
     ) {
@@ -1407,10 +1429,30 @@ private class Camera2SessionController(
                                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                                     // Disable EIS so SLAM lens geometry stays undistorted
                                     set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                                    // Lock steady 30 FPS if supported so frame cadence matches 100 Hz IMU cleanly
+                                    runCatching {
+                                        val chars = cameraManager.getCameraCharacteristics(info.cameraId)
+                                        val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                                        val exact30 = ranges?.firstOrNull { it.lower == 30 && it.upper == 30 }
+                                        if (exact30 != null) {
+                                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, exact30)
+                                        }
+                                    }
                                 }
                                 session.setRepeatingRequest(
                                     req.build(),
                                     object : CameraCaptureSession.CaptureCallback() {
+                                        override fun onCaptureStarted(
+                                            session: CameraCaptureSession,
+                                            request: CaptureRequest,
+                                            timestamp: Long,
+                                            frameNumber: Long
+                                        ) {
+                                            if (isVideoRecording) {
+                                                onFrameTimestamp(timestamp)
+                                            }
+                                        }
+
                                         override fun onCaptureCompleted(
                                             session: CameraCaptureSession,
                                             request: CaptureRequest,
@@ -1424,7 +1466,9 @@ private class Camera2SessionController(
                                     handler
                                 )
                                 recorder.start()
+                                val recMonoNs = SystemClock.elapsedRealtimeNanos()
                                 isVideoRecording = true
+                                onRecorderStarted(recMonoNs)
                                 Handler(context.mainLooper).post { onStarted() }
                             } catch (e: Exception) {
                                 cleanupRecorderQuietly()

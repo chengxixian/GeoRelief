@@ -69,7 +69,13 @@ object SurveyExporter {
             val video = File(dir, sc.videoFileName)
             require(video.isFile && video.length() > 0) { "SLAM 视频缺失 ${sc.captureCode}" }
             slamEntries += "slam/${sc.directoryName}/${sc.videoFileName}" to video
-            for (metaName in listOf(sc.telemetryFileName, sc.intrinsicsFileName, SlamCaptureWriter.MANIFEST_FILE_NAME)) {
+            for (metaName in listOf(
+                sc.telemetryFileName,
+                SlamCaptureWriter.IMU_FILE_NAME,
+                SlamCaptureWriter.FRAMES_FILE_NAME,
+                sc.intrinsicsFileName,
+                SlamCaptureWriter.MANIFEST_FILE_NAME
+            )) {
                 val metaFile = File(dir, metaName)
                 if (metaFile.isFile) {
                     slamEntries += "slam/${sc.directoryName}/$metaName" to metaFile

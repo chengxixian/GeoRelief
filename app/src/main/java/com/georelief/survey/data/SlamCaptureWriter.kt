@@ -55,12 +55,15 @@ data class SlamTelemetrySample(
     val pitchDeg: Double,
     val rollDeg: Double,
     val orientationValid: Boolean,
-    val focalLengthMm: Double?
+    val focalLengthMm: Double?,
+    val gnssUpdateMs: Long = 0L,
+    val speedMps: Float = 0f,
+    val bearingDeg: Float = 0f
 )
 
 /**
- * Writes synchronized KV-SLAM capture bundles (video.mp4 + telemetry.jsonl +
- * camera_intrinsics.json + manifest.json) for GeoRelief Desktop reconstruction.
+ * Writes synchronized KV-SLAM capture bundles (video.mp4 + video_frames.jsonl + imu.jsonl +
+ * telemetry.jsonl + camera_intrinsics.json + manifest.json) for GeoRelief Desktop reconstruction.
  * Uses allocation-light pure Kotlin JSON serialization (zero org.json dependency).
  */
 class SlamCaptureWriter(
@@ -74,11 +77,17 @@ class SlamCaptureWriter(
 ) {
     val videoFile: File = File(captureDir, VIDEO_FILE_NAME)
     val telemetryFile: File = File(captureDir, TELEMETRY_FILE_NAME)
+    val imuFile: File = File(captureDir, IMU_FILE_NAME)
+    val framesFile: File = File(captureDir, FRAMES_FILE_NAME)
     val intrinsicsFile: File = File(captureDir, INTRINSICS_FILE_NAME)
     val manifestFile: File = File(captureDir, MANIFEST_FILE_NAME)
 
     private var writer: BufferedWriter? = null
+    private var framesWriter: BufferedWriter? = null
     private var sampleCount: Int = 0
+    private var videoFrameCount: Int = 0
+    private var recorderStartedMonoNs: Long = 0L
+    private var firstFrameMonoNs: Long = 0L
     private var hasAnyGnss: Boolean = false
     private var effectiveOriginLat: Double = originLat
     private var effectiveOriginLon: Double = originLon
@@ -87,6 +96,29 @@ class SlamCaptureWriter(
         captureDir.mkdirs()
         intrinsicsFile.writeText(buildIntrinsicsJson(intrinsics), Charsets.UTF_8)
         writer = BufferedWriter(OutputStreamWriter(FileOutputStream(telemetryFile, false), Charsets.UTF_8))
+        framesWriter = BufferedWriter(OutputStreamWriter(FileOutputStream(framesFile, false), Charsets.UTF_8))
+    }
+
+    @Synchronized
+    fun markRecorderStarted(monoNs: Long) {
+        if (recorderStartedMonoNs == 0L) {
+            recorderStartedMonoNs = monoNs
+        }
+    }
+
+    @Synchronized
+    fun recordVideoFrame(sensorMonoNs: Long) {
+        val fw = framesWriter ?: return
+        if (firstFrameMonoNs == 0L) {
+            firstFrameMonoNs = sensorMonoNs
+        }
+        val idx = videoFrameCount++
+        val relMs = (sensorMonoNs - firstFrameMonoNs) / 1_000_000.0
+        runCatching {
+            fw.write("{\"i\":$idx,\"t_mono_ns\":$sensorMonoNs,\"t_ms\":${String.format(Locale.US, "%.2f", relMs)}}")
+            fw.newLine()
+            if (videoFrameCount % 30 == 0) fw.flush()
+        }
     }
 
     @Synchronized
@@ -141,12 +173,15 @@ class SlamCaptureWriter(
             pitchDeg = pitchDeg,
             rollDeg = rollDeg,
             orientationValid = orientationValid,
-            focalLengthMm = focalLengthMm
+            focalLengthMm = focalLengthMm,
+            gnssUpdateMs = telemetry.lastUpdateMs,
+            speedMps = telemetry.speedMps,
+            bearingDeg = telemetry.bearingDeg
         )
         w.write(formatTelemetryJsonLine(sample))
         w.newLine()
         sampleCount++
-        if (sampleCount % 15 == 0) {
+        if (sampleCount % 30 == 0) {
             w.flush()
         }
     }
@@ -156,13 +191,19 @@ class SlamCaptureWriter(
         endedAtMs: Long,
         width: Int,
         height: Int,
-        fps: Int
+        fps: Int,
+        imuSampleCount: Int = 0
     ): FinishStats {
         runCatching {
             writer?.flush()
             writer?.close()
         }
         writer = null
+        runCatching {
+            framesWriter?.flush()
+            framesWriter?.close()
+        }
+        framesWriter = null
         val durationMs = (endedAtMs - startedAtMs).coerceAtLeast(0L)
         val videoSize = if (videoFile.isFile) videoFile.length() else 0L
         manifestFile.writeText(
@@ -176,6 +217,11 @@ class SlamCaptureWriter(
                 height = height,
                 fps = fps,
                 telemetrySampleCount = sampleCount,
+                imuSampleCount = imuSampleCount,
+                videoFrameCount = videoFrameCount,
+                startedMonoNs = startedMonoNs,
+                recorderStartedMonoNs = recorderStartedMonoNs,
+                firstFrameMonoNs = firstFrameMonoNs,
                 hasGnssAnchor = hasAnyGnss,
                 originLat = effectiveOriginLat,
                 originLon = effectiveOriginLon,
@@ -197,6 +243,8 @@ class SlamCaptureWriter(
     fun abortAndCleanup() {
         runCatching { writer?.close() }
         writer = null
+        runCatching { framesWriter?.close() }
+        framesWriter = null
         runCatching { captureDir.deleteRecursively() }
     }
 
@@ -212,9 +260,11 @@ class SlamCaptureWriter(
     companion object {
         const val VIDEO_FILE_NAME = "video.mp4"
         const val TELEMETRY_FILE_NAME = "telemetry.jsonl"
+        const val IMU_FILE_NAME = "imu.jsonl"
+        const val FRAMES_FILE_NAME = "video_frames.jsonl"
         const val INTRINSICS_FILE_NAME = "camera_intrinsics.json"
         const val MANIFEST_FILE_NAME = "manifest.json"
-        const val SCHEMA_VERSION = 1
+        const val SCHEMA_VERSION = 2
 
         fun createCaptureDirectoryName(captureCode: String, startedAtMs: Long): String {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(startedAtMs))
@@ -273,6 +323,11 @@ class SlamCaptureWriter(
             if (s.focalLengthMm != null) {
                 fields += "\"focal_mm\":${String.format(Locale.US, "%.3f", s.focalLengthMm)}"
             }
+            if (s.gnssUpdateMs > 0L) {
+                fields += "\"gnss_update_ms\":${s.gnssUpdateMs}"
+            }
+            fields += "\"speed_mps\":${String.format(Locale.US, "%.3f", s.speedMps.toDouble())}"
+            fields += "\"bearing_deg\":${String.format(Locale.US, "%.2f", s.bearingDeg.toDouble())}"
             return "{${fields.joinToString(",")}}"
         }
 
@@ -333,6 +388,11 @@ class SlamCaptureWriter(
             height: Int,
             fps: Int,
             telemetrySampleCount: Int,
+            imuSampleCount: Int = 0,
+            videoFrameCount: Int = 0,
+            startedMonoNs: Long = 0L,
+            recorderStartedMonoNs: Long = 0L,
+            firstFrameMonoNs: Long = 0L,
             hasGnssAnchor: Boolean,
             originLat: Double,
             originLon: Double,
@@ -348,14 +408,21 @@ class SlamCaptureWriter(
                   "started_at_ms": $startedAtMs,
                   "ended_at_ms": $endedAtMs,
                   "duration_ms": $durationMs,
+                  "started_mono_ns": $startedMonoNs,
+                  "recorder_started_mono_ns": $recorderStartedMonoNs,
+                  "first_frame_mono_ns": $firstFrameMonoNs,
                   "width": $width,
                   "height": $height,
                   "fps": $fps,
+                  "video_frame_count": $videoFrameCount,
                   "telemetry_sample_count": $telemetrySampleCount,
+                  "imu_sample_count": $imuSampleCount,
                   "has_gnss_anchor": $hasGnssAnchor,
                   "origin_lat": ${String.format(Locale.US, "%.8f", originLat)},
                   "origin_lon": ${String.format(Locale.US, "%.8f", originLon)},
                   "video_file": ${jStr(VIDEO_FILE_NAME)},
+                  "frames_file": ${jStr(FRAMES_FILE_NAME)},
+                  "imu_file": ${jStr(IMU_FILE_NAME)},
                   "telemetry_file": ${jStr(TELEMETRY_FILE_NAME)},
                   "intrinsics_file": ${jStr(INTRINSICS_FILE_NAME)},
                   "video_size_bytes": $videoSizeBytes

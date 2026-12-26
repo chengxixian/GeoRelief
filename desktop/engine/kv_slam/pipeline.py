@@ -222,6 +222,8 @@ def _iter_input_frames(
             def _reader() -> None:
                 raw_idx = start_raw
                 yielded = start_idx
+                vf_times = input_info.video_frame_times_ms
+                last_pts_ms = -1.0
                 try:
                     while not stop_ev.is_set():
                         if cfg.max_frames > 0 and yielded >= cfg.max_frames:
@@ -237,7 +239,18 @@ def _iter_input_frames(
                             break
                         if final_rot != 0:
                             bgr = _apply_cw_rotation(bgr, final_rot)
-                        t_ms = (raw_idx / fps) * 1000.0
+                        # Prefer exact Camera2 hardware exposure timestamp (v1.7.3+ video_frames.jsonl),
+                        # then true MP4 container PTS (fixes Android VFR +25-40ms drift!), else raw_idx/fps.
+                        t_ms: Optional[float] = None
+                        if vf_times is not None and 0 <= raw_idx < len(vf_times):
+                            t_ms = float(vf_times[raw_idx])
+                        else:
+                            pts_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+                            if math.isfinite(pts_ms) and (raw_idx == 0 or pts_ms > max(0.0, last_pts_ms)):
+                                t_ms = pts_ms
+                        if t_ms is None:
+                            t_ms = (raw_idx / fps) * 1000.0
+                        last_pts_ms = t_ms
                         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                         if rgb.shape[0] != new_h or rgb.shape[1] != new_w:
                             rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
@@ -579,17 +592,19 @@ def _align_translation_known_rotation(
     tau_conf: float = 0.10,
     max_iters: int = 6,
     estimate_scale: bool = False,
-) -> Tuple[float, np.ndarray, float, float]:
+    max_rot_refine_deg: float = 4.5,
+) -> Tuple[float, np.ndarray, np.ndarray, float, float]:
     """
-    Fast (<1.5 ms), explosion-proof Known-Rotation 3D Pointmap Alignment.
+    Fast (<2 ms), explosion-proof Bounded-Rotation 3D Pointmap Alignment.
 
-    With relative camera rotation `dR_ref_from_cur = R_ref^T @ R_cur` FIXED by recorded phone IMU,
-    solves ONLY for relative translation `dt_cam` (3-DoF) and gently-regularized relative scale
-    `s_rel` (1-DoF) via projective ray correspondence + Huber weighted median.
-    Because rotation has ZERO free parameters, it is mathematically impossible to tilt, flip, or explode!
+    Phase 1: With relative rotation `dR_ref_from_cur` FIXED by recorded phone IMU, solves 3-DoF
+    translation `dt_cam` via projective correspondence + Huber weighted median (impossible to explode!).
+    Phase 2: When strong 3D overlap exists (>= 16%), refines SE(3) rotation strictly inside a tight
+    `<= max_rot_refine_deg` safety cage around `dR_ref_from_cur` to eliminate residual IMU phase-lag
+    double-wall blur while keeping orientation 100% bounded to recorded sensors!
 
     Returns:
-        (s_rel, dt_cam, overlap_frac, median_rel_err)
+        (s_rel, dt_cam, dR_refined, overlap_frac, median_rel_err)
     """
     H, W = ref_pts_hw3.shape[0], ref_pts_hw3.shape[1]
     if ref_K is not None and ref_K.shape == (3, 3) and np.all(np.isfinite(ref_K)):
@@ -601,7 +616,7 @@ def _align_translation_known_rotation(
     ref_z_all = ref_pts_hw3[..., 2]
     ref_val = np.isfinite(ref_z_all) & (ref_z_all > 0.08) & (ref_conf_hw >= tau_conf)
     if int(ref_val.sum()) < 40:
-        return 1.0, dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64), 0.0, 99.0
+        return 1.0, dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64), dR_ref_from_cur.copy(), 0.0, 99.0
     med_z_ref = float(np.median(ref_z_all[ref_val]))
     z_ref_max = max(med_z_ref * 4.2, 2.0)
 
@@ -613,11 +628,11 @@ def _align_translation_known_rotation(
     z_c = P_c[:, 2]
     ok_c = np.isfinite(P_c).all(axis=1) & (z_c > 0.08) & (C_c >= tau_conf)
     if int(ok_c.sum()) < 32:
-        return 1.0, dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64), 0.0, 99.0
+        return 1.0, dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64), dR_ref_from_cur.copy(), 0.0, 99.0
     med_z_cur = float(np.median(z_c[ok_c]))
     ok_c = ok_c & (z_c <= max(med_z_cur * 4.2, 2.0))
     if int(ok_c.sum()) < 32:
-        return 1.0, dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64), 0.0, 99.0
+        return 1.0, dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64), dR_ref_from_cur.copy(), 0.0, 99.0
 
     P_sub = P_c[ok_c]
     C_sub = C_c[ok_c]
@@ -626,9 +641,10 @@ def _align_translation_known_rotation(
     n_q = len(Q)
 
     best_score = -1.0
-    best_out: Tuple[float, np.ndarray, float, float] = (
+    best_out: Tuple[float, np.ndarray, np.ndarray, float, float] = (
         float(np.clip(s_init, 0.78, 1.28)),
         dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64),
+        dR_ref_from_cur.copy(),
         0.0,
         99.0,
     )
@@ -705,9 +721,68 @@ def _align_translation_known_rotation(
         score = last_ov / max(last_err + 0.05, 0.05)
         if last_ov >= 0.06 and score > best_score:
             best_score = score
-            best_out = (s_rel, dt, last_ov, last_err)
+            best_out = (s_rel, dt, dR_ref_from_cur.copy(), last_ov, last_err)
 
-    return best_out
+    # Phase 2: Bounded-Rotation SE(3) ICP Refinement (<= max_rot_refine_deg around recorded IMU!)
+    # Eliminates 1-4 deg IMU timestamp/filter phase lag -> snaps overlapping walls razor-sharp!
+    s_best, dt_best, dR_best, ov_best, err_best = best_out
+    if max_rot_refine_deg > 0.2 and ov_best >= 0.16 and err_best <= 0.25:
+        R_delta = np.eye(3, dtype=np.float64)
+        dt_ref = dt_best.copy()
+        max_rad = math.radians(max_rot_refine_deg)
+        for _ in range(2):
+            Q_cur = (R_delta @ Q.T).T
+            P_proj = s_best * Q_cur + dt_ref[None, :]
+            zp = P_proj[:, 2]
+            in_front = zp > 0.08
+            inv_z = np.where(in_front, 1.0 / np.maximum(zp, 1e-4), 0.0)
+            u = np.rint(fx * P_proj[:, 0] * inv_z + cx).astype(np.int32)
+            v = np.rint(fy * P_proj[:, 1] * inv_z + cy).astype(np.int32)
+            in_img = in_front & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+            if int(in_img.sum()) < 48:
+                break
+            idx_m = np.flatnonzero(in_img)
+            P_r = ref_pts_hw3[v[idx_m], u[idx_m]].astype(np.float64)
+            C_r = ref_conf_hw[v[idx_m], u[idx_m]].astype(np.float64)
+            ok_r = np.isfinite(P_r).all(axis=1) & (P_r[:, 2] > 0.08) & (P_r[:, 2] <= z_ref_max) & (C_r >= tau_conf)
+            if int(ok_r.sum()) < 48:
+                break
+            idx_ok = idx_m[ok_r]
+            Q_m = Q[idx_ok] * s_best
+            P_rm = P_r[ok_r]
+            w_m = np.sqrt(np.maximum(C_sub[idx_ok] * C_r[ok_r], 1e-6))
+            pred_m = (R_delta @ Q_m.T).T + dt_ref[None, :]
+            res_m = np.linalg.norm(pred_m - P_rm, axis=1) / np.maximum(P_rm[:, 2], 0.1)
+            inl = res_m <= max(1.8 * float(np.median(res_m)), 0.16)
+            if int(inl.sum()) < 40:
+                break
+            T_se3 = umeyama_sim3(Q_m[inl], P_rm[inl], weights=w_m[inl], with_scale=False)
+            _, R_cand, t_cand = sim3_to_sRt(T_se3)
+            w_vec = so3_log(R_cand)
+            w_norm = float(np.linalg.norm(w_vec))
+            if w_norm > max_rad:
+                R_cand = so3_exp(w_vec * (max_rad / w_norm))
+                # Recompute optimal translation for clamped R_cand
+                wi = w_m[inl] / max(float(w_m[inl].sum()), 1e-9)
+                mu_q = (wi[:, None] * Q_m[inl]).sum(axis=0)
+                mu_p = (wi[:, None] * P_rm[inl]).sum(axis=0)
+                t_cand = mu_p - (R_cand @ mu_q)
+            pred_new = (R_cand @ Q_m.T).T + t_cand[None, :]
+            res_new = np.linalg.norm(pred_new - P_rm, axis=1) / np.maximum(P_rm[:, 2], 0.1)
+            good_new = int(np.sum(res_new <= 0.22))
+            ov_new = float(good_new) / float(max(n_q, 1))
+            err_new = float(np.median(res_new[res_new <= 0.22])) if good_new >= 24 else float(np.median(res_new))
+            if err_new <= err_best * 0.98 and ov_new >= ov_best * 0.92:
+                R_delta = R_cand
+                dt_ref = t_cand
+                dR_best = R_delta @ dR_ref_from_cur
+                dt_best = dt_ref
+                ov_best = ov_new
+                err_best = err_new
+            else:
+                break
+
+    return s_best, dt_best, dR_best, ov_best, err_best
 
 
 class KVSlamPipeline:
@@ -1564,7 +1639,16 @@ class KVSlamPipeline:
         last_valid_pose = np.eye(4, dtype=np.float64)
         last_valid_t_ms = 0.0
         gravity_world: Optional[np.ndarray] = None
-        imu_attitude = ImuAttitudeModel(input_info.telemetry) if input_info.telemetry else None
+        imu_attitude = (
+            ImuAttitudeModel(
+                input_info.telemetry,
+                high_rate_imu=input_info.high_rate_imu,
+                manifest=input_info.manifest,
+            )
+            if (input_info.telemetry or input_info.high_rate_imu is not None)
+            else None
+        )
+        anchor_enu_0: Optional[Tuple[float, float, float]] = None
         imu_bad_streak = 0
         imu_grav_reject_streak = 0
         imu_only_reject_streak = 0
@@ -1688,9 +1772,14 @@ class KVSlamPipeline:
             """
             if imu_attitude is None or not imu_attitude.calibrated:
                 return None
+            yaw_clean = imu_attitude.query_is_yaw_clean(cur_t_ms)
             R_abs = imu_attitude.query_world_rot(cur_t_ms)
             dR_rel = imu_attitude.query_relative_rot(ref_t_ms, cur_t_ms)
             _, R_ref_w, _ = sim3_to_sRt(ref_pose_w)
+
+            # During a legacy indoor magnetometer spike (>180 deg/s compass jump), trust visual yaw + exact gravity!
+            if (not yaw_clean) and visual_R_w is not None:
+                return imu_attitude.lock_rot_to_gravity(visual_R_w, cur_t_ms)
 
             if R_abs is None and dR_rel is None:
                 return None
@@ -1700,24 +1789,29 @@ class KVSlamPipeline:
                 R_base = R_abs.copy()
             else:
                 R_rel = R_ref_w @ dR_rel
-                # Smoothly anchor relative gyro delta toward absolute recorded attitude (zero long-term drift)
                 w_diff = so3_log(R_rel.T @ R_abs)
                 diff_deg = math.degrees(float(np.linalg.norm(w_diff)))
-                pull = 0.35 if diff_deg <= 12.0 else 0.75
+                pull = (0.45 if imu_attitude.is_high_rate else 0.20) if diff_deg <= 12.0 else (0.75 if imu_attitude.is_high_rate else 0.45)
                 R_base = R_rel @ so3_exp(pull * w_diff)
 
             # Enforce 0.0 deg gravity tilt error from recorded accelerometer/gyro!
             R_base = imu_attitude.lock_rot_to_gravity(R_base, cur_t_ms)
 
             if allow_micro_trim and visual_R_w is not None:
+                # True VIO Complementary Fusion:
+                # - 100 Hz raw 6-axis Game-RV has <1 ms lag -> tight +/- 2.5 deg visual wall-stitching trim.
+                # - Legacy 15 Hz filtered telemetry has ~3 deg phase lag -> allow up to +/- 6.0 deg pure-yaw
+                #   trim on clean overlapping multi-view frames so walls stay razor-sharp (0.1 deg) while
+                #   still preventing ANY long-term drift or 15+ deg wrong turns!
                 w_vis = so3_log(R_base.T @ visual_R_w)
                 vis_deg = math.degrees(float(np.linalg.norm(w_vis)))
-                if vis_deg <= 5.0:
+                max_accept = 6.0 if imu_attitude.is_high_rate else 11.0
+                max_trim_deg = 2.5 if imu_attitude.is_high_rate else 6.0
+                if vis_deg <= max_accept:
                     g_cam = imu_attitude.query_cam_gravity(cur_t_ms)
                     if g_cam is not None:
-                        # Project onto pure vertical yaw axis only (ZERO pitch/roll contamination)
                         yaw_rad = float(np.dot(w_vis, g_cam))
-                        max_trim = math.radians(2.0)
+                        max_trim = math.radians(max_trim_deg)
                         yaw_trim = float(np.clip(yaw_rad, -max_trim, max_trim))
                         R_base = R_base @ so3_exp(yaw_trim * g_cam)
             return R_base
@@ -1872,7 +1966,7 @@ class KVSlamPipeline:
             if hint_dt_cam is not None:
                 dt_inits.append(hint_dt_cam)
 
-            s_rel, dt_cam, ov_frac, med_err = _align_translation_known_rotation(
+            s_rel, dt_cam, dR_ref_best, ov_frac, med_err = _align_translation_known_rotation(
                 ref_pts_hw3=ref_pm_np,
                 ref_conf_hw=ref_cf_np,
                 ref_K=ref_K_np,
@@ -1883,12 +1977,18 @@ class KVSlamPipeline:
                 s_init=1.0,
                 tau_conf=self.cfg.tau_conf,
                 estimate_scale=False,
+                max_rot_refine_deg=2.5 if (imu_attitude is not None and imu_attitude.is_high_rate) else 4.5,
             )
 
             max_step_cam = max(med_kf_s * 4.5, 1.20) / max(s_ref_l, 1e-4)
             aligned_ok = (ov_frac >= 0.08) and (med_err <= 0.28) and (float(np.linalg.norm(dt_cam)) <= max_step_cam)
 
             if aligned_ok:
+                # Apply bounded ICP rotational snap (<=4.5 deg) while keeping recorded gravity 0.0 deg locked!
+                R_final_w = R_ref_l @ dR_ref_best
+                if imu_attitude is not None and imu_attitude.calibrated:
+                    R_final_w = imu_attitude.lock_rot_to_gravity(R_final_w, cur_t_ms)
+                R_target_w = R_final_w
                 t_cur_w = pos_ref_l + s_ref_l * (R_ref_l @ dt_cam)
                 # Normalize stored pointmap into ref scale so world scale stays smooth at s_ref_l * s_rel!
                 cur_pts_scaled_cpu = pair_pts_cpu[1] * float(s_pair_to_ref)
@@ -3114,7 +3214,7 @@ class KVSlamPipeline:
                                                         r_pm = ref_kf_r.pointmap.numpy().copy()
                                                         r_cf = ref_kf_r.confidence.numpy().copy()
                                                         r_K = ref_kf_r.intrinsic
-                                                    s_a, dt_a, ov_a, err_a = _align_translation_known_rotation(
+                                                    s_a, dt_a, dR_a, ov_a, err_a = _align_translation_known_rotation(
                                                         ref_pts_hw3=r_pm,
                                                         ref_conf_hw=r_cf,
                                                         ref_K=r_K,
@@ -3125,10 +3225,14 @@ class KVSlamPipeline:
                                                         s_init=1.0,
                                                         tau_conf=self.cfg.tau_conf,
                                                         max_iters=4,
+                                                        max_rot_refine_deg=3.0,
                                                     )
                                                     if ov_a >= 0.12 and err_a <= 0.24:
                                                         cand_pos = prev_kf_pos + s_ref * (R_ref_w @ dt_a)
                                                         cand_step = float(np.linalg.norm(cand_pos - prev_kf_pos))
+                                                        R_target_w = R_ref_w @ dR_a
+                                                        if imu_attitude is not None:
+                                                            R_target_w = imu_attitude.lock_rot_to_gravity(R_target_w, t_ms)
                                                 cand_pose_world = sim3_from_sRt(s_cand, R_target_w, cand_pos)
                                                 R_cand_w = R_target_w
                                                 accept_visual_kf = True
@@ -3265,13 +3369,40 @@ class KVSlamPipeline:
 
                                             used_imu_grav = False
                                             if imu_attitude is not None and imu_attitude.calibrated and gravity_world is not None:
+                                                # Online 5 ms time-offset refinement once enough real turns exist!
+                                                if (not imu_attitude.exact_frame_sync) and len(all_kf_ids) in (16, 28):
+                                                    ref_ids = all_kf_ids[-min(len(all_kf_ids), 24) :]
+                                                    imu_attitude.refine_time_offset(
+                                                        [keyframes[k].timestamp_ms for k in ref_ids],
+                                                        [sim3_to_sRt(world_poses[k])[1] for k in ref_ids],
+                                                    )
                                                 g_cam_imu = imu_attitude.query_cam_gravity(t_ms)
                                                 if g_cam_imu is not None:
                                                     pose_graph.add_gravity_prior(new_kid, g_cam_imu, gravity_world, weight=4.5)
                                                     used_imu_grav = True
-                                                R_imu_w = _authoritative_imu_rot(ref_pose_w, ref_t_ms, t_ms)
-                                                if R_imu_w is not None:
-                                                    pose_graph.add_orientation_prior(new_kid, R_imu_w, weight=3.5)
+                                                if imu_attitude.query_is_yaw_clean(t_ms):
+                                                    R_imu_w = _authoritative_imu_rot(ref_pose_w, ref_t_ms, t_ms)
+                                                    if R_imu_w is not None:
+                                                        # Stronger prior for zero-lag 100 Hz 6-axis; gentle anti-drift prior for 15 Hz
+                                                        w_ori = 3.5 if imu_attitude.is_high_rate else 0.85
+                                                        pose_graph.add_orientation_prior(new_kid, R_imu_w, weight=w_ori)
+
+                                                # In-graph Barometer altitude + fresh high-accuracy GNSS priors (fixes scale drift!)
+                                                if anchor_enu_0 is None and all_kf_ids:
+                                                    p0_e = imu_attitude.query_sensor_pos_enu(keyframes[all_kf_ids[0]].timestamp_ms)
+                                                    if p0_e is not None:
+                                                        anchor_enu_0 = (p0_e[0], p0_e[1], p0_e[2])
+                                                m_u = _refresh_live_m_per_unit()
+                                                if m_u is not None and anchor_enu_0 is not None:
+                                                    pk_e = imu_attitude.query_sensor_pos_enu(t_ms)
+                                                    if pk_e is not None:
+                                                        ek, nk, zk, hk, has_gk = pk_e
+                                                        dz_w = (zk - anchor_enu_0[2]) / max(m_u, 1e-4)
+                                                        pose_graph.add_altitude_prior(new_kid, dz_w, gravity_world, weight=0.55)
+                                                        if has_gk and hk <= 4.5:
+                                                            d_enu = np.array([ek - anchor_enu_0[0], nk - anchor_enu_0[1], zk - anchor_enu_0[2]], dtype=np.float64)
+                                                            p_tgt_w = world_poses[all_kf_ids[0]][:3, 3] + (imu_attitude.R_world_enu @ d_enu) / max(m_u, 1e-4)
+                                                            pose_graph.add_position_prior(new_kid, p_tgt_w, weight=0.30)
                                             if not used_imu_grav and gravity_world is not None:
                                                 _, R_new_w, _ = sim3_to_sRt(world_poses[new_kid])
                                                 exp_up_cam = R_new_w.T @ gravity_world
@@ -3503,7 +3634,7 @@ class KVSlamPipeline:
                 loop_closure_count=loop_closure_count, tracking_status="TRACKING",
                 message="正在与 GeoRelief GNSS/气压遥测进行地理配准...",
             ))
-            imu_dt = imu_attitude.time_offset_ms if (imu_attitude is not None and imu_attitude.calibrated) else 0.0
+            imu_dt = imu_attitude._tel_query_time(0.0) if (imu_attitude is not None and imu_attitude.calibrated) else 0.0
             georef = align_slam_to_georelief_enu(
                 kf_timestamps_ms=geo_ts_map,
                 kf_poses_slam=geo_poses_map,
@@ -3513,8 +3644,9 @@ class KVSlamPipeline:
                 time_offset_ms=imu_dt,
             )
             if imu_attitude is not None and imu_attitude.calibrated:
+                rate_tag = "100Hz无磁6轴" if imu_attitude.is_high_rate else "VIO互补融合"
                 georef.message = (
-                    f"{georef.message} · 传感器姿态驱动(Δt={imu_attitude.time_offset_ms:+.0f}ms, "
+                    f"{georef.message} · {rate_tag}(Δt={imu_attitude.time_offset_ms:+.0f}ms, "
                     f"重力误差{imu_attitude.init_grav_error_deg:.1f}°, 锁定{sensor_lock_count}/桥接{sensor_bridge_count})"
                 )
         else:

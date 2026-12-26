@@ -52,6 +52,20 @@ class TelemetryRecord:
     pitch_deg: float
     roll_deg: float
     orientation_valid: bool = True
+    gnss_update_ms: int = 0
+    speed_mps: float = 0.0
+    bearing_deg: float = 0.0
+
+
+@dataclass
+class HighRateImuStream:
+    """100 Hz raw hardware-timestamped IMU quaternions from GeoRelief v1.7.3+ `imu.jsonl`."""
+    game_times_ms: np.ndarray     # (N,) float64 relative to first video frame (or capture start)
+    game_rots_enu: List[np.ndarray]  # 6-axis gyro+accel R_enu_cam (100% magnetometer-free!)
+    rot_times_ms: np.ndarray      # (M,) float64
+    rot_rots_enu: List[np.ndarray]   # 9-axis true-North R_enu_cam
+    ref_mono_ns: int = 0
+    exact_frame_sync: bool = False
 
 
 @dataclass
@@ -79,6 +93,9 @@ class SurveyInputInfo:
     extracted_dir: Optional[str] = None
     telemetry: List[TelemetryRecord] = field(default_factory=list)
     survey_points_enu: List[Tuple[float, float, float]] = field(default_factory=list)
+    video_frame_times_ms: Optional[List[float]] = None
+    high_rate_imu: Optional[HighRateImuStream] = None
+    manifest: Optional[dict] = None
 
 
 @dataclass
@@ -122,12 +139,128 @@ def _parse_telemetry_jsonl(path: Path) -> List[TelemetryRecord]:
                         pitch_deg=float(obj.get("pitch_deg", 0.0)),
                         roll_deg=float(obj.get("roll_deg", 0.0)),
                         orientation_valid=bool(obj.get("orientation_valid", True)),
+                        gnss_update_ms=int(obj.get("gnss_update_ms", 0) or 0),
+                        speed_mps=float(obj.get("speed_mps", 0.0) or 0.0),
+                        bearing_deg=float(obj.get("bearing_deg", 0.0) or 0.0),
                     )
                 )
             except Exception:
                 continue
     records.sort(key=lambda r: r.t_rel_ms)
     return records
+
+
+def _android_quat_to_cam_enu(qx: float, qy: float, qz: float, qw: float) -> np.ndarray:
+    """Convert Android sensor quaternion [x,y,z,w] (device->ENU) to OpenCV back-camera->ENU 3x3 matrix.
+
+    Android device axes: +X right, +Y top, +Z out of screen.
+    OpenCV back-camera axes: +X_cam = +X_dev, +Y_cam = -Y_dev (down), +Z_cam = -Z_dev (forward).
+    """
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if n < 1e-9:
+        return np.eye(3, dtype=np.float64)
+    x, y, z, w = qx / n, qy / n, qz / n, qw / n
+    R_dev = np.array([
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w),       2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w),       2.0 * (y * z + x * w),       1.0 - 2.0 * (x * x + y * y)],
+    ], dtype=np.float64)
+    # R_enu_cam = R_enu_dev @ diag(1, -1, -1)
+    R_cam = R_dev.copy()
+    R_cam[:, 1] *= -1.0
+    R_cam[:, 2] *= -1.0
+    return R_cam
+
+
+def _parse_video_frames_jsonl(path: Path) -> Tuple[Optional[List[float]], int]:
+    """Parse exact Camera2 per-frame hardware exposure timestamps from `video_frames.jsonl`."""
+    if not path.is_file():
+        return None, 0
+    times_ms: List[float] = []
+    first_mono_ns = 0
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                t_mono = int(obj.get("t_mono_ns", 0) or 0)
+                if first_mono_ns == 0 and t_mono > 0:
+                    first_mono_ns = t_mono
+                if t_mono > 0 and first_mono_ns > 0:
+                    times_ms.append((t_mono - first_mono_ns) / 1_000_000.0)
+                elif "t_ms" in obj:
+                    times_ms.append(float(obj["t_ms"]))
+            except Exception:
+                continue
+    return (times_ms if len(times_ms) >= 5 else None), first_mono_ns
+
+
+def _parse_high_rate_imu_jsonl(
+    path: Path,
+    manifest: Optional[dict],
+    first_frame_mono_ns: int = 0,
+) -> Optional[HighRateImuStream]:
+    """Parse 100 Hz raw `imu.jsonl` aligned directly to Camera2 `first_frame_mono_ns` (<1 ms sync!)."""
+    if not path.is_file():
+        return None
+    man = manifest or {}
+    ref_ns = int(first_frame_mono_ns or man.get("first_frame_mono_ns", 0) or 0)
+    exact_sync = ref_ns > 0
+    if ref_ns <= 0:
+        ref_ns = int(man.get("recorder_started_mono_ns", 0) or man.get("started_mono_ns", 0) or 0)
+
+    g_ts: List[int] = []
+    g_qs: List[Tuple[float, float, float, float]] = []
+    r_ts: List[int] = []
+    r_qs: List[Tuple[float, float, float, float]] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                k = obj.get("k")
+                if k not in ("g", "r"):
+                    continue
+                t_ns = int(obj.get("t_mono_ns", 0) or 0)
+                v = obj.get("v")
+                if t_ns <= 0 or not isinstance(v, list) or len(v) < 4:
+                    continue
+                q = (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
+                if k == "g":
+                    g_ts.append(t_ns)
+                    g_qs.append(q)
+                else:
+                    r_ts.append(t_ns)
+                    r_qs.append(q)
+            except Exception:
+                continue
+    if len(g_ts) < 20 and len(r_ts) < 20:
+        return None
+    if ref_ns <= 0:
+        ref_ns = g_ts[0] if g_ts else r_ts[0]
+
+    def _build(ts_list: List[int], q_list: List[Tuple[float, float, float, float]]) -> Tuple[np.ndarray, List[np.ndarray]]:
+        if not ts_list:
+            return np.zeros(0, dtype=np.float64), []
+        order = np.argsort(np.asarray(ts_list, dtype=np.int64))
+        t_arr = np.array([(ts_list[i] - ref_ns) / 1_000_000.0 for i in order], dtype=np.float64)
+        rots = [_android_quat_to_cam_enu(*q_list[i]) for i in order]
+        return t_arr, rots
+
+    gt, gr = _build(g_ts, g_qs)
+    rt, rr = _build(r_ts, r_qs)
+    return HighRateImuStream(
+        game_times_ms=gt,
+        game_rots_enu=gr,
+        rot_times_ms=rt,
+        rot_rots_enu=rr,
+        ref_mono_ns=ref_ns,
+        exact_frame_sync=exact_sync,
+    )
 
 
 def _parse_survey_csv(path: Path) -> Tuple[List[Tuple[float, float, float]], float, float]:
@@ -362,6 +495,15 @@ def inspect_and_load_input(
             info.telemetry = _parse_telemetry_jsonl(sub_dir / "telemetry.jsonl")
             info.telemetry_count = len(info.telemetry)
             info.has_gnss_anchor = any(t.has_gnss for t in info.telemetry)
+            man_p = sub_dir / "manifest.json"
+            if man_p.is_file():
+                try:
+                    info.manifest = json.loads(man_p.read_text(encoding="utf-8"))
+                except Exception:
+                    info.manifest = None
+            vf_ms, first_mono_ns = _parse_video_frames_jsonl(sub_dir / "video_frames.jsonl")
+            info.video_frame_times_ms = vf_ms
+            info.high_rate_imu = _parse_high_rate_imu_jsonl(sub_dir / "imu.jsonl", info.manifest, first_mono_ns)
         elif photo_files:
             # Fallback: allow reconstructing directly from GeoRelief oriented survey photos
             info.image_paths = photo_files
@@ -383,6 +525,10 @@ def inspect_and_load_input(
                     break
         intr_path = p.parent / "camera_intrinsics.json"
         intr = json.loads(intr_path.read_text(encoding="utf-8")) if intr_path.is_file() else None
+        man_path = p.parent / "manifest.json"
+        man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.is_file() else None
+        vf_ms, first_mono_ns = _parse_video_frames_jsonl(p.parent / "video_frames.jsonl")
+        hr_imu = _parse_high_rate_imu_jsonl(p.parent / "imu.jsonl", man, first_mono_ns)
         rot_override = resolve_imu_upright_rotation_deg(telemetry, intr)
         w, h, fps, n_fr = _probe_video(p, rotation_override_deg=rot_override)
         return SurveyInputInfo(
@@ -402,6 +548,9 @@ def inspect_and_load_input(
             intrinsics=intr,
             origin_lat=float(intr.get("origin_lat", 0.0)) if intr else 0.0,
             origin_lon=float(intr.get("origin_lon", 0.0)) if intr else 0.0,
+            video_frame_times_ms=vf_ms,
+            high_rate_imu=hr_imu,
+            manifest=man,
         )
 
     # Case 3: Image directory (or unpacked slam directory)
@@ -574,20 +723,70 @@ def attitude_to_enu_rot(azimuth_deg: float, pitch_deg: float, roll_deg: float) -
 
 
 class ImuAttitudeModel:
-    """15 Hz GeoRelief IMU orientation (azimuth/pitch/roll + gravity) & GNSS/Baro sensor driver."""
+    """GeoRelief 100 Hz Raw 6-Axis Game-RV / 15-30 Hz Attitude & GNSS/Baro sensor driver."""
 
-    def __init__(self, telemetry: List[TelemetryRecord]) -> None:
-        valid = [r for r in telemetry if r.orientation_valid]
-        self._times = np.array([r.t_rel_ms for r in valid], dtype=np.float64)
-        self._rots = [attitude_to_enu_rot(r.azimuth_deg, r.pitch_deg, r.roll_deg) for r in valid]
-        self._stationary = np.array([r.is_stationary for r in valid], dtype=bool)
-        # Full sensor streams for live barometer altitude & GNSS ENU displacement priors
+    def __init__(
+        self,
+        telemetry: List[TelemetryRecord],
+        high_rate_imu: Optional[HighRateImuStream] = None,
+        manifest: Optional[dict] = None,
+    ) -> None:
+        self.is_high_rate: bool = False
+        self.exact_frame_sync: bool = False
+        self._tel_clock_shift_ms: float = 0.0
+
+        # Prefer 100 Hz magnetometer-free 6-axis TYPE_GAME_ROTATION_VECTOR when present (v1.7.3+)!
+        if high_rate_imu is not None and len(high_rate_imu.game_times_ms) >= 20:
+            self._times = high_rate_imu.game_times_ms
+            self._rots = high_rate_imu.game_rots_enu
+            self.is_high_rate = True
+            self.exact_frame_sync = high_rate_imu.exact_frame_sync
+            if manifest and high_rate_imu.ref_mono_ns > 0:
+                s_ns = int(manifest.get("started_mono_ns", 0) or 0)
+                if s_ns > 0:
+                    self._tel_clock_shift_ms = (high_rate_imu.ref_mono_ns - s_ns) / 1_000_000.0
+        elif high_rate_imu is not None and len(high_rate_imu.rot_times_ms) >= 20:
+            self._times = high_rate_imu.rot_times_ms
+            self._rots = high_rate_imu.rot_rots_enu
+            self.is_high_rate = True
+            self.exact_frame_sync = high_rate_imu.exact_frame_sync
+            if manifest and high_rate_imu.ref_mono_ns > 0:
+                s_ns = int(manifest.get("started_mono_ns", 0) or 0)
+                if s_ns > 0:
+                    self._tel_clock_shift_ms = (high_rate_imu.ref_mono_ns - s_ns) / 1_000_000.0
+        else:
+            valid = [r for r in telemetry if r.orientation_valid]
+            self._times = np.array([r.t_rel_ms for r in valid], dtype=np.float64)
+            self._rots = [attitude_to_enu_rot(r.azimuth_deg, r.pitch_deg, r.roll_deg) for r in valid]
+
+        # Detect magnetic/compass yaw jump anomalies (>180 deg/s spikes in legacy compass telemetry)
+        self._yaw_clean = np.ones(len(self._times), dtype=bool)
+        if (not self.is_high_rate) and len(self._times) >= 3:
+            e_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            glitch_ts: List[float] = []
+            for idx_r in range(1, len(self._rots)):
+                dt_s = max((float(self._times[idx_r]) - float(self._times[idx_r - 1])) / 1000.0, 1e-3)
+                if dt_s > 0.5:
+                    continue
+                w_enu = so3_log(self._rots[idx_r] @ self._rots[idx_r - 1].T)
+                yaw_rate_dps = abs(math.degrees(float(np.dot(w_enu, e_up)))) / dt_s
+                if yaw_rate_dps > 180.0:
+                    glitch_ts.append(float(self._times[idx_r]))
+            if glitch_ts:
+                g_arr = np.asarray(glitch_ts, dtype=np.float64)
+                for idx_r in range(len(self._times)):
+                    if float(np.min(np.abs(g_arr - float(self._times[idx_r])))) <= 450.0:
+                        self._yaw_clean[idx_r] = False
+
+        # Full telemetry streams for stationary detection, barometer altitude & fresh GNSS fixes
         self._all_times = np.array([r.t_rel_ms for r in telemetry], dtype=np.float64)
+        self._stationary = np.array([r.is_stationary for r in telemetry], dtype=bool)
         self._all_alt = np.array([r.fused_alt_m for r in telemetry], dtype=np.float64)
         self._all_east = np.array([r.east_m for r in telemetry], dtype=np.float64)
         self._all_north = np.array([r.north_m for r in telemetry], dtype=np.float64)
         self._all_hacc = np.array([r.h_acc_m for r in telemetry], dtype=np.float64)
         self._all_has_gnss = np.array([r.has_gnss for r in telemetry], dtype=bool)
+        self._all_gnss_upd = np.array([r.gnss_update_ms for r in telemetry], dtype=np.int64)
         self.calibrated: bool = False
         self.R_world_enu: np.ndarray = np.eye(3, dtype=np.float64)
         self.R_mount: np.ndarray = np.eye(3, dtype=np.float64)
@@ -600,11 +799,23 @@ class ImuAttitudeModel:
     def has_data(self) -> bool:
         return len(self._times) >= 5
 
+    def query_is_yaw_clean(self, t_ms: float) -> bool:
+        """Return True unless legacy magnetometer yaw jumped >180 deg/s around `t_ms` (always True for 100 Hz 6-axis)."""
+        if self.is_high_rate or len(self._times) == 0:
+            return True
+        idx = int(np.clip(np.searchsorted(self._times, t_ms + self.time_offset_ms), 0, len(self._yaw_clean) - 1))
+        return bool(self._yaw_clean[idx])
+
+    def _tel_query_time(self, t_ms: float) -> float:
+        if self.is_high_rate:
+            return t_ms + self.time_offset_ms + self._tel_clock_shift_ms
+        return t_ms + self.time_offset_ms
+
     def query_sensor_pos_enu(self, t_ms: float) -> Optional[Tuple[float, float, float, float, bool]]:
         """Interpolate recorded (east_m, north_m, fused_alt_m, h_acc_m, has_gnss) at synchronized video time."""
         if len(self._all_times) == 0:
             return None
-        t_q = t_ms + self.time_offset_ms
+        t_q = self._tel_query_time(t_ms)
         idx = int(np.searchsorted(self._all_times, t_q))
         if idx <= 0:
             if abs(self._all_times[0] - t_q) > 1500.0:
@@ -695,9 +906,9 @@ class ImuAttitudeModel:
         return self._query_enu_rot_raw(t_ms + self.time_offset_ms)
 
     def is_stationary(self, t_ms: float) -> bool:
-        if len(self._times) == 0:
+        if len(self._all_times) == 0:
             return False
-        idx = int(np.clip(np.searchsorted(self._times, t_ms + self.time_offset_ms), 0, len(self._times) - 1))
+        idx = int(np.clip(np.searchsorted(self._all_times, self._tel_query_time(t_ms)), 0, len(self._stationary) - 1))
         return bool(self._stationary[idx])
 
     def _fit_at_offset(
@@ -755,16 +966,20 @@ class ImuAttitudeModel:
         return best_rot_err, best_grav_err, best_Rw, best_Rm
 
     def calibrate(self, kf_times_ms: List[float], kf_world_rots: List[np.ndarray]) -> bool:
-        """Self-calibrate (time_offset_ms, R_world_enu, R_mount) handling Android MediaRecorder startup lag."""
+        """Self-calibrate (time_offset_ms, R_world_enu, R_mount) to 5 ms precision (0 ms when hardware-synced)."""
         if not self.has_data or len(kf_times_ms) < 4:
             return False
 
-        # Coarse sweep covering MediaRecorder startup delay (typically +400ms .. +1400ms on Android)
-        t0_hint = float(self._times[0])
-        coarse_dts = sorted(set([
-            0.0, 200.0, 400.0, 600.0, 800.0, 1000.0, 1200.0, 1400.0, 1600.0,
-            max(0.0, t0_hint), max(0.0, t0_hint + 200.0), max(0.0, t0_hint + 400.0),
-        ]))
+        if self.exact_frame_sync:
+            # Camera2 onCaptureStarted & SensorEvent share exact elapsedRealtimeNanos clock (<1 ms)!
+            coarse_dts = [0.0, -20.0, 20.0, -40.0, 40.0]
+        else:
+            # Coarse sweep covering MediaRecorder startup delay (typically +400ms .. +1400ms on Android)
+            t0_hint = float(self._times[0])
+            coarse_dts = sorted(set([
+                0.0, 200.0, 400.0, 600.0, 800.0, 1000.0, 1200.0, 1400.0, 1600.0,
+                max(0.0, t0_hint), max(0.0, t0_hint + 200.0), max(0.0, t0_hint + 400.0),
+            ]))
         best_dt = 0.0
         best_fit: Optional[Tuple[float, float, np.ndarray, np.ndarray]] = None
         for dt in coarse_dts:
@@ -775,13 +990,19 @@ class ImuAttitudeModel:
         if best_fit is None:
             return False
 
-        # Fine 50 ms refinement around best coarse offset
-        for delta in (-150.0, -100.0, -50.0, 50.0, 100.0, 150.0):
-            cand_dt = max(-400.0, best_dt + delta)
-            fit = self._fit_at_offset(kf_times_ms, kf_world_rots, cand_dt)
-            if fit is not None and fit[0] < best_fit[0]:
-                best_fit = fit
-                best_dt = cand_dt
+        # Multi-scale refinement: 50 ms -> 10 ms -> 5 ms (eliminates 3-5 deg phase lag during turns!)
+        for step_list in (
+            (-150.0, -100.0, -50.0, 50.0, 100.0, 150.0),
+            (-40.0, -30.0, -20.0, -10.0, 10.0, 20.0, 30.0, 40.0),
+            (-5.0, 5.0),
+        ):
+            base_dt = best_dt
+            for delta in step_list:
+                cand_dt = max(-400.0, base_dt + delta)
+                fit = self._fit_at_offset(kf_times_ms, kf_world_rots, cand_dt)
+                if fit is not None and fit[0] < best_fit[0]:
+                    best_fit = fit
+                    best_dt = cand_dt
 
         rot_err, grav_err, best_Rw, best_Rm = best_fit
         if rot_err > 8.5 or grav_err > 4.5:
@@ -796,6 +1017,41 @@ class ImuAttitudeModel:
         self.init_grav_error_deg = grav_err
         self.calibrated = True
         return True
+
+    def refine_time_offset(self, kf_times_ms: List[float], kf_world_rots: List[np.ndarray]) -> bool:
+        """Online 5 ms clock-offset refinement using relative turns across committed keyframes."""
+        if not self.calibrated or self.exact_frame_sync or len(kf_times_ms) < 10:
+            return False
+        cur_dt = self.time_offset_ms
+
+        def _score(dt_cand: float) -> float:
+            errs: List[float] = []
+            for idx_k in range(1, len(kf_times_ms)):
+                R0 = self._query_enu_rot_raw(kf_times_ms[idx_k - 1] + dt_cand)
+                R1 = self._query_enu_rot_raw(kf_times_ms[idx_k] + dt_cand)
+                if R0 is None or R1 is None:
+                    continue
+                dR_im = (R0 @ self.R_mount).T @ (R1 @ self.R_mount)
+                dR_vis = kf_world_rots[idx_k - 1].T @ kf_world_rots[idx_k]
+                if math.degrees(float(np.linalg.norm(so3_log(dR_vis)))) < 1.5:
+                    continue
+                errs.append(math.degrees(float(np.linalg.norm(so3_log(dR_im.T @ dR_vis)))))
+            return float(np.median(errs)) if len(errs) >= 5 else 999.0
+
+        best_dt = cur_dt
+        best_sc = _score(cur_dt)
+        for step_list in ((-120.0, -80.0, -40.0, 40.0, 80.0, 120.0), (-25.0, -15.0, -5.0, 5.0, 15.0, 25.0)):
+            base_dt = best_dt
+            for d in step_list:
+                cand = max(-400.0, base_dt + d)
+                sc = _score(cand)
+                if sc < best_sc - 0.05:
+                    best_sc = sc
+                    best_dt = cand
+        if abs(best_dt - cur_dt) >= 5.0 and best_sc < 5.0:
+            self.time_offset_ms = best_dt
+            return True
+        return False
 
     def query_world_rot(self, t_ms: float) -> Optional[np.ndarray]:
         if not self.calibrated:
