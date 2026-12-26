@@ -37,7 +37,10 @@ class EngineManager extends ChangeNotifier {
     if (line.trim().isEmpty) return;
     logs.add(line);
     if (logs.length > 300) logs.removeAt(0);
-    if (!_disposed) notifyListeners();
+    // Avoid rebuilding the entire Flutter tree on routine uvicorn access logs once ready.
+    if (!_disposed && status != EngineLifecycle.ready) {
+      notifyListeners();
+    }
   }
 
   static bool _isAsciiPath(String path) => path.codeUnits.every((c) => c < 128);

@@ -601,6 +601,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
 
     return Focus(
       focusNode: _focusNode,
+      includeSemantics: false,
       onKeyEvent: _handleKeyEvent,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(24),
@@ -614,9 +615,6 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
             children: [
               // Main 3D viewport interaction canvas
               MouseRegion(
-                onEnter: (_) {
-                  if (!_focusNode.hasFocus) _focusNode.requestFocus();
-                },
                 cursor: _isPanning
                     ? SystemMouseCursors.move
                     : (_isOrbiting || _isRolling)
@@ -916,32 +914,41 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                           }).toList(),
                         ),
                       ),
-                      const Spacer(),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.62),
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text('点径', style: TextStyle(color: Colors.white.withValues(alpha: 0.75), fontSize: 11)),
-                            SizedBox(
-                              width: 100,
-                              child: Slider(
-                                value: _pointSize,
-                                min: 1.0,
-                                max: 5.5,
-                                onChanged: (v) => setState(() => _pointSize = v),
-                              ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Align(
+                          alignment: Alignment.centerRight,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.62),
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
                             ),
-                            Text(
-                              '左键3轴旋转 · Alt+左键/Q·E滚转 · 中/右键平移 · 滚轮缩放 · 点击右上XYZ切轴',
-                              style: TextStyle(color: Colors.white.withValues(alpha: 0.58), fontSize: 10),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text('点径', style: TextStyle(color: Colors.white.withValues(alpha: 0.75), fontSize: 11)),
+                                SizedBox(
+                                  width: 88,
+                                  child: Slider(
+                                    value: _pointSize,
+                                    min: 1.0,
+                                    max: 5.5,
+                                    onChanged: (v) => setState(() => _pointSize = v),
+                                  ),
+                                ),
+                                Flexible(
+                                  child: Text(
+                                    '左键旋转 · Alt+左键/Q·E滚转 · 中/右键平移 · 滚轮缩放',
+                                    style: TextStyle(color: Colors.white.withValues(alpha: 0.58), fontSize: 10),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ],
                             ),
-                          ],
+                          ),
                         ),
                       ),
                     ],
@@ -1136,6 +1143,7 @@ class _BlenderAxisGizmoState extends State<_BlenderAxisGizmo> {
             height: widget.size,
             child: CustomPaint(
               painter: _BlenderAxisGizmoPainter(
+                rot: widget.rot,
                 handles: _projectedHandles(),
                 hovered: _hovered || _dragging,
                 hoveredAxis: _hoveredAxis,
@@ -1149,11 +1157,13 @@ class _BlenderAxisGizmoState extends State<_BlenderAxisGizmo> {
 }
 
 class _BlenderAxisGizmoPainter extends CustomPainter {
+  final _Quat rot;
   final List<({ _AxisSnap axis, Offset pos, double depth })> handles;
   final bool hovered;
   final _AxisSnap? hoveredAxis;
 
   _BlenderAxisGizmoPainter({
+    required this.rot,
     required this.handles,
     required this.hovered,
     required this.hoveredAxis,
@@ -1264,7 +1274,8 @@ class _BlenderAxisGizmoPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _BlenderAxisGizmoPainter old) => true;
+  bool shouldRepaint(covariant _BlenderAxisGizmoPainter old) =>
+      old.rot != rot || old.hovered != hovered || old.hoveredAxis != hoveredAxis;
 }
 
 class _PointCloudPainter extends CustomPainter {

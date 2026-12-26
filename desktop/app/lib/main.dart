@@ -25,6 +25,9 @@ class GeoReliefDesktopApp extends StatefulWidget {
 
 class _GeoReliefDesktopAppState extends State<GeoReliefDesktopApp> {
   final AppController _controller = AppController();
+  GeoPalette? _cachedPalette;
+  ThemeData? _cachedLightTheme;
+  ThemeData? _cachedDarkTheme;
 
   @override
   void initState() {
@@ -38,17 +41,31 @@ class _GeoReliefDesktopAppState extends State<GeoReliefDesktopApp> {
     super.dispose();
   }
 
+  void _ensureThemes() {
+    if (_cachedPalette != _controller.palette || _cachedLightTheme == null || _cachedDarkTheme == null) {
+      _cachedPalette = _controller.palette;
+      _cachedLightTheme = GeoReliefTheme.build(_controller.palette, Brightness.light);
+      _cachedDarkTheme = GeoReliefTheme.build(_controller.palette, Brightness.dark);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: _controller,
       builder: (context, _) {
+        _ensureThemes();
         return MaterialApp(
           title: 'GeoRelief Desktop v1.7.0 · KV-SLAM 三维测绘工作站',
           debugShowCheckedModeBanner: false,
           themeMode: _controller.themeMode.toFlutter(),
-          theme: GeoReliefTheme.build(_controller.palette, Brightness.light),
-          darkTheme: GeoReliefTheme.build(_controller.palette, Brightness.dark),
+          theme: _cachedLightTheme,
+          darkTheme: _cachedDarkTheme,
+          // Guard against Flutter Windows 3.47 AccessibilityBridge (ui::AXTree) null-root crash
+          // triggered by Windows IME/UIA WM_GETOBJECT during live 3D/progress updates.
+          builder: (context, child) => ExcludeSemantics(
+            child: child ?? const SizedBox.shrink(),
+          ),
           home: _MainShell(controller: _controller),
         );
       },

@@ -39,6 +39,7 @@ class AppController extends ChangeNotifier {
 
   WebSocketChannel? _ws;
   Timer? _modelPollTimer;
+  bool _refreshingSystem = false;
   final List<double> _streamXyz = [];
   final List<int> _streamRgb = [];
   final List<List<double>> _streamTraj = [];
@@ -60,7 +61,7 @@ class AppController extends ChangeNotifier {
   void _onEngineChanged() {
     if (engine.status == EngineLifecycle.settingUp) {
       systemInfo = null;
-    } else if (engine.status == EngineLifecycle.ready && systemInfo == null) {
+    } else if (engine.status == EngineLifecycle.ready && systemInfo == null && !_refreshingSystem) {
       refreshSystemAndModels();
     }
     notifyListeners();
@@ -181,6 +182,8 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> refreshSystemAndModels() async {
+    if (_refreshingSystem) return;
+    _refreshingSystem = true;
     try {
       systemInfo = await api.getSystemInfo();
       if (jobConfig.device == 'cuda' && !(systemInfo?.cudaAvailable ?? false)) {
@@ -191,6 +194,8 @@ class AppController extends ChangeNotifier {
     } catch (e) {
       bannerMessage = '读取引擎信息失败: $e';
       notifyListeners();
+    } finally {
+      _refreshingSystem = false;
     }
   }
 
