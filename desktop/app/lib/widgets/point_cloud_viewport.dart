@@ -800,7 +800,6 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
     final cs = Theme.of(context).colorScheme;
     final bg = Color.lerp(cs.surfaceContainerLowest, const Color(0xFF0A100F), 0.72)!;
     final isInteracting = _isPanning || _isOrbiting || _isRolling;
-    final gizmoSize = widget.compact ? 86.0 : 108.0;
 
     return Focus(
       focusNode: _focusNode,
@@ -814,153 +813,183 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
             borderRadius: BorderRadius.circular(24),
             border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.25)),
           ),
-          child: Stack(
-            children: [
-              // Main 3D viewport interaction canvas
-              MouseRegion(
-                cursor: _isPanning
-                    ? SystemMouseCursors.move
-                    : (_isOrbiting || _isRolling)
-                        ? SystemMouseCursors.grabbing
-                        : SystemMouseCursors.grab,
-                child: Listener(
-                  onPointerDown: (event) {
-                    if (!_focusNode.hasFocus) _focusNode.requestFocus();
-                    _activePointer = event.pointer;
-                    _lastPointerPos = event.localPosition;
-                    final isMidOrRight =
-                        (event.buttons & (kMiddleMouseButton | kSecondaryMouseButton)) != 0;
-                    final isShift = HardwareKeyboard.instance.isShiftPressed;
-                    final isAlt = HardwareKeyboard.instance.isAltPressed;
-                    setState(() {
-                      if (isMidOrRight || isShift) {
-                        _isPanning = true;
-                        _isOrbiting = false;
-                        _isRolling = false;
-                      } else if ((event.buttons & kPrimaryMouseButton) != 0) {
-                        if (isAlt) {
-                          _isRolling = true;
-                          _isOrbiting = false;
-                          _isPanning = false;
-                        } else {
-                          _isOrbiting = true;
-                          _isRolling = false;
-                          _isPanning = false;
-                        }
-                      }
-                    });
-                  },
-                  onPointerMove: (event) {
-                    if (_activePointer != event.pointer) return;
-                    final prevPos = _lastPointerPos ?? event.localPosition;
-                    _lastPointerPos = event.localPosition;
-                    final isMidOrRight =
-                        (event.buttons & (kMiddleMouseButton | kSecondaryMouseButton)) != 0;
-                    final isShift = HardwareKeyboard.instance.isShiftPressed;
-                    final isAlt = HardwareKeyboard.instance.isAltPressed;
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final nextSize = Size(constraints.maxWidth, constraints.maxHeight);
+              final sizeChanged = (nextSize.width - _viewportSize.width).abs() > 1.0 ||
+                  (nextSize.height - _viewportSize.height).abs() > 1.0;
+              _viewportSize = nextSize;
+              if (_useD3D && widget.cloud.count > 0 && (sizeChanged || !_d3dRenderInFlight)) {
+                WidgetsBinding.instance.addPostFrameCallback((_) => _scheduleD3DRender());
+              }
+              final isNarrow = nextSize.width < 700;
+              final isVeryNarrow = nextSize.width < 520;
+              final gizmoSize = widget.compact ? 82.0 : (isNarrow ? 88.0 : 104.0);
 
-                    if (_isPanning || isMidOrRight || isShift) {
-                      if (!_isPanning) setState(() => _isPanning = true);
-                      _panOrbitTarget(event.delta);
-                    } else if (_isRolling || isAlt) {
-                      if (!_isRolling) setState(() => _isRolling = true);
-                      _applyRollFromPointer(prevPos, event.localPosition);
-                    } else if (_isOrbiting || (event.buttons & kPrimaryMouseButton) != 0) {
-                      if (!_isOrbiting) setState(() => _isOrbiting = true);
-                      final locked = _effectiveAxisLock();
-                      if (locked != null) {
-                        _applySingleAxisDrag(locked, event.delta);
-                      } else {
-                        _applyOrbitDelta(event.delta);
-                      }
-                    }
-                  },
-                  onPointerUp: (event) {
-                    if (_activePointer == event.pointer) {
-                      _activePointer = null;
-                      _lastPointerPos = null;
-                      if (_isPanning || _isOrbiting || _isRolling) {
+              return Stack(
+                children: [
+                  // Main 3D viewport interaction canvas
+                  MouseRegion(
+                    cursor: _isPanning
+                        ? SystemMouseCursors.move
+                        : (_isOrbiting || _isRolling)
+                            ? SystemMouseCursors.grabbing
+                            : SystemMouseCursors.grab,
+                    child: Listener(
+                      onPointerDown: (event) {
+                        if (!_focusNode.hasFocus) _focusNode.requestFocus();
+                        _activePointer = event.pointer;
+                        _lastPointerPos = event.localPosition;
+                        final isMidOrRight =
+                            (event.buttons & (kMiddleMouseButton | kSecondaryMouseButton)) != 0;
+                        final isShift = HardwareKeyboard.instance.isShiftPressed;
+                        final isAlt = HardwareKeyboard.instance.isAltPressed;
                         setState(() {
-                          _isPanning = false;
-                          _isOrbiting = false;
-                          _isRolling = false;
-                          _lockedAxisDeltaDeg = 0.0;
-                        });
-                      }
-                    }
-                  },
-                  onPointerCancel: (event) {
-                    if (_activePointer == event.pointer) {
-                      _activePointer = null;
-                      _lastPointerPos = null;
-                      setState(() {
-                        _isPanning = false;
-                        _isOrbiting = false;
-                        _isRolling = false;
-                      });
-                    }
-                  },
-                  onPointerSignal: (event) {
-                    if (event is PointerScrollEvent) {
-                      if (_animCtrl.isAnimating) _animCtrl.stop();
-                      setState(() {
-                        _followCamera = false;
-                        final factor = event.scrollDelta.dy > 0 ? 0.89 : 1.12;
-                        _zoom = (_zoom * factor).clamp(0.15, 20.0);
-                      });
-                    }
-                  },
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.translucent,
-                    onDoubleTap: _resetCamera,
-                    onSecondaryTapDown: (_) {},
-                    child: LayoutBuilder(
-                      builder: (context, constraints) {
-                        final nextSize = Size(constraints.maxWidth, constraints.maxHeight);
-                        final sizeChanged = (nextSize.width - _viewportSize.width).abs() > 1.0 ||
-                            (nextSize.height - _viewportSize.height).abs() > 1.0;
-                        _viewportSize = nextSize;
-                        if (_useD3D) {
-                          if (widget.cloud.count > 0 && (sizeChanged || !_d3dRenderInFlight)) {
-                            WidgetsBinding.instance.addPostFrameCallback((_) => _scheduleD3DRender());
+                          if (isMidOrRight || isShift) {
+                            _isPanning = true;
+                            _isOrbiting = false;
+                            _isRolling = false;
+                          } else if ((event.buttons & kPrimaryMouseButton) != 0) {
+                            if (isAlt) {
+                              _isRolling = true;
+                              _isOrbiting = false;
+                              _isPanning = false;
+                            } else {
+                              _isOrbiting = true;
+                              _isRolling = false;
+                              _isPanning = false;
+                            }
                           }
-                          return Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              // Layer 1: Floor XYZ grid behind the hardware point cloud
-                              if (_showGrid)
-                                RepaintBoundary(
-                                  child: CustomPaint(
-                                    size: Size.infinite,
-                                    painter: _PointCloudPainter(
-                                      cloud: widget.cloud,
-                                      rot: _rot,
-                                      zoom: _zoom,
-                                      isOrtho: _isOrtho,
-                                      targetX: _targetX,
-                                      targetY: _targetY,
-                                      targetZ: _targetZ,
-                                      pointSize: _pointSize,
-                                      colorMode: _colorMode,
-                                      showTrajectory: false,
-                                      showCameras: false,
-                                      showGrid: true,
-                                      showPivotCrosshair: false,
-                                      drawPoints: false,
-                                      isStreaming: widget.isRunning,
-                                      accentColor: cs.primary,
-                                      tertiaryColor: cs.tertiary,
+                        });
+                      },
+                      onPointerMove: (event) {
+                        if (_activePointer != event.pointer) return;
+                        final prevPos = _lastPointerPos ?? event.localPosition;
+                        _lastPointerPos = event.localPosition;
+                        final isMidOrRight =
+                            (event.buttons & (kMiddleMouseButton | kSecondaryMouseButton)) != 0;
+                        final isShift = HardwareKeyboard.instance.isShiftPressed;
+                        final isAlt = HardwareKeyboard.instance.isAltPressed;
+
+                        if (_isPanning || isMidOrRight || isShift) {
+                          if (!_isPanning) setState(() => _isPanning = true);
+                          _panOrbitTarget(event.delta);
+                        } else if (_isRolling || isAlt) {
+                          if (!_isRolling) setState(() => _isRolling = true);
+                          _applyRollFromPointer(prevPos, event.localPosition);
+                        } else if (_isOrbiting || (event.buttons & kPrimaryMouseButton) != 0) {
+                          if (!_isOrbiting) setState(() => _isOrbiting = true);
+                          final locked = _effectiveAxisLock();
+                          if (locked != null) {
+                            _applySingleAxisDrag(locked, event.delta);
+                          } else {
+                            _applyOrbitDelta(event.delta);
+                          }
+                        }
+                      },
+                      onPointerUp: (event) {
+                        if (_activePointer == event.pointer) {
+                          _activePointer = null;
+                          _lastPointerPos = null;
+                          if (_isPanning || _isOrbiting || _isRolling) {
+                            setState(() {
+                              _isPanning = false;
+                              _isOrbiting = false;
+                              _isRolling = false;
+                              _lockedAxisDeltaDeg = 0.0;
+                            });
+                          }
+                        }
+                      },
+                      onPointerCancel: (event) {
+                        if (_activePointer == event.pointer) {
+                          _activePointer = null;
+                          _lastPointerPos = null;
+                          setState(() {
+                            _isPanning = false;
+                            _isOrbiting = false;
+                            _isRolling = false;
+                          });
+                        }
+                      },
+                      onPointerSignal: (event) {
+                        if (event is PointerScrollEvent) {
+                          if (_animCtrl.isAnimating) _animCtrl.stop();
+                          setState(() {
+                            _followCamera = false;
+                            final factor = event.scrollDelta.dy > 0 ? 0.89 : 1.12;
+                            _zoom = (_zoom * factor).clamp(0.15, 20.0);
+                          });
+                        }
+                      },
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        onDoubleTap: _resetCamera,
+                        onSecondaryTapDown: (_) {},
+                        child: _useD3D
+                            ? Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  // Layer 1: Floor XYZ grid behind the hardware point cloud
+                                  if (_showGrid)
+                                    RepaintBoundary(
+                                      child: CustomPaint(
+                                        size: Size.infinite,
+                                        painter: _PointCloudPainter(
+                                          cloud: widget.cloud,
+                                          rot: _rot,
+                                          zoom: _zoom,
+                                          isOrtho: _isOrtho,
+                                          targetX: _targetX,
+                                          targetY: _targetY,
+                                          targetZ: _targetZ,
+                                          pointSize: _pointSize,
+                                          colorMode: _colorMode,
+                                          showTrajectory: false,
+                                          showCameras: false,
+                                          showGrid: true,
+                                          showPivotCrosshair: false,
+                                          drawPoints: false,
+                                          isStreaming: widget.isRunning,
+                                          accentColor: cs.primary,
+                                          tertiaryColor: cs.tertiary,
+                                        ),
+                                      ),
+                                    ),
+                                  // Layer 2: Native Direct3D 11 Hardware Point Cloud Texture (iGPU preferred!)
+                                  if (widget.cloud.count > 0)
+                                    Texture(
+                                      textureId: _d3dHandle!.textureId,
+                                      filterQuality: FilterQuality.low,
+                                    ),
+                                  // Layer 3: Trajectory, 3D camera frustums, survey diamonds & pivot crosshair on top
+                                  RepaintBoundary(
+                                    child: CustomPaint(
+                                      size: Size.infinite,
+                                      painter: _PointCloudPainter(
+                                        cloud: widget.cloud,
+                                        rot: _rot,
+                                        zoom: _zoom,
+                                        isOrtho: _isOrtho,
+                                        targetX: _targetX,
+                                        targetY: _targetY,
+                                        targetZ: _targetZ,
+                                        pointSize: _pointSize,
+                                        colorMode: _colorMode,
+                                        showTrajectory: _showTrajectory,
+                                        showCameras: _showCameras,
+                                        showGrid: false,
+                                        showPivotCrosshair: isInteracting,
+                                        drawPoints: false,
+                                        isStreaming: widget.isRunning,
+                                        accentColor: cs.primary,
+                                        tertiaryColor: cs.tertiary,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              // Layer 2: Native Direct3D 11 Hardware Point Cloud Texture (iGPU preferred!)
-                              if (widget.cloud.count > 0)
-                                Texture(
-                                  textureId: _d3dHandle!.textureId,
-                                  filterQuality: FilterQuality.low,
-                                ),
-                              // Layer 3: Trajectory, 3D camera frustums, survey diamonds & pivot crosshair on top
-                              RepaintBoundary(
+                                ],
+                              )
+                            : RepaintBoundary(
                                 child: CustomPaint(
                                   size: Size.infinite,
                                   painter: _PointCloudPainter(
@@ -975,358 +1004,342 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                     colorMode: _colorMode,
                                     showTrajectory: _showTrajectory,
                                     showCameras: _showCameras,
-                                    showGrid: false,
+                                    showGrid: _showGrid,
                                     showPivotCrosshair: isInteracting,
-                                    drawPoints: false,
+                                    drawPoints: true,
                                     isStreaming: widget.isRunning,
                                     accentColor: cs.primary,
                                     tertiaryColor: cs.tertiary,
                                   ),
                                 ),
                               ),
-                            ],
-                          );
-                        }
-                        return RepaintBoundary(
-                          child: CustomPaint(
-                            size: Size.infinite,
-                            painter: _PointCloudPainter(
-                              cloud: widget.cloud,
-                              rot: _rot,
-                              zoom: _zoom,
-                              isOrtho: _isOrtho,
-                              targetX: _targetX,
-                              targetY: _targetY,
-                              targetZ: _targetZ,
-                              pointSize: _pointSize,
-                              colorMode: _colorMode,
-                              showTrajectory: _showTrajectory,
-                              showCameras: _showCameras,
-                              showGrid: _showGrid,
-                              showPivotCrosshair: isInteracting,
-                              drawPoints: true,
-                              isStreaming: widget.isRunning,
-                              accentColor: cs.primary,
-                              tertiaryColor: cs.tertiary,
-                            ),
-                          ),
-                        );
-                      },
+                      ),
                     ),
                   ),
-                ),
-              ),
 
-              // Empty placeholder
-              if (widget.cloud.count == 0)
-                IgnorePointer(
-                  child: Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.view_in_ar_rounded, size: 46, color: cs.primary.withValues(alpha: 0.55)),
-                        const SizedBox(height: 10),
-                        Text(
-                          '三维点云实时视口',
-                          style: TextStyle(color: Colors.white.withValues(alpha: 0.85), fontWeight: FontWeight.w600, fontSize: 15),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '导入测区 ZIP 或视频并启动 KV-SLAM 后将实时渲染稠密点云与相机轨迹',
-                          style: TextStyle(color: Colors.white.withValues(alpha: 0.52), fontSize: 12),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-
-              // Top-left live cloud stats pill
-              Positioned(
-                left: 12,
-                top: 12,
-                child: IgnorePointer(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.58),
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          widget.cloud.georefAligned ? Icons.public_rounded : Icons.hub_rounded,
-                          size: 14,
-                          color: widget.cloud.georefAligned ? const Color(0xFF7AD7C0) : const Color(0xFF8CCBFF),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          '${widget.cloud.count} 显示点 / ${widget.cloud.totalOriginalPoints} 总点 · '
-                          '${widget.cloud.georefAligned ? "ENU 米制" : "视觉局部"} · '
-                          '${_isOrtho ? "正交" : "透视"} · '
-                          '${_useD3D ? _d3dHandle!.shortBadge : "Canvas 兼容"}',
-                          style: GeoReliefTheme.monoMetric.copyWith(color: Colors.white, fontSize: 11),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-
-              // Active single-axis lock indicator pill (top-center)
-              if (_activeGizmoAxis != null || _pinnedAxisLock != null)
-                Positioned(
-                  top: 12,
-                  left: 0,
-                  right: 0,
-                  child: IgnorePointer(
-                    child: Center(
-                      child: Builder(builder: (_) {
-                        final ax = _activeGizmoAxis ?? _pinnedAxisLock!;
-                        final col = ax == 'X'
-                            ? const Color(0xFFE84A5F)
-                            : (ax == 'Y' ? const Color(0xFF5FD35F) : const Color(0xFF4A9EFF));
-                        final degTxt = _lockedAxisDeltaDeg.abs() >= 0.05
-                            ? ' (${_lockedAxisDeltaDeg >= 0 ? "+" : ""}${_lockedAxisDeltaDeg.toStringAsFixed(1)}°)'
-                            : '';
-                        return Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.72),
-                            borderRadius: BorderRadius.circular(18),
-                            border: Border.all(color: col.withValues(alpha: 0.9), width: 1.4),
-                          ),
-                          child: Row(
+                  // Empty placeholder (padded clear of top/bottom HUD zones)
+                  if (widget.cloud.count == 0)
+                    IgnorePointer(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(24, 96, 24, 68),
+                        child: Center(
+                          child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Container(
-                                width: 8,
-                                height: 8,
-                                decoration: BoxDecoration(color: col, shape: BoxShape.circle),
-                              ),
-                              const SizedBox(width: 6),
+                              Icon(Icons.view_in_ar_rounded, size: 44, color: cs.primary.withValues(alpha: 0.55)),
+                              const SizedBox(height: 10),
                               Text(
-                                '单轴锁定 $ax 轴旋转$degTxt · 其余两轴不动',
-                                style: GeoReliefTheme.monoMetric.copyWith(color: Colors.white, fontSize: 11),
+                                '三维点云实时视口',
+                                style: TextStyle(color: Colors.white.withValues(alpha: 0.85), fontWeight: FontWeight.w600, fontSize: 15),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '导入测区 ZIP 或视频并启动 KV-SLAM 后将实时渲染稠密点云与相机轨迹',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: Colors.white.withValues(alpha: 0.52), fontSize: 12),
                               ),
                             ],
                           ),
-                        );
-                      }),
-                    ),
-                  ),
-                ),
-
-              // Top-right Blender Interactive XYZ 3-Axis Navigation Gizmo + compact quick buttons
-              Positioned(
-                right: 12,
-                top: 10,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (!widget.compact)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6, right: 8),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (widget.cloud.currentPoseMat != null || widget.isRunning) ...[
-                              _hudModeChip(
-                                icon: _followCamera ? Icons.videocam_rounded : Icons.videocam_outlined,
-                                label: _followCamera ? '跟随视角中' : '跟随视角',
-                                tooltip: '锁定 3D 视口与左侧视频拍摄视角完全一致（拖动鼠标随时切回自由视角）',
-                                active: _followCamera,
-                                onTap: _toggleFollowCamera,
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            _hudModeChip(
-                              icon: _orbitMode == OrbitControlMode.trackball
-                                  ? Icons.threed_rotation_rounded
-                                  : Icons.sync_rounded,
-                              label: _orbitMode.label,
-                              tooltip: '切换旋转模式 (快捷键 R)：自由 3 轴轨迹球 / Blender 转台 Z 轴',
-                              active: _orbitMode == OrbitControlMode.trackball,
-                              onTap: () => setState(() {
-                                _orbitMode = _orbitMode == OrbitControlMode.trackball
-                                    ? OrbitControlMode.turntable
-                                    : OrbitControlMode.trackball;
-                              }),
-                            ),
-                            const SizedBox(width: 6),
-                            _hudButton(
-                              _isOrtho ? Icons.crop_square_rounded : Icons.view_in_ar_rounded,
-                              _isOrtho ? '正交投影 (按 5 切透视)' : '透视投影 (按 5 切正交)',
-                              () => setState(() => _isOrtho = !_isOrtho),
-                              active: _isOrtho,
-                            ),
-                            const SizedBox(width: 6),
-                            _hudButton(Icons.center_focus_strong_rounded, '复位视角 (Home / 双击)', _resetCamera),
-                            const SizedBox(width: 6),
-                            _hudButton(
-                              Icons.photo_camera_front_rounded,
-                              '显示/隐藏拍摄机位与相机视锥',
-                              () => setState(() => _showCameras = !_showCameras),
-                              active: _showCameras,
-                            ),
-                            const SizedBox(width: 6),
-                            _hudButton(
-                              Icons.route_rounded,
-                              '相机轨迹',
-                              () => setState(() => _showTrajectory = !_showTrajectory),
-                              active: _showTrajectory,
-                            ),
-                            const SizedBox(width: 6),
-                            _hudButton(
-                              Icons.grid_on_rounded,
-                              'XYZ 坐标网格',
-                              () => setState(() => _showGrid = !_showGrid),
-                              active: _showGrid,
-                            ),
-                          ],
                         ),
                       ),
-                    Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.center,
+                    ),
+
+                  // Unified non-overlapping Top HUD: Left = Stats + Wrapping Toolbar + Axis-Lock badge; Right = XYZ Gizmo
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    top: 10,
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        _BlenderAxisGizmo(
-                          size: gizmoSize,
-                          rot: _rot,
-                          lockedAxis: _activeGizmoAxis ?? _pinnedAxisLock,
-                          onAxisSnap: _snapToAxis,
-                          onSingleAxisDragStart: (ax) => setState(() {
-                            _activeGizmoAxis = ax;
-                            _lockedAxisDeltaDeg = 0.0;
-                          }),
-                          onSingleAxisDragEnd: () => setState(() {
-                            _activeGizmoAxis = null;
-                            _lockedAxisDeltaDeg = 0.0;
-                          }),
-                          onSingleAxisDrag: (ax, delta) => _applySingleAxisDrag(ax, delta * 1.25),
-                          onOrbitDelta: (delta) => _applyOrbitDelta(delta, forceMode: _orbitMode),
-                        ),
-                        if (!widget.compact) ...[
-                          const SizedBox(height: 4),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.62),
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                for (final item in const [
-                                  ('X', Color(0xFFE84A5F)),
-                                  ('Y', Color(0xFF5FD35F)),
-                                  ('Z', Color(0xFF4A9EFF)),
-                                ])
-                                  Tooltip(
-                                    message: _pinnedAxisLock == item.$1
-                                        ? '点击解除 ${item.$1} 轴锁定'
-                                        : '锁定仅绕 ${item.$1} 轴单轴旋转（拖动视口其余两轴不动）',
-                                    child: InkWell(
-                                      borderRadius: BorderRadius.circular(10),
-                                      onTap: () => setState(() {
-                                        _pinnedAxisLock = _pinnedAxisLock == item.$1 ? null : item.$1;
-                                        _lockedAxisDeltaDeg = 0.0;
-                                      }),
-                                      child: Container(
-                                        margin: const EdgeInsets.symmetric(horizontal: 2),
-                                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                                        decoration: BoxDecoration(
-                                          color: _pinnedAxisLock == item.$1
-                                              ? item.$2.withValues(alpha: 0.90)
-                                              : Colors.transparent,
-                                          borderRadius: BorderRadius.circular(10),
-                                          border: Border.all(
-                                            color: item.$2.withValues(alpha: _pinnedAxisLock == item.$1 ? 1.0 : 0.45),
-                                          ),
-                                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              // Stats pill (constrained so it never touches the right XYZ gizmo)
+                              IgnorePointer(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.60),
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        widget.cloud.georefAligned ? Icons.public_rounded : Icons.hub_rounded,
+                                        size: 13.5,
+                                        color: widget.cloud.georefAligned
+                                            ? const Color(0xFF7AD7C0)
+                                            : const Color(0xFF8CCBFF),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Flexible(
                                         child: Text(
-                                          '锁${item.$1}',
-                                          style: TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 10,
-                                            fontWeight: _pinnedAxisLock == item.$1 ? FontWeight.w800 : FontWeight.w600,
+                                          isVeryNarrow
+                                              ? '${widget.cloud.count}/${widget.cloud.totalOriginalPoints} 点 · '
+                                                '${widget.cloud.georefAligned ? "ENU" : "局部"} · '
+                                                '${_useD3D ? _d3dHandle!.shortBadge : "Canvas"}'
+                                              : '${widget.cloud.count} 显示点 / ${widget.cloud.totalOriginalPoints} 总点 · '
+                                                '${widget.cloud.georefAligned ? "ENU 米制" : "视觉局部"} · '
+                                                '${_isOrtho ? "正交" : "透视"} · '
+                                                '${_useD3D ? _d3dHandle!.shortBadge : "Canvas 兼容"}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: GeoReliefTheme.monoMetric.copyWith(color: Colors.white, fontSize: 11),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              // Wrapping quick-action toolbar (always cleanly below stats & left of XYZ gizmo)
+                              if (!widget.compact) ...[
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    if (widget.cloud.currentPoseMat != null || widget.isRunning)
+                                      _hudModeChip(
+                                        icon: _followCamera ? Icons.videocam_rounded : Icons.videocam_outlined,
+                                        label: _followCamera ? '跟随中' : '跟随视角',
+                                        tooltip: '锁定 3D 视口与左侧视频拍摄视角完全一致（拖动鼠标随时切回自由视角）',
+                                        active: _followCamera,
+                                        onTap: _toggleFollowCamera,
+                                      ),
+                                    _hudModeChip(
+                                      icon: _orbitMode == OrbitControlMode.trackball
+                                          ? Icons.threed_rotation_rounded
+                                          : Icons.sync_rounded,
+                                      label: _orbitMode.label,
+                                      tooltip: '切换旋转模式 (快捷键 R)：自由 3 轴轨迹球 / Blender 转台 Z 轴',
+                                      active: _orbitMode == OrbitControlMode.trackball,
+                                      onTap: () => setState(() {
+                                        _orbitMode = _orbitMode == OrbitControlMode.trackball
+                                            ? OrbitControlMode.turntable
+                                            : OrbitControlMode.trackball;
+                                      }),
+                                    ),
+                                    _hudButton(
+                                      _isOrtho ? Icons.crop_square_rounded : Icons.view_in_ar_rounded,
+                                      _isOrtho ? '正交投影 (按 5 切透视)' : '透视投影 (按 5 切正交)',
+                                      () => setState(() => _isOrtho = !_isOrtho),
+                                      active: _isOrtho,
+                                    ),
+                                    _hudButton(Icons.center_focus_strong_rounded, '复位视角 (Home / 双击)', _resetCamera),
+                                    _hudButton(
+                                      Icons.photo_camera_front_rounded,
+                                      '显示/隐藏拍摄机位与相机视锥',
+                                      () => setState(() => _showCameras = !_showCameras),
+                                      active: _showCameras,
+                                    ),
+                                    _hudButton(
+                                      Icons.route_rounded,
+                                      '相机轨迹',
+                                      () => setState(() => _showTrajectory = !_showTrajectory),
+                                      active: _showTrajectory,
+                                    ),
+                                    _hudButton(
+                                      Icons.grid_on_rounded,
+                                      'XYZ 坐标网格',
+                                      () => setState(() => _showGrid = !_showGrid),
+                                      active: _showGrid,
+                                    ),
+                                  ],
+                                ),
+                              ],
+                              // Active single-axis lock pill (positioned cleanly in flow, zero overlap!)
+                              if (_activeGizmoAxis != null || _pinnedAxisLock != null) ...[
+                                const SizedBox(height: 8),
+                                IgnorePointer(
+                                  child: Builder(builder: (_) {
+                                    final ax = _activeGizmoAxis ?? _pinnedAxisLock!;
+                                    final col = ax == 'X'
+                                        ? const Color(0xFFE84A5F)
+                                        : (ax == 'Y' ? const Color(0xFF5FD35F) : const Color(0xFF4A9EFF));
+                                    final degTxt = _lockedAxisDeltaDeg.abs() >= 0.05
+                                        ? ' (${_lockedAxisDeltaDeg >= 0 ? "+" : ""}${_lockedAxisDeltaDeg.toStringAsFixed(1)}°)'
+                                        : '';
+                                    return Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withValues(alpha: 0.74),
+                                        borderRadius: BorderRadius.circular(16),
+                                        border: Border.all(color: col.withValues(alpha: 0.9), width: 1.4),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Container(
+                                            width: 8,
+                                            height: 8,
+                                            decoration: BoxDecoration(color: col, shape: BoxShape.circle),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Flexible(
+                                            child: Text(
+                                              '单轴锁定 $ax 轴旋转$degTxt · 其余两轴不动',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: GeoReliefTheme.monoMetric.copyWith(color: Colors.white, fontSize: 11),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  }),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        // Right-pinned Blender XYZ 3-Axis Navigation Gizmo + single-axis lock bar
+                        Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            _BlenderAxisGizmo(
+                              size: gizmoSize,
+                              rot: _rot,
+                              lockedAxis: _activeGizmoAxis ?? _pinnedAxisLock,
+                              onAxisSnap: _snapToAxis,
+                              onSingleAxisDragStart: (ax) => setState(() {
+                                _activeGizmoAxis = ax;
+                                _lockedAxisDeltaDeg = 0.0;
+                              }),
+                              onSingleAxisDragEnd: () => setState(() {
+                                _activeGizmoAxis = null;
+                                _lockedAxisDeltaDeg = 0.0;
+                              }),
+                              onSingleAxisDrag: (ax, delta) => _applySingleAxisDrag(ax, delta * 1.25),
+                              onOrbitDelta: (delta) => _applyOrbitDelta(delta, forceMode: _orbitMode),
+                            ),
+                            if (!widget.compact) ...[
+                              const SizedBox(height: 4),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.64),
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    for (final item in const [
+                                      ('X', Color(0xFFE84A5F)),
+                                      ('Y', Color(0xFF5FD35F)),
+                                      ('Z', Color(0xFF4A9EFF)),
+                                    ])
+                                      Tooltip(
+                                        message: _pinnedAxisLock == item.$1
+                                            ? '点击解除 ${item.$1} 轴锁定'
+                                            : '锁定仅绕 ${item.$1} 轴单轴旋转（拖动视口其余两轴不动）',
+                                        child: InkWell(
+                                          borderRadius: BorderRadius.circular(10),
+                                          onTap: () => setState(() {
+                                            _pinnedAxisLock = _pinnedAxisLock == item.$1 ? null : item.$1;
+                                            _lockedAxisDeltaDeg = 0.0;
+                                          }),
+                                          child: Container(
+                                            margin: const EdgeInsets.symmetric(horizontal: 2),
+                                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                                            decoration: BoxDecoration(
+                                              color: _pinnedAxisLock == item.$1
+                                                  ? item.$2.withValues(alpha: 0.90)
+                                                  : Colors.transparent,
+                                              borderRadius: BorderRadius.circular(10),
+                                              border: Border.all(
+                                                color: item.$2.withValues(alpha: _pinnedAxisLock == item.$1 ? 1.0 : 0.45),
+                                              ),
+                                            ),
+                                            child: Text(
+                                              '锁${item.$1}',
+                                              style: TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 10,
+                                                fontWeight: _pinnedAxisLock == item.$1 ? FontWeight.w800 : FontWeight.w600,
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-
-              // Bottom floating coloration & point size bar
-              if (!widget.compact)
-                Positioned(
-                  left: 12,
-                  bottom: 12,
-                  right: 12,
-                  child: Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(4),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.62),
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: PointColorMode.values.map((m) {
-                            final active = _colorMode == m;
-                            return InkWell(
-                              borderRadius: BorderRadius.circular(16),
-                              onTap: () => setState(() => _colorMode = m),
-                              child: AnimatedContainer(
-                                duration: const Duration(milliseconds: 180),
-                                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                                decoration: BoxDecoration(
-                                  color: active ? cs.primary : Colors.transparent,
-                                  borderRadius: BorderRadius.circular(16),
-                                ),
-                                child: Text(
-                                  m.label,
-                                  style: TextStyle(
-                                    color: active ? cs.onPrimary : Colors.white.withValues(alpha: 0.8),
-                                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                                    fontSize: 11,
-                                  ),
+                                  ],
                                 ),
                               ),
-                            );
-                          }).toList(),
+                            ],
+                          ],
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      Flexible(
-                        child: Align(
-                          alignment: Alignment.centerRight,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                      ],
+                    ),
+                  ),
+
+                  // Bottom floating coloration & point size bar (responsive Wrap -> zero overlap on narrow panes!)
+                  if (!widget.compact)
+                    Positioned(
+                      left: 12,
+                      bottom: 12,
+                      right: 12,
+                      child: Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(4),
                             decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.62),
+                              color: Colors.black.withValues(alpha: 0.64),
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: PointColorMode.values.map((m) {
+                                final active = _colorMode == m;
+                                return InkWell(
+                                  borderRadius: BorderRadius.circular(16),
+                                  onTap: () => setState(() => _colorMode = m),
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 180),
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                    decoration: BoxDecoration(
+                                      color: active ? cs.primary : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(16),
+                                    ),
+                                    child: Text(
+                                      m.label,
+                                      style: TextStyle(
+                                        color: active ? cs.onPrimary : Colors.white.withValues(alpha: 0.8),
+                                        fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }).toList(),
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.64),
                               borderRadius: BorderRadius.circular(20),
                               border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Text('点径', style: TextStyle(color: Colors.white.withValues(alpha: 0.75), fontSize: 11)),
+                                Text('点径', style: TextStyle(color: Colors.white.withValues(alpha: 0.78), fontSize: 11)),
                                 SizedBox(
-                                  width: 88,
+                                  width: isVeryNarrow ? 68 : 84,
+                                  height: 30,
                                   child: Slider(
                                     value: _pointSize,
                                     min: 1.0,
@@ -1334,23 +1347,20 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                     onChanged: (v) => setState(() => _pointSize = v),
                                   ),
                                 ),
-                                Flexible(
-                                  child: Text(
+                                if (!isNarrow)
+                                  Text(
                                     '左键旋转 · Alt+左键/Q·E滚转 · 中/右键平移 · 滚轮缩放',
                                     style: TextStyle(color: Colors.white.withValues(alpha: 0.58), fontSize: 10),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
                                   ),
-                                ),
                               ],
                             ),
                           ),
-                        ),
+                        ],
                       ),
-                    ],
-                  ),
-                ),
-            ],
+                    ),
+                ],
+              );
+            },
           ),
         ),
       ),

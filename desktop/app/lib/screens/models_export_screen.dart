@@ -244,11 +244,15 @@ class _ModelsExportScreenState extends State<ModelsExportScreen> {
           const SizedBox(height: 8),
           Row(
             children: [
-              Text(
-                '体积 ~${m.sizeMb} MB · ${m.speedTier} · 建议 ≥${m.recommendedVramGb.toStringAsFixed(0)}GB 显存',
-                style: GeoReliefTheme.monoMetric.copyWith(fontSize: 10.5, color: cs.onSurfaceVariant),
+              Expanded(
+                child: Text(
+                  '体积 ~${m.sizeMb} MB · ${m.speedTier} · 建议 ≥${m.recommendedVramGb.toStringAsFixed(0)}GB 显存',
+                  style: GeoReliefTheme.monoMetric.copyWith(fontSize: 10.5, color: cs.onSurfaceVariant),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               if (m.downloaded) ...[
                 Chip(
                   label: Text('已就绪 (${m.actualSizeMb}MB)', style: const TextStyle(fontSize: 11)),

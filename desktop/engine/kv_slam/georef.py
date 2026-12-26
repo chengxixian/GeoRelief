@@ -574,13 +574,20 @@ def attitude_to_enu_rot(azimuth_deg: float, pitch_deg: float, roll_deg: float) -
 
 
 class ImuAttitudeModel:
-    """15 Hz GeoRelief IMU orientation (azimuth/pitch/roll + gravity) interpolator & SLAM calibrator."""
+    """15 Hz GeoRelief IMU orientation (azimuth/pitch/roll + gravity) & GNSS/Baro sensor driver."""
 
     def __init__(self, telemetry: List[TelemetryRecord]) -> None:
         valid = [r for r in telemetry if r.orientation_valid]
         self._times = np.array([r.t_rel_ms for r in valid], dtype=np.float64)
         self._rots = [attitude_to_enu_rot(r.azimuth_deg, r.pitch_deg, r.roll_deg) for r in valid]
         self._stationary = np.array([r.is_stationary for r in valid], dtype=bool)
+        # Full sensor streams for live barometer altitude & GNSS ENU displacement priors
+        self._all_times = np.array([r.t_rel_ms for r in telemetry], dtype=np.float64)
+        self._all_alt = np.array([r.fused_alt_m for r in telemetry], dtype=np.float64)
+        self._all_east = np.array([r.east_m for r in telemetry], dtype=np.float64)
+        self._all_north = np.array([r.north_m for r in telemetry], dtype=np.float64)
+        self._all_hacc = np.array([r.h_acc_m for r in telemetry], dtype=np.float64)
+        self._all_has_gnss = np.array([r.has_gnss for r in telemetry], dtype=bool)
         self.calibrated: bool = False
         self.R_world_enu: np.ndarray = np.eye(3, dtype=np.float64)
         self.R_mount: np.ndarray = np.eye(3, dtype=np.float64)
@@ -592,6 +599,78 @@ class ImuAttitudeModel:
     @property
     def has_data(self) -> bool:
         return len(self._times) >= 5
+
+    def query_sensor_pos_enu(self, t_ms: float) -> Optional[Tuple[float, float, float, float, bool]]:
+        """Interpolate recorded (east_m, north_m, fused_alt_m, h_acc_m, has_gnss) at synchronized video time."""
+        if len(self._all_times) == 0:
+            return None
+        t_q = t_ms + self.time_offset_ms
+        idx = int(np.searchsorted(self._all_times, t_q))
+        if idx <= 0:
+            if abs(self._all_times[0] - t_q) > 1500.0:
+                return None
+            return (
+                float(self._all_east[0]),
+                float(self._all_north[0]),
+                float(self._all_alt[0]),
+                float(self._all_hacc[0]),
+                bool(self._all_has_gnss[0]),
+            )
+        if idx >= len(self._all_times):
+            if abs(self._all_times[-1] - t_q) > 1500.0:
+                return None
+            return (
+                float(self._all_east[-1]),
+                float(self._all_north[-1]),
+                float(self._all_alt[-1]),
+                float(self._all_hacc[-1]),
+                bool(self._all_has_gnss[-1]),
+            )
+        t0, t1 = float(self._all_times[idx - 1]), float(self._all_times[idx])
+        dt = t1 - t0
+        if dt <= 1e-6 or dt > 3000.0:
+            i_n = idx - 1 if abs(t_q - t0) <= abs(t_q - t1) else idx
+            return (
+                float(self._all_east[i_n]),
+                float(self._all_north[i_n]),
+                float(self._all_alt[i_n]),
+                float(self._all_hacc[i_n]),
+                bool(self._all_has_gnss[i_n]),
+            )
+        a = float(np.clip((t_q - t0) / dt, 0.0, 1.0))
+        e = float(self._all_east[idx - 1] + a * (self._all_east[idx] - self._all_east[idx - 1]))
+        n = float(self._all_north[idx - 1] + a * (self._all_north[idx] - self._all_north[idx - 1]))
+        z = float(self._all_alt[idx - 1] + a * (self._all_alt[idx] - self._all_alt[idx - 1]))
+        hacc = float(max(self._all_hacc[idx - 1], self._all_hacc[idx]))
+        has_g = bool(self._all_has_gnss[idx - 1] and self._all_has_gnss[idx])
+        return e, n, z, hacc, has_g
+
+    def query_angular_speed_deg_s(self, t_prev_ms: float, t_cur_ms: float) -> float:
+        """Mean angular speed (deg/s) between two timestamps directly from recorded IMU."""
+        dR = self.query_relative_rot(t_prev_ms, t_cur_ms)
+        dt_s = abs(t_cur_ms - t_prev_ms) / 1000.0
+        if dR is None or dt_s < 1e-3:
+            return 0.0
+        return math.degrees(float(np.linalg.norm(so3_log(dR)))) / dt_s
+
+    def lock_rot_to_gravity(self, R_world: np.ndarray, t_ms: float) -> np.ndarray:
+        """Project a 3x3 world rotation onto exact recorded gravity (0.0 deg vertical tilt error, preserves yaw)."""
+        g_cam = self.query_cam_gravity(t_ms)
+        if g_cam is None:
+            return R_world
+        cur_up = R_world @ g_cam
+        cur_up /= max(float(np.linalg.norm(cur_up)), 1e-9)
+        target_up = self.g_world
+        c = float(np.clip(np.dot(cur_up, target_up), -1.0, 1.0))
+        if c > 0.999999:
+            return R_world
+        axis = np.cross(cur_up, target_up)
+        s = float(np.linalg.norm(axis))
+        if s < 1e-8:
+            return R_world
+        ang = math.atan2(s, c)
+        R_fix = so3_exp((axis / s) * ang)
+        return R_fix @ R_world
 
     def _query_enu_rot_raw(self, t_tel_ms: float) -> Optional[np.ndarray]:
         if len(self._times) == 0:

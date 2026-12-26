@@ -61,13 +61,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     final cfg = c.jobConfig;
     final info = c.inspectedInput;
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // Left scrollable control & configuration column
-        SizedBox(
-          width: 440,
-          child: ListView(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final leftColWidth = (constraints.maxWidth * 0.32).clamp(360.0, 430.0);
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Left scrollable control & configuration column
+            SizedBox(
+              width: leftColWidth,
+              child: ListView(
             padding: const EdgeInsets.only(right: 16, bottom: 20),
             children: [
               // Hero Import Card
@@ -283,6 +286,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                             label: Text(opt.$2, style: const TextStyle(fontSize: 11)),
                                             selected: cfg.videoRotationDeg == opt.$1,
                                             visualDensity: VisualDensity.compact,
+                                            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                                             padding: const EdgeInsets.symmetric(horizontal: 4),
                                             onSelected: c.isRunning
                                                 ? null
@@ -558,64 +562,97 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: c.isRunning ? cs.primaryContainer : cs.secondaryContainer,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Text(
-                              c.progress.trackingStatus,
-                              style: GeoReliefTheme.monoMetric.copyWith(
-                                fontSize: 11,
-                                color: c.isRunning ? cs.onPrimaryContainer : cs.onSecondaryContainer,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              c.progress.message.isEmpty ? '就绪：请选择手机端 GeoRelief ZIP 或手持视频' : c.progress.message,
-                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          if (c.isRunning) ...[
+                      Builder(builder: (_) {
+                        final st = c.progress.trackingStatus;
+                        final isSensorDriven = st == 'SENSOR_LOCK' || st == 'SENSOR_BRIDGE';
+                        final badgeBg = isSensorDriven
+                            ? cs.tertiaryContainer
+                            : (c.isRunning ? cs.primaryContainer : cs.secondaryContainer);
+                        final badgeFg = isSensorDriven
+                            ? cs.onTertiaryContainer
+                            : (c.isRunning ? cs.onPrimaryContainer : cs.onSecondaryContainer);
+                        final badgeLabel = switch (st) {
+                          'SENSOR_LOCK' => '传感器锁定',
+                          'SENSOR_BRIDGE' => '传感器桥接',
+                          _ => st,
+                        };
+                        final rightStageW = constraints.maxWidth - leftColWidth;
+                        final actions = <Widget>[
+                          if (c.isRunning)
                             FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
                               onPressed: c.isPaused ? c.resumeReconstruction : c.pauseReconstruction,
                               icon: Icon(c.isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded, size: 16),
-                              label: Text(c.isPaused ? '继续重建' : '暂停纠错'),
+                              label: Text(c.isPaused ? '继续重建' : '暂停纠错', style: const TextStyle(fontSize: 12)),
                             ),
-                            const SizedBox(width: 6),
-                          ],
-                          if (c.liveVideoFrame != null) ...[
+                          if (c.liveVideoFrame != null)
                             TextButton.icon(
+                              style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                               onPressed: () => setState(() => _showSplitVideo = !_showSplitVideo),
                               icon: Icon(
                                 _showSplitVideo ? Icons.vertical_split_rounded : Icons.videocam_rounded,
                                 size: 16,
                               ),
-                              label: Text(_showSplitVideo ? '隐藏原视频' : '同屏对照'),
+                              label: Text(_showSplitVideo ? '隐藏原视频' : '同屏对照', style: const TextStyle(fontSize: 12)),
                             ),
-                            const SizedBox(width: 4),
-                          ],
                           if (c.lastSummary != null) ...[
                             TextButton.icon(
+                              style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                               onPressed: widget.onOpen3DTab,
                               icon: const Icon(Icons.open_in_full_rounded, size: 16),
-                              label: const Text('全屏 3D'),
+                              label: const Text('全屏 3D', style: TextStyle(fontSize: 12)),
                             ),
-                            const SizedBox(width: 4),
                             FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
                               onPressed: widget.onOpenExportTab,
                               icon: const Icon(Icons.download_rounded, size: 16),
-                              label: const Text('导出成果'),
+                              label: const Text('导出成果', style: TextStyle(fontSize: 12)),
                             ),
                           ],
-                        ],
-                      ),
+                        ];
+                        final statusRow = Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: badgeBg,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Text(
+                                badgeLabel,
+                                style: GeoReliefTheme.monoMetric.copyWith(fontSize: 11, color: badgeFg),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                c.progress.message.isEmpty ? '就绪：请选择手机端 GeoRelief ZIP 或手持视频' : c.progress.message,
+                                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            if (rightStageW >= 820 && actions.isNotEmpty) ...[
+                              const SizedBox(width: 8),
+                              for (int i = 0; i < actions.length; i++) ...[
+                                if (i > 0) const SizedBox(width: 6),
+                                actions[i],
+                              ],
+                            ],
+                          ],
+                        );
+                        if (rightStageW < 820 && actions.isNotEmpty) {
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              statusRow,
+                              const SizedBox(height: 6),
+                              Wrap(spacing: 6, runSpacing: 6, children: actions),
+                            ],
+                          );
+                        }
+                        return statusRow;
+                      }),
                       const SizedBox(height: 8),
                       LinearProgressIndicator(
                         value: c.isRunning
@@ -673,6 +710,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           ),
         ),
       ],
+        );
+      },
     );
   }
 
@@ -735,11 +774,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             children: [
               Icon(Icons.history_rounded, size: 17, color: cs.primary),
               const SizedBox(width: 6),
-              Text(
-                '人工时光回溯 · 目标检查点：关键帧 #${sel.index} / ${ckpts.length}（视频帧 ${sel.frameIdx} · ${sel.timeSec.toStringAsFixed(1)}s）',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: cs.onSurface),
+              Expanded(
+                child: Text(
+                  '人工时光回溯 · 目标检查点：关键帧 #${sel.index} / ${ckpts.length}（视频帧 ${sel.frameIdx} · ${sel.timeSec.toStringAsFixed(1)}s）',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: cs.onSurface),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               OutlinedButton(
                 onPressed: selIdx > 0
                     ? () => setState(() => _selectedRewindKfIdx = (selIdx - 1).clamp(0, maxIdx))
@@ -772,21 +815,22 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               label: 'KF #${sel.index} (帧 ${sel.frameIdx})',
               onChanged: (v) => setState(() => _selectedRewindKfIdx = v.round().clamp(0, maxIdx)),
             ),
-          Row(
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text('恢复时跳过故障片段：', style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
-              const SizedBox(width: 6),
-              for (final skipOpt in const [0, 5, 15, 30]) ...[
+              for (final skipOpt in const [0, 5, 15, 30])
                 ChoiceChip(
                   label: Text(skipOpt == 0 ? '不跳过' : '+$skipOpt 帧', style: const TextStyle(fontSize: 11)),
                   selected: _rewindSkipFrames == skipOpt,
                   visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   onSelected: (_) => setState(() => _rewindSkipFrames = skipOpt),
                 ),
-                const SizedBox(width: 5),
-              ],
-              const Spacer(),
               FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
                 onPressed: c.isRewinding
                     ? null
                     : () {
@@ -796,8 +840,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                 icon: const Icon(Icons.undo_rounded, size: 16),
                 label: Text(c.isRewinding ? '回溯中...' : '回溯并预览', style: const TextStyle(fontSize: 12)),
               ),
-              const SizedBox(width: 8),
               FilledButton.icon(
+                style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
                 onPressed: c.isRewinding
                     ? null
                     : () {
@@ -845,7 +889,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(label, style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
+                    Text(
+                      label,
+                      style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                     Text(
                       value,
                       style: GeoReliefTheme.monoMetric.copyWith(fontSize: 15, color: cs.onSurface),
@@ -904,31 +953,39 @@ class _LiveVideoSyncPanel extends StatelessWidget {
             // Top-left live sync badge
             Positioned(
               left: 12,
+              right: 12,
               top: 12,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.62),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: isRunning ? const Color(0xFF22C55E) : cs.primary,
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.62),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: isRunning ? const Color(0xFF22C55E) : cs.primary,
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      '原视频同步 · 帧 $frameIdx / ${totalFrames > 0 ? totalFrames : frameIdx}',
-                      style: GeoReliefTheme.monoMetric.copyWith(color: Colors.white, fontSize: 11),
-                    ),
-                  ],
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          '原视频同步 · 帧 $frameIdx / ${totalFrames > 0 ? totalFrames : frameIdx}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: GeoReliefTheme.monoMetric.copyWith(color: Colors.white, fontSize: 11),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),

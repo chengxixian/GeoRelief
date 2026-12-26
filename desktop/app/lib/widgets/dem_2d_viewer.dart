@@ -37,29 +37,27 @@ class Dem2DViewer extends StatelessWidget {
 
     return Column(
       children: [
-        // Top metric chips
-        Row(
-          children: [
-            _metricChip(cs, '网格尺寸', '${data.cols} × ${data.rows}'),
-            const SizedBox(width: 10),
-            _metricChip(cs, '像元分辨率', '${data.cellSize.toStringAsFixed(2)} m'),
-            const SizedBox(width: 10),
-            _metricChip(cs, '最低高程', '${data.minElev.toStringAsFixed(2)} m'),
-            const SizedBox(width: 10),
-            _metricChip(cs, '最高高程', '${data.maxElev.toStringAsFixed(2)} m'),
-            if (georef != null) ...[
-              const SizedBox(width: 10),
-              Expanded(
-                child: _metricChip(
+        // Top metric chips (responsive Wrap prevents narrow-window overflow)
+        SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              _metricChip(cs, '网格尺寸', '${data.cols} × ${data.rows}'),
+              _metricChip(cs, '像元分辨率', '${data.cellSize.toStringAsFixed(2)} m'),
+              _metricChip(cs, '最低高程', '${data.minElev.toStringAsFixed(2)} m'),
+              _metricChip(cs, '最高高程', '${data.maxElev.toStringAsFixed(2)} m'),
+              if (georef != null)
+                _metricChip(
                   cs,
                   'GeoRelief 配准',
                   georef!.aligned
                       ? 'ENU 已对齐 · RMSE ${georef!.rmseM.toStringAsFixed(2)}m'
                       : '纯视觉局部坐标系',
                 ),
-              ),
             ],
-          ],
+          ),
         ),
         const SizedBox(height: 14),
         Expanded(

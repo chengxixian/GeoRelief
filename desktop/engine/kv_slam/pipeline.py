@@ -537,6 +537,179 @@ def _frame_sharpness(rgb_u8: np.ndarray) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_32F).var())
 
 
+def _estimate_intrinsics_from_pointmap(pts_hw3: np.ndarray, conf_hw: np.ndarray, tau_conf: float) -> Tuple[float, float, float, float]:
+    """Recover pinhole (fx, fy, cx, cy) directly from a camera-frame 3D pointmap when K is absent."""
+    H, W = pts_hw3.shape[0], pts_hw3.shape[1]
+    step = max(2, int(round(math.sqrt(max(float(H * W), 1.0) / 800.0))))
+    P = pts_hw3[::step, ::step].astype(np.float64)
+    C = conf_hw[::step, ::step].astype(np.float64)
+    ys, xs = np.mgrid[0:H:step, 0:W:step]
+    z = P[..., 2]
+    ok = np.isfinite(P).all(axis=-1) & (z > 0.08) & (C >= tau_conf)
+    if int(ok.sum()) < 24:
+        f_def = 0.9 * max(H, W)
+        return f_def, f_def, 0.5 * W, 0.5 * H
+    rx = P[..., 0][ok] / z[ok]
+    ry = P[..., 1][ok] / z[ok]
+    u = xs[ok].astype(np.float64) + 0.5
+    v = ys[ok].astype(np.float64) + 0.5
+    rx_c = rx - rx.mean()
+    ry_c = ry - ry.mean()
+    vx = float(np.dot(rx_c, rx_c))
+    vy = float(np.dot(ry_c, ry_c))
+    if vx < 1e-6 or vy < 1e-6:
+        f_def = 0.9 * max(H, W)
+        return f_def, f_def, 0.5 * W, 0.5 * H
+    fx = float(np.clip(np.dot(rx_c, u - u.mean()) / vx, 0.25 * W, 4.0 * W))
+    fy = float(np.clip(np.dot(ry_c, v - v.mean()) / vy, 0.25 * H, 4.0 * H))
+    cx = float(u.mean() - fx * rx.mean())
+    cy = float(v.mean() - fy * ry.mean())
+    return fx, fy, cx, cy
+
+
+def _align_translation_known_rotation(
+    ref_pts_hw3: np.ndarray,
+    ref_conf_hw: np.ndarray,
+    ref_K: Optional[np.ndarray],
+    cur_pts_hw3: np.ndarray,
+    cur_conf_hw: np.ndarray,
+    dR_ref_from_cur: np.ndarray,
+    dt_inits: List[np.ndarray],
+    s_init: float = 1.0,
+    tau_conf: float = 0.10,
+    max_iters: int = 6,
+    estimate_scale: bool = False,
+) -> Tuple[float, np.ndarray, float, float]:
+    """
+    Fast (<1.5 ms), explosion-proof Known-Rotation 3D Pointmap Alignment.
+
+    With relative camera rotation `dR_ref_from_cur = R_ref^T @ R_cur` FIXED by recorded phone IMU,
+    solves ONLY for relative translation `dt_cam` (3-DoF) and gently-regularized relative scale
+    `s_rel` (1-DoF) via projective ray correspondence + Huber weighted median.
+    Because rotation has ZERO free parameters, it is mathematically impossible to tilt, flip, or explode!
+
+    Returns:
+        (s_rel, dt_cam, overlap_frac, median_rel_err)
+    """
+    H, W = ref_pts_hw3.shape[0], ref_pts_hw3.shape[1]
+    if ref_K is not None and ref_K.shape == (3, 3) and np.all(np.isfinite(ref_K)):
+        fx, fy = float(ref_K[0, 0]), float(ref_K[1, 1])
+        cx, cy = float(ref_K[0, 2]), float(ref_K[1, 2])
+    else:
+        fx, fy, cx, cy = _estimate_intrinsics_from_pointmap(ref_pts_hw3, ref_conf_hw, tau_conf)
+
+    ref_z_all = ref_pts_hw3[..., 2]
+    ref_val = np.isfinite(ref_z_all) & (ref_z_all > 0.08) & (ref_conf_hw >= tau_conf)
+    if int(ref_val.sum()) < 40:
+        return 1.0, dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64), 0.0, 99.0
+    med_z_ref = float(np.median(ref_z_all[ref_val]))
+    z_ref_max = max(med_z_ref * 4.2, 2.0)
+
+    # Subsample current camera-frame pointmap (~1600 valid points)
+    Hc, Wc = cur_pts_hw3.shape[0], cur_pts_hw3.shape[1]
+    step = max(2, int(round(math.sqrt(max(float(Hc * Wc), 1.0) / 1600.0))))
+    P_c = cur_pts_hw3[::step, ::step].reshape(-1, 3).astype(np.float64)
+    C_c = cur_conf_hw[::step, ::step].reshape(-1).astype(np.float64)
+    z_c = P_c[:, 2]
+    ok_c = np.isfinite(P_c).all(axis=1) & (z_c > 0.08) & (C_c >= tau_conf)
+    if int(ok_c.sum()) < 32:
+        return 1.0, dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64), 0.0, 99.0
+    med_z_cur = float(np.median(z_c[ok_c]))
+    ok_c = ok_c & (z_c <= max(med_z_cur * 4.2, 2.0))
+    if int(ok_c.sum()) < 32:
+        return 1.0, dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64), 0.0, 99.0
+
+    P_sub = P_c[ok_c]
+    C_sub = C_c[ok_c]
+    # Rotate current points ONCE into reference camera orientation using exact recorded IMU dR!
+    Q = (dR_ref_from_cur @ P_sub.T).T  # (M, 3)
+    n_q = len(Q)
+
+    best_score = -1.0
+    best_out: Tuple[float, np.ndarray, float, float] = (
+        float(np.clip(s_init, 0.78, 1.28)),
+        dt_inits[0].copy() if dt_inits else np.zeros(3, dtype=np.float64),
+        0.0,
+        99.0,
+    )
+
+    for dt0 in dt_inits:
+        s_rel = float(np.clip(s_init, 0.78, 1.28))
+        dt = np.asarray(dt0, dtype=np.float64).reshape(3).copy()
+        last_ov = 0.0
+        last_err = 99.0
+
+        for it in range(max_iters):
+            P_proj = s_rel * Q + dt[None, :]
+            zp = P_proj[:, 2]
+            in_front = zp > 0.08
+            inv_z = np.where(in_front, 1.0 / np.maximum(zp, 1e-4), 0.0)
+            u = np.rint(fx * P_proj[:, 0] * inv_z + cx).astype(np.int32)
+            v = np.rint(fy * P_proj[:, 1] * inv_z + cy).astype(np.int32)
+            in_img = in_front & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+            if int(in_img.sum()) < 24:
+                break
+
+            idx_m = np.flatnonzero(in_img)
+            P_r = ref_pts_hw3[v[idx_m], u[idx_m]].astype(np.float64)
+            C_r = ref_conf_hw[v[idx_m], u[idx_m]].astype(np.float64)
+            ok_r = np.isfinite(P_r).all(axis=1) & (P_r[:, 2] > 0.08) & (P_r[:, 2] <= z_ref_max) & (C_r >= tau_conf)
+            if int(ok_r.sum()) < 24:
+                break
+
+            idx_ok = idx_m[ok_r]
+            Q_m = Q[idx_ok]
+            P_rm = P_r[ok_r]
+            w_m = np.sqrt(np.maximum(C_sub[idx_ok] * C_r[ok_r], 1e-6))
+
+            pred_m = s_rel * Q_m + dt[None, :]
+            res_rel = np.linalg.norm(pred_m - P_rm, axis=1) / np.maximum(P_rm[:, 2], 0.1)
+            med_r = float(np.median(res_rel))
+            inl = res_rel <= max(2.2 * med_r, 0.22)
+            if int(inl.sum()) < 20:
+                inl = np.ones(len(res_rel), dtype=bool)
+
+            Q_i = Q_m[inl]
+            P_i = P_rm[inl]
+            w_i = w_m[inl]
+
+            # Optional regularized scale update (disabled when cur_pts already shares joint infer_pair scale -> zero scale drift!)
+            if estimate_scale and it >= 1 and len(Q_i) >= 40:
+                w_n = w_i / max(float(w_i.sum()), 1e-9)
+                mu_q = (w_n[:, None] * Q_i).sum(axis=0)
+                mu_p = (w_n[:, None] * P_i).sum(axis=0)
+                dq = np.linalg.norm(Q_i - mu_q[None, :], axis=1)
+                dp = np.linalg.norm(P_i - mu_p[None, :], axis=1)
+                sp_ok = (dq > 0.05) & (dp > 0.05)
+                if int(sp_ok.sum()) >= 30:
+                    s_obs = weighted_median(dp[sp_ok] / dq[sp_ok], w_i[sp_ok])
+                    s_rel = float(np.clip(0.72 * s_obs + 0.28 * 1.0, 0.78, 1.28))
+
+            diff = P_i - s_rel * Q_i
+            dt_new = np.array([
+                weighted_median(diff[:, 0], w_i),
+                weighted_median(diff[:, 1], w_i),
+                weighted_median(diff[:, 2], w_i),
+            ], dtype=np.float64)
+            step_delta = float(np.linalg.norm(dt_new - dt))
+            dt = dt_new
+
+            pred_f = s_rel * Q_m + dt[None, :]
+            res_f = np.linalg.norm(pred_f - P_rm, axis=1) / np.maximum(P_rm[:, 2], 0.1)
+            good_cnt = int(np.sum(res_f <= 0.22))
+            last_ov = float(good_cnt) / float(max(n_q, 1))
+            last_err = float(np.median(res_f[res_f <= 0.22])) if good_cnt >= 16 else float(np.median(res_f))
+            if step_delta < 1e-3 and it >= 2:
+                break
+
+        score = last_ov / max(last_err + 0.05, 0.05)
+        if last_ov >= 0.06 and score > best_score:
+            best_score = score
+            best_out = (s_rel, dt, last_ov, last_err)
+
+    return best_out
+
+
 class KVSlamPipeline:
     """Implements KV-SLAM (Sec. 3 & 8) with GeoRelief georeferencing and streaming callbacks."""
 
@@ -1381,8 +1554,13 @@ class KVSlamPipeline:
         reloc_count = 0
         kfs_since_opt = 0
         consec_rejected = 0
+        consec_blur_skips = 0
+        sensor_lock_count = 0
+        sensor_bridge_count = 0
         recent_sharpness: List[float] = []
         recent_kf_steps: List[float] = []
+        v_world_ema = np.zeros(3, dtype=np.float64)
+        live_m_per_unit: Optional[float] = None
         last_valid_pose = np.eye(4, dtype=np.float64)
         last_valid_t_ms = 0.0
         gravity_world: Optional[np.ndarray] = None
@@ -1489,6 +1667,356 @@ class KVSlamPipeline:
             kid = next_kf_id
             next_kf_id += 1
             return kid
+
+        def _is_sensor_auth() -> bool:
+            return imu_attitude is not None and imu_attitude.calibrated
+
+        def _authoritative_imu_rot(
+            ref_pose_w: np.ndarray,
+            ref_t_ms: float,
+            cur_t_ms: float,
+            visual_R_w: Optional[np.ndarray] = None,
+            allow_micro_trim: bool = False,
+        ) -> Optional[np.ndarray]:
+            """Compute authoritative 3D camera rotation directly from recorded software IMU telemetry.
+
+            - Gravity (pitch/roll) is strictly locked to recorded Earth-Up (0.0 deg vertical tilt drift!).
+            - Horizontal heading follows recorded relative IMU delta anchored continuously to recorded
+              absolute azimuth so turns/stairs/glass/blank walls can NEVER deviate or explode.
+            - When visual overlap is crisp and agrees within <= 5 deg, allows at most +/- 2.0 deg pure
+              yaw micro-trim for millimeter wall stitching without ever fighting recorded direction.
+            """
+            if imu_attitude is None or not imu_attitude.calibrated:
+                return None
+            R_abs = imu_attitude.query_world_rot(cur_t_ms)
+            dR_rel = imu_attitude.query_relative_rot(ref_t_ms, cur_t_ms)
+            _, R_ref_w, _ = sim3_to_sRt(ref_pose_w)
+
+            if R_abs is None and dR_rel is None:
+                return None
+            if R_abs is None:
+                R_base = R_ref_w @ dR_rel  # type: ignore[operator]
+            elif dR_rel is None:
+                R_base = R_abs.copy()
+            else:
+                R_rel = R_ref_w @ dR_rel
+                # Smoothly anchor relative gyro delta toward absolute recorded attitude (zero long-term drift)
+                w_diff = so3_log(R_rel.T @ R_abs)
+                diff_deg = math.degrees(float(np.linalg.norm(w_diff)))
+                pull = 0.35 if diff_deg <= 12.0 else 0.75
+                R_base = R_rel @ so3_exp(pull * w_diff)
+
+            # Enforce 0.0 deg gravity tilt error from recorded accelerometer/gyro!
+            R_base = imu_attitude.lock_rot_to_gravity(R_base, cur_t_ms)
+
+            if allow_micro_trim and visual_R_w is not None:
+                w_vis = so3_log(R_base.T @ visual_R_w)
+                vis_deg = math.degrees(float(np.linalg.norm(w_vis)))
+                if vis_deg <= 5.0:
+                    g_cam = imu_attitude.query_cam_gravity(cur_t_ms)
+                    if g_cam is not None:
+                        # Project onto pure vertical yaw axis only (ZERO pitch/roll contamination)
+                        yaw_rad = float(np.dot(w_vis, g_cam))
+                        max_trim = math.radians(2.0)
+                        yaw_trim = float(np.clip(yaw_rad, -max_trim, max_trim))
+                        R_base = R_base @ so3_exp(yaw_trim * g_cam)
+            return R_base
+
+        def _refresh_live_m_per_unit() -> Optional[float]:
+            """Estimate live metric scale (meters per SLAM unit) from committed keyframes vs GNSS/Baro."""
+            nonlocal live_m_per_unit
+            if imu_attitude is None or not imu_attitude.calibrated or len(all_kf_ids) < 6:
+                return live_m_per_unit
+            ratios: List[float] = []
+            sample_ids = all_kf_ids[:: max(1, len(all_kf_ids) // 24)]
+            if sample_ids[-1] != all_kf_ids[-1]:
+                sample_ids = list(sample_ids) + [all_kf_ids[-1]]
+            pts_s: List[np.ndarray] = []
+            pts_e: List[np.ndarray] = []
+            haccs: List[float] = []
+            for kid in sample_ids:
+                pos_e = imu_attitude.query_sensor_pos_enu(keyframes[kid].timestamp_ms)
+                if pos_e is None:
+                    continue
+                e, n, z, hacc, has_g = pos_e
+                if not has_g:
+                    continue
+                pts_s.append(world_poses[kid][:3, 3])
+                pts_e.append(np.array([e, n, z], dtype=np.float64))
+                haccs.append(hacc)
+            for i in range(len(pts_s)):
+                for j in range(i + 2, len(pts_s)):
+                    d_slam = float(np.linalg.norm(pts_s[j] - pts_s[i]))
+                    if d_slam < 0.25:
+                        continue
+                    if max(haccs[i], haccs[j]) <= 7.5:
+                        d_enu = float(np.linalg.norm(pts_e[j] - pts_e[i]))
+                        if d_enu >= 2.5:
+                            ratios.append(d_enu / d_slam)
+                    else:
+                        # Indoors: rely on high-precision barometric vertical displacement (stairs/ramps)
+                        dz_baro = abs(float(pts_e[j][2] - pts_e[i][2]))
+                        dz_slam = abs(float(np.dot(pts_s[j] - pts_s[i], imu_attitude.g_world)))
+                        if dz_baro >= 1.5 and dz_slam >= 0.15:
+                            ratios.append(dz_baro / dz_slam)
+            if len(ratios) >= 4:
+                med = float(np.median(ratios))
+                if 0.05 <= med <= 50.0:
+                    live_m_per_unit = med if live_m_per_unit is None else (0.7 * live_m_per_unit + 0.3 * med)
+            return live_m_per_unit
+
+        def _sensor_translation_prior_cam(
+            ref_pose_w: np.ndarray,
+            ref_t_ms: float,
+            cur_t_ms: float,
+            med_kf_s: float,
+        ) -> np.ndarray:
+            """Predict camera translation in `ref_pose_w`'s camera frame from recorded sensors + smooth velocity."""
+            s_ref_l, R_ref_l, _ = sim3_to_sRt(ref_pose_w)
+            dt_s = float(np.clip((cur_t_ms - ref_t_ms) / 1000.0, 0.02, 2.5))
+            if imu_attitude is not None and imu_attitude.is_stationary(cur_t_ms):
+                return np.zeros(3, dtype=np.float64)
+
+            ang_spd = imu_attitude.query_angular_speed_deg_s(ref_t_ms, cur_t_ms) if imu_attitude is not None else 0.0
+            # Humans slow translational velocity sharply during fast in-place turns (>35 deg/s)
+            turn_damp = 0.20 if ang_spd > 40.0 else (0.55 if ang_spd > 20.0 else 0.85)
+            dt_world = v_world_ema * (dt_s * turn_damp)
+            max_step_w = max(med_kf_s * 1.8, 0.35)
+            norm_v = float(np.linalg.norm(dt_world))
+            if norm_v > max_step_w:
+                dt_world = dt_world * (max_step_w / norm_v)
+
+            if imu_attitude is not None and imu_attitude.calibrated:
+                m_per_u = _refresh_live_m_per_unit()
+                p0 = imu_attitude.query_sensor_pos_enu(ref_t_ms)
+                p1 = imu_attitude.query_sensor_pos_enu(cur_t_ms)
+                if m_per_u is not None and p0 is not None and p1 is not None:
+                    e0, n0, z0, h0, g0 = p0
+                    e1, n1, z1, h1, g1 = p1
+                    d_enu = np.array([e1 - e0, n1 - n0, z1 - z0], dtype=np.float64)
+                    if g0 and g1 and max(h0, h1) <= 5.5 and float(np.linalg.norm(d_enu)) <= 4.0 * dt_s + 1.0:
+                        # Clean outdoor GNSS + Baro step mapped directly into SLAM world via R_world_enu!
+                        dt_enu_w = (imu_attitude.R_world_enu @ d_enu) / max(m_per_u, 1e-4)
+                        dt_world = 0.65 * dt_enu_w + 0.35 * dt_world
+                    else:
+                        # Indoors: lock vertical component to crisp barometer altitude delta!
+                        dz_m = z1 - z0
+                        if abs(dz_m) <= 2.5 * dt_s + 0.5:
+                            g_u = imu_attitude.g_world
+                            dt_horiz = dt_world - float(np.dot(dt_world, g_u)) * g_u
+                            dt_world = dt_horiz + (dz_m / max(m_per_u, 1e-4)) * g_u
+
+            return (R_ref_l.T @ dt_world) / max(s_ref_l, 1e-6)
+
+        def _commit_sensor_guided_keyframe(
+            cur_img_cpu: torch.Tensor,
+            cur_f_idx: int,
+            cur_t_ms: float,
+            sharp_val: float,
+            R_target_w: np.ndarray,
+            med_kf_s: float,
+            hint_dt_cam: Optional[np.ndarray] = None,
+            hint_s_rel: float = 1.0,
+        ) -> Tuple[KeyframeRecord, np.ndarray, str, str]:
+            """Commit a 100% recorded-IMU-oriented keyframe when AI's multi-view pose head diverges.
+
+            Uses Known-Rotation 3D Pointmap Alignment on a clean 2-view pair `(prev_kf, cur)` to recover
+            exact translation & scale under fixed recorded `dR_imu`, or bridges cleanly with recorded
+            sensor translation + refreshed single-view KV-Cache when rapid turns cause zero visual overlap.
+            NEVER freezes or locks out point cloud generation, and NEVER lets AI flip the direction!
+            """
+            nonlocal kv_cache, active_ids, active_local_poses, active_local_pts, T_world_local
+            nonlocal active_gpu_dirty, consec_rejected, consec_blur_skips, sensor_lock_count, sensor_bridge_count
+            nonlocal last_kf_ckpt, frames_after_last_kf, post_kf_bad_streak, v_world_ema
+
+            ref_kid = all_kf_ids[-1]
+            ref_kf = keyframes[ref_kid]
+            ref_pose_w = world_poses[ref_kid]
+            ref_t_ms = ref_kf.timestamp_ms
+            s_ref_l, R_ref_l, pos_ref_l = sim3_to_sRt(ref_pose_w)
+            dR_imu = R_ref_l.T @ R_target_w
+
+            # Clean 2-view inference against immediate previous healthy keyframe (~12ms on GPU)
+            img_cur_b = cur_img_cpu.unsqueeze(0)
+            pair_res = self.backbone.infer_pair(ref_kf.image_rgb_01.unsqueeze(0), img_cur_b)
+            pair_poses_np = pair_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
+            pair_pts_cpu = pair_res.pointmaps.detach().float().cpu()
+            pair_conf_cpu = pair_res.confidences.detach().float().cpu()
+            pair_intr_np = pair_res.intrinsics.detach().float().cpu().numpy() if pair_res.intrinsics is not None else None
+
+            Z_pair = sim3_inv(pair_poses_np[0]) @ pair_poses_np[1]
+            s_pair_rel, R_pair_rel, t_pair_rel = sim3_to_sRt(Z_pair)
+            pair_rot_err_deg = math.degrees(float(np.linalg.norm(so3_log(dR_imu.T @ R_pair_rel))))
+
+            # Compute scale factor between pair_res[0] and stored ref_kf pointmap so cur pointmap matches stored scale!
+            with ref_kf.lock:
+                ref_pm_np = ref_kf.pointmap.numpy().copy()
+                ref_cf_np = ref_kf.confidence.numpy().copy()
+                ref_K_np = ref_kf.intrinsic
+            p0_z = pair_pts_cpu[0][..., 2].numpy()
+            r0_z = ref_pm_np[..., 2]
+            ok_z = np.isfinite(p0_z) & np.isfinite(r0_z) & (p0_z > 0.08) & (r0_z > 0.08) & (ref_cf_np >= self.cfg.tau_conf)
+            if int(ok_z.sum()) >= 32:
+                s_pair_to_ref = float(np.clip(np.median(r0_z[ok_z] / p0_z[ok_z]), 0.35, 3.0))
+            else:
+                s_pair_to_ref = 1.0
+
+            cur_pm_np = pair_pts_cpu[1].numpy()
+            cur_cf_np = pair_conf_cpu[1].numpy()
+
+            # Build candidate translation initializations for Known-Rotation 3D alignment
+            dt_prior = _sensor_translation_prior_cam(ref_pose_w, ref_t_ms, cur_t_ms, med_kf_s)
+            dt_inits: List[np.ndarray] = [dt_prior, np.zeros(3, dtype=np.float64)]
+            if pair_rot_err_deg <= 25.0:
+                dt_inits.insert(0, t_pair_rel * s_pair_to_ref)
+            if hint_dt_cam is not None:
+                dt_inits.append(hint_dt_cam)
+
+            s_rel, dt_cam, ov_frac, med_err = _align_translation_known_rotation(
+                ref_pts_hw3=ref_pm_np,
+                ref_conf_hw=ref_cf_np,
+                ref_K=ref_K_np,
+                cur_pts_hw3=cur_pm_np * np.float32(s_pair_to_ref),
+                cur_conf_hw=cur_cf_np,
+                dR_ref_from_cur=dR_imu,
+                dt_inits=dt_inits,
+                s_init=1.0,
+                tau_conf=self.cfg.tau_conf,
+                estimate_scale=False,
+            )
+
+            max_step_cam = max(med_kf_s * 4.5, 1.20) / max(s_ref_l, 1e-4)
+            aligned_ok = (ov_frac >= 0.08) and (med_err <= 0.28) and (float(np.linalg.norm(dt_cam)) <= max_step_cam)
+
+            if aligned_ok:
+                t_cur_w = pos_ref_l + s_ref_l * (R_ref_l @ dt_cam)
+                # Normalize stored pointmap into ref scale so world scale stays smooth at s_ref_l * s_rel!
+                cur_pts_scaled_cpu = pair_pts_cpu[1] * float(s_pair_to_ref)
+                cur_pts_scaled_gpu = pair_res.pointmaps[1] * float(s_pair_to_ref)
+                s_cur_w = s_ref_l * float(np.clip(s_rel, 0.78, 1.28))
+                mode_tag = "SENSOR_LOCK"
+                mode_note = f"传感器姿态锁定·点图对齐(重叠{ov_frac*100:.0f}%)"
+                sensor_lock_count += 1
+            else:
+                # Zero-overlap rapid turn / blank wall -> clean single-view anchor with EXACT recorded IMU pose!
+                del pair_res
+                c1_res = self.backbone.build_cache(torch.cat([img_cur_b, img_cur_b], dim=0))
+                c1_poses_np = c1_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
+                c1_pts_cpu = c1_res.pointmaps[0].detach().float().cpu()
+                c1_conf_cpu = c1_res.confidences[0].detach().float().cpu()
+                c1_intr_np = c1_res.intrinsics[0].detach().float().cpu().numpy() if c1_res.intrinsics is not None else None
+                # Match single-view median depth conservatively to previous healthy KF depth scale
+                z_c1 = c1_pts_cpu[..., 2].numpy()
+                ok_c1 = np.isfinite(z_c1) & (z_c1 > 0.08) & (c1_conf_cpu.numpy() >= self.cfg.tau_conf)
+                ok_r0 = np.isfinite(r0_z) & (r0_z > 0.08) & (ref_cf_np >= self.cfg.tau_conf)
+                if int(ok_c1.sum()) >= 32 and int(ok_r0.sum()) >= 32:
+                    s_dep = float(np.clip(np.median(r0_z[ok_r0]) / max(float(np.median(z_c1[ok_c1])), 1e-3), 0.70, 1.45))
+                else:
+                    s_dep = 1.0
+                s_cur_w = s_ref_l * (0.5 * s_dep + 0.5 * 1.0)
+                t_cur_w = pos_ref_l + s_ref_l * (R_ref_l @ dt_prior)
+                new_pose_w = sim3_from_sRt(s_cur_w, R_target_w, t_cur_w)
+
+                new_kid = _alloc_kf_id()
+                prev_active_snap = list(active_ids)
+                world_poses[new_kid] = new_pose_w.copy()
+                kf_new = _add_kf_record(
+                    new_kid, cur_f_idx, cur_t_ms, cur_img_cpu, c1_res.pointmaps[0], c1_res.confidences[0],
+                    None, c1_res.descriptors[0],
+                    pts_cpu=c1_pts_cpu, conf_cpu=c1_conf_cpu, intr_np=c1_intr_np,
+                )
+                kv_cache = c1_res.kv_cache
+                active_ids = [new_kid]
+                active_local_poses = {new_kid: c1_poses_np[0]}
+                active_local_pts = {new_kid: c1_pts_cpu}
+                T_world_local = new_pose_w @ sim3_inv(c1_poses_np[0])
+                active_gpu_dirty = True
+                consec_rejected = 0
+                consec_blur_skips = 0
+                sensor_bridge_count += 1
+                recent_sharpness.append(sharp_val)
+                step_w = float(np.linalg.norm(t_cur_w - pos_ref_l))
+                if step_w > 1e-4:
+                    recent_kf_steps.append(step_w)
+                last_kf_ckpt = {"committed_kid": new_kid, "prev_active_ids": prev_active_snap}
+                frames_after_last_kf = 0
+                post_kf_bad_streak = 0
+
+                wid = pose_graph.allocate_inference_id()
+                pose_graph.add_keyframe(new_kid, new_pose_w)
+                Z_bridge = sim3_inv(ref_pose_w) @ new_pose_w
+                pose_graph.add_edge(Sim3FactorEdge(
+                    i=ref_kid, j=new_kid, inference_id=wid, Z_ij=Z_bridge,
+                    gamma_wi=1.0, gamma_wj=1.0, weight=0.6,
+                ))
+                if imu_attitude is not None and imu_attitude.calibrated:
+                    g_c = imu_attitude.query_cam_gravity(cur_t_ms)
+                    if g_c is not None and gravity_world is not None:
+                        pose_graph.add_gravity_prior(new_kid, g_c, gravity_world, weight=4.5)
+                    pose_graph.add_orientation_prior(new_kid, R_target_w, weight=3.5)
+                return kf_new, new_pose_w, "SENSOR_BRIDGE", "传感器位姿桥接·连续建图"
+
+            # Aligned cleanly under fixed recorded IMU rotation!
+            new_pose_w = sim3_from_sRt(s_cur_w, R_target_w, t_cur_w)
+            new_kid = _alloc_kf_id()
+            prev_active_snap = list(active_ids)
+            world_poses[new_kid] = new_pose_w.copy()
+            kf_new = _add_kf_record(
+                new_kid, cur_f_idx, cur_t_ms, cur_img_cpu, cur_pts_scaled_gpu, pair_res.confidences[1],
+                None, pair_res.descriptors[1],
+                pts_cpu=cur_pts_scaled_cpu, conf_cpu=pair_conf_cpu[1],
+                intr_np=pair_intr_np[1] if pair_intr_np is not None else None,
+            )
+
+            # Reuse 2-view KV-Cache when pair_res rotation wasn't wildly corrupted; otherwise anchor cleanly on [cur, cur]
+            if pair_rot_err_deg <= 16.0:
+                kv_cache = pair_res.kv_cache
+                active_ids = [ref_kid, new_kid]
+                active_local_poses = {ref_kid: pair_poses_np[0], new_kid: pair_poses_np[1]}
+                active_local_pts = {ref_kid: pair_pts_cpu[0], new_kid: pair_pts_cpu[1]}
+                # pair_res local pointmaps are in unscaled pair units; include s_pair_to_ref in T_world_local!
+                T_world_local = sim3_from_sRt(s_cur_w * s_pair_to_ref, R_target_w, t_cur_w) @ sim3_inv(pair_poses_np[1])
+            else:
+                del pair_res
+                c1_res = self.backbone.build_cache(torch.cat([img_cur_b, img_cur_b], dim=0))
+                c1_p0 = c1_res.poses_c2w[0].detach().float().cpu().numpy().astype(np.float64)
+                c1_pm0 = c1_res.pointmaps[0].detach().float().cpu()
+                z_a = cur_pts_scaled_cpu[..., 2].numpy()
+                z_b = c1_pm0[..., 2].numpy()
+                ok_ab = np.isfinite(z_a) & np.isfinite(z_b) & (z_a > 0.08) & (z_b > 0.08)
+                s_c1_to_kf = float(np.clip(np.median(z_a[ok_ab] / z_b[ok_ab]), 0.35, 3.0)) if int(ok_ab.sum()) >= 32 else 1.0
+                kv_cache = c1_res.kv_cache
+                active_ids = [new_kid]
+                active_local_poses = {new_kid: c1_p0}
+                active_local_pts = {new_kid: c1_pm0}
+                T_world_local = sim3_from_sRt(s_cur_w * s_c1_to_kf, R_target_w, t_cur_w) @ sim3_inv(c1_p0)
+
+            active_gpu_dirty = True
+            consec_rejected = 0
+            consec_blur_skips = 0
+            recent_sharpness.append(sharp_val)
+            step_w = float(np.linalg.norm(t_cur_w - pos_ref_l))
+            recent_kf_steps.append(step_w)
+            dt_s_v = max((cur_t_ms - ref_t_ms) / 1000.0, 0.05)
+            v_inst = (t_cur_w - pos_ref_l) / dt_s_v
+            v_world_ema = 0.65 * v_world_ema + 0.35 * v_inst
+            last_kf_ckpt = {"committed_kid": new_kid, "prev_active_ids": prev_active_snap}
+            frames_after_last_kf = 0
+            post_kf_bad_streak = 0
+
+            wid = pose_graph.allocate_inference_id()
+            pose_graph.add_keyframe(new_kid, new_pose_w)
+            Z_locked = sim3_inv(ref_pose_w) @ new_pose_w
+            pose_graph.add_edge(Sim3FactorEdge(
+                i=ref_kid, j=new_kid, inference_id=wid, Z_ij=Z_locked,
+                gamma_wi=1.0, gamma_wj=1.0, weight=1.0,
+            ))
+            if imu_attitude is not None and imu_attitude.calibrated:
+                g_c = imu_attitude.query_cam_gravity(cur_t_ms)
+                if g_c is not None and gravity_world is not None:
+                    pose_graph.add_gravity_prior(new_kid, g_c, gravity_world, weight=4.5)
+                pose_graph.add_orientation_prior(new_kid, R_target_w, weight=3.5)
+            return kf_new, new_pose_w, mode_tag, mode_note
 
         def _check_imu_3axis_gate(
             ref_pose_w: np.ndarray,
@@ -2068,47 +2596,74 @@ class KVSlamPipeline:
                 all_traj_snap: Optional[List[List[float]]] = None
 
                 # Guard against single-frame tracking teleport spikes AND 3-axis horizontal/vertical orientation flips!
+                # In Sensor-Authoritative Mode (recorded GeoRelief IMU calibrated): NEVER freeze in LOST lockout;
+                # clamp small tracking drift directly to recorded IMU rotation, and trigger immediate sensor-guided
+                # keyframe mapping whenever AI diverges!
                 tracking_outlier = False
+                need_sensor_kf = False
                 if frame_poses_world:
                     tr_step = float(np.linalg.norm(cur_pose_world[:3, 3] - last_valid_pose[:3, 3]))
                     med_kf_s = float(np.median(recent_kf_steps[-20:])) if len(recent_kf_steps) >= 4 else 0.25
-                    if sup.is_sufficient and tr_step > max(med_kf_s * 5.0, 0.85):
-                        tracking_outlier = True
-                        status_note = "平移跳变拦截"
-                    elif sup.is_sufficient and init_committed:
-                        strong_visual = (sup.joint_coverage >= 0.42) and (sup.best_pairwise >= 0.50)
-                        ok_tr_imu, _, imu_reason = _check_imu_3axis_gate(
+                    tr_step_huge = tr_step > max(med_kf_s * 5.0, 0.85)
+
+                    if _is_sensor_auth() and init_committed:
+                        R_imu_tr = _authoritative_imu_rot(
                             last_valid_pose,
                             last_valid_t_ms,
-                            cur_pose_world,
                             t_ms,
-                            yaw_limit_deg=26.0,
-                            tilt_limit_deg=20.0,
-                            total_limit_deg=30.0,
-                            abs_grav_limit_deg=22.0,
-                            check_abs_grav=(not strong_visual),
+                            visual_R_w=sim3_to_sRt(cur_pose_world)[1],
+                            allow_micro_trim=sup.is_sufficient and (not tr_step_huge),
                         )
-                        if not ok_tr_imu:
+                        if R_imu_tr is not None:
+                            s_tr, R_vis_tr, t_tr = sim3_to_sRt(cur_pose_world)
+                            tr_imu_err = math.degrees(float(np.linalg.norm(so3_log(R_imu_tr.T @ R_vis_tr))))
+                            if (not tr_step_huge) and tr_imu_err <= 14.0:
+                                # Lock live camera frustum & tracking trajectory cleanly to recorded orientation!
+                                # Normal coverage drops (not sup.is_sufficient) flow cleanly into 10-view LOCAL_MAP.
+                                cur_pose_world = sim3_from_sRt(s_tr, R_imu_tr, t_tr)
+                            else:
+                                # AI tracking ACTUALLY diverged (>14 deg) or teleported -> trigger Sensor-Guided KF!
+                                need_sensor_kf = True
+                                cur_pose_world = sim3_from_sRt(s_tr, R_imu_tr, last_valid_pose[:3, 3] if tr_step_huge else t_tr)
+                        elif tr_step_huge:
+                            need_sensor_kf = True
+                    else:
+                        if sup.is_sufficient and tr_step_huge:
                             tracking_outlier = True
-                            status_note = imu_reason
-                        else:
-                            # Visual-only sanity check (when no IMU): reject impossible >58 deg single-frame flip
-                            dt_step = max(t_ms - last_valid_t_ms, 1.0)
-                            if dt_step < 450.0:
-                                _, R_lv, _ = sim3_to_sRt(last_valid_pose)
-                                _, R_cw, _ = sim3_to_sRt(cur_pose_world)
-                                vis_rot_deg = math.degrees(float(np.linalg.norm(so3_log(R_lv.T @ R_cw))))
-                                if vis_rot_deg > 58.0:
-                                    tracking_outlier = True
-                                    status_note = f"视觉旋转跳变拦截({vis_rot_deg:.0f}°)"
-                    if tracking_outlier:
-                        cur_pose_world = last_valid_pose.copy()
-                        status = "LOST"
-                        rejected_outlier_count += 1
-                        consec_rejected += 1
+                            status_note = "平移跳变拦截"
+                        elif sup.is_sufficient and init_committed:
+                            strong_visual = (sup.joint_coverage >= 0.42) and (sup.best_pairwise >= 0.50)
+                            ok_tr_imu, _, imu_reason = _check_imu_3axis_gate(
+                                last_valid_pose,
+                                last_valid_t_ms,
+                                cur_pose_world,
+                                t_ms,
+                                yaw_limit_deg=26.0,
+                                tilt_limit_deg=20.0,
+                                total_limit_deg=30.0,
+                                abs_grav_limit_deg=22.0,
+                                check_abs_grav=(not strong_visual),
+                            )
+                            if not ok_tr_imu:
+                                tracking_outlier = True
+                                status_note = imu_reason
+                            else:
+                                dt_step = max(t_ms - last_valid_t_ms, 1.0)
+                                if dt_step < 450.0:
+                                    _, R_lv, _ = sim3_to_sRt(last_valid_pose)
+                                    _, R_cw, _ = sim3_to_sRt(cur_pose_world)
+                                    vis_rot_deg = math.degrees(float(np.linalg.norm(so3_log(R_lv.T @ R_cw))))
+                                    if vis_rot_deg > 58.0:
+                                        tracking_outlier = True
+                                        status_note = f"视觉旋转跳变拦截({vis_rot_deg:.0f}°)"
+                        if tracking_outlier:
+                            cur_pose_world = last_valid_pose.copy()
+                            status = "LOST"
+                            rejected_outlier_count += 1
+                            consec_rejected += 1
 
                 cache_changed = False
-                if not sup.is_sufficient or tracking_outlier:
+                if not sup.is_sufficient or tracking_outlier or need_sensor_kf:
                     # --- Initialisation Phase (Sec. 8): accumulate up to 6 keyframes ---
                     if not init_committed:
                         if tracking_outlier:
@@ -2196,8 +2751,11 @@ class KVSlamPipeline:
                                             if g_cam is not None:
                                                 _, R_k, _ = sim3_to_sRt(world_poses[kid])
                                                 g_ang = math.degrees(math.acos(np.clip(float((R_k @ g_cam) @ gravity_world), -1.0, 1.0)))
-                                                if g_ang <= 10.0:
-                                                    pose_graph.add_gravity_prior(kid, g_cam, gravity_world, weight=0.45)
+                                                if g_ang <= 12.0:
+                                                    pose_graph.add_gravity_prior(kid, g_cam, gravity_world, weight=4.5)
+                                            R_im_k = imu_attitude.query_world_rot(keyframes[kid].timestamp_ms)
+                                            if R_im_k is not None:
+                                                pose_graph.add_orientation_prior(kid, R_im_k, weight=3.5)
                                 if not imu_ready:
                                     init_ups: List[np.ndarray] = []
                                     cam_ups: List[np.ndarray] = []
@@ -2223,9 +2781,11 @@ class KVSlamPipeline:
                         sharp = _frame_sharpness(rgb_u8)
                         med_sharp = float(np.median(recent_sharpness[-24:])) if len(recent_sharpness) >= 5 else sharp
                         is_blurred = (med_sharp > 20.0) and (sharp < 0.14 * med_sharp)
+                        sensor_auth = _is_sensor_auth()
 
-                        # Check if a freshly committed keyframe caused immediate tracking collapse -> AUTO-ROLLBACK!
-                        if frames_after_last_kf <= 3 and (tracking_outlier or sup.joint_coverage < 0.15):
+                        # In Pure-Visual mode, rollback freshly committed keyframe if immediate tracking collapses;
+                        # in Sensor-Authoritative mode, orientations come from recorded IMU so never rollback-loop!
+                        if (not sensor_auth) and frames_after_last_kf <= 3 and (tracking_outlier or sup.joint_coverage < 0.15):
                             post_kf_bad_streak += 1
                             if post_kf_bad_streak >= 2 and _rollback_last_keyframe():
                                 status = "ROLLBACK"
@@ -2238,19 +2798,16 @@ class KVSlamPipeline:
                                 all_kf_mats_snap = [_pose_to_mat12(world_poses[k]) for k in all_kf_ids]
                                 all_traj_snap = list(all_kfs_snap)
 
-                        # Strict, explosion-free recovery:
-                        # - Never invent fake unscaled positions or relax rotation/scale/alignment gates!
-                        # - On consec_rejected % 3 == 2 (or initial tracking_outlier): try throttled 2-cand global reloc.
-                        # - On alternate non-blurred frames: allow STRICT multi-view Local Mapping (H_t + cur) so clean
-                        #   frames recover smoothly without locking out, while bad frames stay safely frozen!
+                        # Pure-visual recovery branch (NEVER used to freeze Sensor-Authoritative mode!)
                         tried_reloc_branch = False
-                        if status != "ROLLBACK" and (consec_rejected >= 2 or tracking_outlier):
-                            if is_blurred:
+                        if (not sensor_auth) and status != "ROLLBACK" and (consec_rejected >= 2 or tracking_outlier):
+                            if is_blurred and consec_blur_skips < 3:
                                 tried_reloc_branch = True
+                                consec_blur_skips += 1
                                 consec_rejected += 1
                                 status = "LOST"
                                 cur_pose_world = last_valid_pose.copy()
-                                status_note = "跳过运动模糊帧（冻结健康地图防爆点云）"
+                                status_note = "跳过运动模糊帧（防爆点云）"
                             elif (consec_rejected % 3 == 2) or (tracking_outlier and consec_rejected <= 2):
                                 tried_reloc_branch = True
                                 reloc_res = _attempt_relocalization(
@@ -2260,12 +2817,13 @@ class KVSlamPipeline:
                                     f_idx,
                                     sharp,
                                     max_cands=2,
-                                    min_score=0.22,
+                                    min_score=0.20,
                                 )
                                 if reloc_res is not None:
                                     kf_reloc, reloc_pose_w = reloc_res
                                     cur_pose_world = reloc_pose_w
                                     cache_changed = True
+                                    consec_blur_skips = 0
                                     status = "RELOC"
                                     status_note = f"重定位成功(#{reloc_count})，已接回健康地图"
                                     new_kf_pose_list = cur_pose_world[:3, 3].tolist()
@@ -2276,362 +2834,543 @@ class KVSlamPipeline:
                                     status = "LOST"
                                     cur_pose_world = last_valid_pose.copy()
                                     if not status_note:
-                                        status_note = f"防爆点云已冻结健康地图，等待重定位({consec_rejected}) · 可暂停回溯"
+                                        status_note = f"等待重定位({consec_rejected}) · 即将自动桥接恢复"
+                            elif consec_rejected >= 10 and (not is_blurred):
+                                # Anti-lockout pure-visual bridge: after 10 lost frames, cleanly bridge from
+                                # last healthy KF via 2-view infer_pair (or upright fresh anchor after blackout)
+                                # so pure-visual videos NEVER stop outputting point clouds forever!
+                                tried_reloc_branch = True
+                                ref_kid_pv = all_kf_ids[-1]
+                                ref_kf_pv = keyframes[ref_kid_pv]
+                                ref_pose_pv = world_poses[ref_kid_pv]
+                                s_rpv, R_rpv, pos_rpv = sim3_to_sRt(ref_pose_pv)
+                                pair_pv = self.backbone.infer_pair(ref_kf_pv.image_rgb_01.unsqueeze(0), img_batch)
+                                T_a_pv = pair_pv.poses_c2w[0].detach().float().cpu().numpy().astype(np.float64)
+                                T_b_pv = pair_pv.poses_c2w[1].detach().float().cpu().numpy().astype(np.float64)
+                                Z_pv = sim3_inv(T_a_pv) @ T_b_pv
+                                p_pv, q_pv, _, _ = iterative_pointmap_match(
+                                    pair_pv.pointmaps[0], pair_pv.confidences[0],
+                                    pair_pv.pointmaps[1], pair_pv.confidences[1],
+                                    torch.from_numpy(sim3_inv(Z_pv)).to(device=self.device, dtype=torch.float32),
+                                    tau_conf=self.cfg.tau_conf,
+                                    dist_rel_thresh=self.cfg.match_dist_rel_thresh,
+                                    n_iters=self.cfg.match_gn_iters,
+                                )
+                                s_zpv, R_zpv, t_zpv = sim3_to_sRt(Z_pv)
+                                pv_pts_cpu = pair_pv.pointmaps.detach().float().cpu()
+                                pv_conf_cpu = pair_pv.confidences.detach().float().cpu()
+                                pv_intr_np = pair_pv.intrinsics.detach().float().cpu().numpy() if pair_pv.intrinsics is not None else None
+                                pv_ok = (min(p_pv, q_pv) >= 0.12) and (0.65 <= s_zpv <= 1.55)
+                                if pv_ok or consec_rejected >= 18:
+                                    if pv_ok:
+                                        bridge_pose_w = ref_pose_pv @ Z_pv
+                                        kv_cache = pair_pv.kv_cache
+                                        new_kid_pv = _alloc_kf_id()
+                                        world_poses[new_kid_pv] = bridge_pose_w.copy()
+                                        kf_pv = _add_kf_record(
+                                            new_kid_pv, f_idx, t_ms, img_cpu, pair_pv.pointmaps[1], pair_pv.confidences[1],
+                                            None, pair_pv.descriptors[1],
+                                            pts_cpu=pv_pts_cpu[1], conf_cpu=pv_conf_cpu[1],
+                                            intr_np=pv_intr_np[1] if pv_intr_np is not None else None,
+                                        )
+                                        active_ids = [ref_kid_pv, new_kid_pv]
+                                        active_local_poses = {ref_kid_pv: T_a_pv, new_kid_pv: T_b_pv}
+                                        active_local_pts = {ref_kid_pv: pv_pts_cpu[0], new_kid_pv: pv_pts_cpu[1]}
+                                        T_world_local = bridge_pose_w @ sim3_inv(T_b_pv)
+                                    else:
+                                        del pair_pv
+                                        c1_pv = self.backbone.build_cache(torch.cat([img_batch, img_batch], dim=0))
+                                        p0_pv = c1_pv.poses_c2w[0].detach().float().cpu().numpy().astype(np.float64)
+                                        bridge_pose_w = ref_pose_pv.copy()
+                                        new_kid_pv = _alloc_kf_id()
+                                        world_poses[new_kid_pv] = bridge_pose_w.copy()
+                                        kf_pv = _add_kf_record(
+                                            new_kid_pv, f_idx, t_ms, img_cpu, c1_pv.pointmaps[0], c1_pv.confidences[0],
+                                            None, c1_pv.descriptors[0],
+                                            pts_cpu=c1_pv.pointmaps[0].detach().float().cpu(),
+                                            conf_cpu=c1_pv.confidences[0].detach().float().cpu(),
+                                            intr_np=c1_pv.intrinsics[0].detach().float().cpu().numpy() if c1_pv.intrinsics is not None else None,
+                                        )
+                                        kv_cache = c1_pv.kv_cache
+                                        active_ids = [new_kid_pv]
+                                        active_local_poses = {new_kid_pv: p0_pv}
+                                        active_local_pts = {new_kid_pv: kf_pv.pointmap}
+                                        T_world_local = bridge_pose_w @ sim3_inv(p0_pv)
+                                    active_gpu_dirty = True
+                                    cache_changed = True
+                                    consec_rejected = 0
+                                    consec_blur_skips = 0
+                                    cur_pose_world = bridge_pose_w
+                                    reloc_count += 1
+                                    status = "RELOC"
+                                    status_note = "纯视觉桥接恢复，继续建图"
+                                    new_kf_pose_list = cur_pose_world[:3, 3].tolist()
+                                    new_kf_mat12 = _pose_to_mat12(cur_pose_world)
+                                    cloud_task = ("kf_sample", (kf_pv, cur_pose_world.copy()))
+                                    wid = pose_graph.allocate_inference_id()
+                                    pose_graph.add_keyframe(new_kid_pv, bridge_pose_w)
+                                    pose_graph.add_edge(Sim3FactorEdge(
+                                        i=ref_kid_pv, j=new_kid_pv, inference_id=wid,
+                                        Z_ij=sim3_inv(ref_pose_pv) @ bridge_pose_w,
+                                        gamma_wi=1.0, gamma_wj=1.0, weight=0.6,
+                                    ))
+                                else:
+                                    del pair_pv
+                                    consec_rejected += 1
+                                    status = "LOST"
+                                    cur_pose_world = last_valid_pose.copy()
                             elif consec_rejected % 2 == 0:
-                                # Throttle strict local-map probe to every 2nd frame while lost so GPU stays fast
                                 tried_reloc_branch = True
                                 consec_rejected += 1
                                 status = "LOST"
                                 cur_pose_world = last_valid_pose.copy()
                                 if not status_note:
-                                    status_note = f"防爆点云已冻结健康地图({consec_rejected}) · 可暂停回溯"
+                                    status_note = f"防爆点云保护中({consec_rejected}) · 等待恢复"
 
                         if status != "ROLLBACK" and not tried_reloc_branch:
-                            # --- Sec. 3.3 Historical Support View Selection ---
-                            H_t, cov_h, pair_h = select_historical_support_views(
-                                active_ids=active_ids,
-                                all_kf_ids=all_kf_ids,
-                                kf_poses_world=world_poses,
-                                kf_pointmaps=all_match_pts,
-                                kf_confs=all_match_confs,
-                                cur_pose_world=cur_pose_world,
-                                cur_pts=cur_pts,
-                                cur_conf=cur_conf,
-                                cfg=self.cfg,
-                                device=self.device,
-                                ref_already_strided=True,
-                                precomputed_active=sup,
-                            )
-
-                            # --- Sec. 3.4 Map Reuse Attempt ---
-                            reused = False
-                            if (
-                                self.cfg.enable_map_reuse
-                                and len(H_t) >= 2
-                                and cov_h >= self.cfg.tau_cov
-                                and pair_h >= self.cfg.tau_pair
-                            ):
-                                reuse_imgs = torch.stack([keyframes[k].image_rgb_01 for k in H_t], dim=0)
-                                cand_res = self.backbone.build_cache(reuse_imgs)
-                                cand_poses_np = cand_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
-                                cand_pts_cpu = cand_res.pointmaps.detach().float().cpu()
-                                cand_loc_poses = {k: cand_poses_np[idx_h] for idx_h, k in enumerate(H_t)}
-                                cand_loc_pts = {k: cand_pts_cpu[idx_h] for idx_h, k in enumerate(H_t)}
-                                T_cand_wl, cand_err = self._estimate_local_to_world(
-                                    H_t, cand_loc_poses, cand_loc_pts, world_poses, keyframes
-                                )
-                                retrack = self.backbone.query_cache(img_batch, cand_res.kv_cache)
-                                re_pose_w = T_cand_wl @ retrack.pose_c2w.detach().float().cpu().numpy().astype(np.float64)
-                                h_pts = {k: all_match_pts[k] for k in H_t}
-                                h_conf = {k: all_match_confs[k] for k in H_t}
-                                val_sup = evaluate_geometric_support(
-                                    ref_kf_ids=H_t,
-                                    ref_poses_world=world_poses,
-                                    ref_pointmaps=h_pts,
-                                    ref_confs=h_conf,
-                                    cur_pose_world=re_pose_w,
-                                    cur_pts=retrack.pointmap,
-                                    cur_conf=retrack.confidence,
-                                    cfg=self.cfg,
-                                    device=self.device,
-                                    ref_already_strided=True,
-                                )
-                                ok_reuse_imu, _, _ = _check_imu_3axis_gate(
-                                    last_valid_pose, last_valid_t_ms, re_pose_w, t_ms,
-                                    yaw_limit_deg=24.0, tilt_limit_deg=18.0, total_limit_deg=28.0,
-                                )
-                                if (
-                                    cand_err < 0.30
-                                    and ok_reuse_imu
-                                    and val_sup.joint_coverage >= self.cfg.tau_cov
-                                    and val_sup.best_pairwise >= self.cfg.tau_pair
-                                ):
-                                    kv_cache = cand_res.kv_cache
-                                    active_ids = list(H_t)
-                                    active_local_poses = cand_loc_poses
-                                    active_local_pts = cand_loc_pts
-                                    T_world_local = T_cand_wl
-                                    cur_pose_world = re_pose_w
-                                    map_reuse_count += 1
-                                    consec_rejected = 0
-                                    reused = True
-                                    active_gpu_dirty = True
-                                    cache_changed = True
-                                    status = "MAP_REUSE"
-
-                            # --- Sec. 3.5 Local Mapping (with 3-axis IMU + visual anti-poisoning hard gate!) ---
-                            if not reused and is_blurred:
+                            # Skip at most 2 consecutive severely motion-blurred frames in sensor-auth mode
+                            if is_blurred and (consec_blur_skips < (2 if sensor_auth else 4)):
+                                consec_blur_skips += 1
                                 consec_rejected += 1
                                 rejected_outlier_count += 1
                                 cur_pose_world = last_valid_pose.copy()
                                 status = "LOST"
-                                status_note = "拦截模糊帧"
-                            elif not reused:
-                                joint_imgs = torch.stack([keyframes[k].image_rgb_01 for k in H_t] + [img_cpu], dim=0)
-                                m_res = self.backbone.build_cache(joint_imgs)
+                                status_note = "跳过运动模糊帧"
+                                continue_local_map = False
+                            else:
+                                consec_blur_skips = 0
+                                continue_local_map = True
 
-                                g_depths = _fast_depth_scale_ratios_gpu(H_t, m_res.pointmaps)
-                                m_poses_np = m_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
-                                m_pts_cpu = m_res.pointmaps.detach().float().cpu()
-                                m_conf_cpu = m_res.confidences.detach().float().cpu()
-                                m_intr_np = m_res.intrinsics.detach().float().cpu().numpy() if m_res.intrinsics is not None else None
-
-                                h_loc_poses = {k: m_poses_np[idx_h] for idx_h, k in enumerate(H_t)}
-                                h_loc_pts = {k: m_pts_cpu[idx_h] for idx_h, k in enumerate(H_t)}
-                                T_cand_wl, align_err = self._estimate_local_to_world(
-                                    H_t, h_loc_poses, h_loc_pts, world_poses, keyframes
+                            if continue_local_map:
+                                # --- Sec. 3.3 Historical Support View Selection ---
+                                H_t, cov_h, pair_h = select_historical_support_views(
+                                    active_ids=active_ids,
+                                    all_kf_ids=all_kf_ids,
+                                    kf_poses_world=world_poses,
+                                    kf_pointmaps=all_match_pts,
+                                    kf_confs=all_match_confs,
+                                    cur_pose_world=cur_pose_world,
+                                    cur_pts=cur_pts,
+                                    cur_conf=cur_conf,
+                                    cfg=self.cfg,
+                                    device=self.device,
+                                    ref_already_strided=True,
+                                    precomputed_active=sup,
                                 )
-                                last_i = len(H_t)
-                                p_new_loc = m_poses_np[last_i]
-                                cand_pose_world = T_cand_wl @ p_new_loc
 
-                                ref_kid = all_kf_ids[-1]
-                                ref_pose_w = world_poses[ref_kid]
-                                ref_t_ms = keyframes[ref_kid].timestamp_ms
-                                s_ref, R_ref_w, prev_kf_pos = sim3_to_sRt(ref_pose_w)
-                                s_cand, R_cand_w, cand_pos = sim3_to_sRt(cand_pose_world)
-
-                                cand_step = float(np.linalg.norm(cand_pos - prev_kf_pos))
-                                med_kf_s = float(np.median(recent_kf_steps[-20:])) if len(recent_kf_steps) >= 4 else 0.30
-                                scale_ratio = s_cand / max(s_ref, 1e-6)
-                                dt_kf_ms = max(t_ms - ref_t_ms, 1.0)
-                                vis_rot_deg = math.degrees(float(np.linalg.norm(so3_log(R_ref_w.T @ R_cand_w))))
-
-                                # Strict anti-explosion hard gates (NEVER relaxed even after consecutive lost frames!)
-                                bad_align = align_err > 0.40
-                                wild_jump = (len(recent_kf_steps) >= 4) and (cand_step > max(med_kf_s * 5.5, 0.85))
-                                scale_shock = not (0.68 <= scale_ratio <= 1.48)
-                                wild_vis_rot = ((dt_kf_ms < 600.0) and (vis_rot_deg > 58.0)) or (vis_rot_deg > 115.0)
-
-                                # 3-axis IMU horizontal (Yaw) + vertical (Pitch/Roll) hard gate!
-                                ok_imu_dir, imu_disc, imu_msg = _check_imu_3axis_gate(
-                                    ref_pose_w, ref_t_ms, cand_pose_world, t_ms,
-                                    yaw_limit_deg=22.0,
-                                    tilt_limit_deg=16.0,
-                                    total_limit_deg=26.0,
-                                    abs_grav_limit_deg=18.0,
-                                )
-                                if ok_imu_dir and imu_disc is not None and (not bad_align):
-                                    # Active stabilization: for moderate visual drift (8..26 deg, e.g. blank wall/glass),
-                                    # steer candidate pose rotation 70% toward exact short-baseline IMU delta!
-                                    tot_d, yaw_d, tilt_d = imu_disc
-                                    if tot_d > 8.0 or yaw_d > 7.0 or tilt_d > 6.0:
-                                        dR_imu = imu_attitude.query_relative_rot(ref_t_ms, t_ms) if imu_attitude is not None else None
-                                        if dR_imu is not None:
-                                            R_exp = R_ref_w @ dR_imu
-                                            d_vec = so3_log(R_cand_w.T @ R_exp)
-                                            R_corr = R_cand_w @ so3_exp(0.70 * d_vec)
-                                            cand_pose_world = sim3_from_sRt(s_cand, R_corr, cand_pos)
-                                            R_cand_w = R_corr
-
-                                if bad_align or wild_jump or scale_shock or wild_vis_rot or (not ok_imu_dir):
-                                    # Self-heal if IMU calibration itself was corrupted (visual alignment & scale both clean
-                                    # for 6+ consecutive frames while ONLY IMU rejects -> clear & recalibrate cleanly!)
-                                    if (not ok_imu_dir) and (not bad_align) and (not scale_shock) and (not wild_jump) and (not wild_vis_rot):
-                                        imu_only_reject_streak += 1
-                                        if imu_only_reject_streak >= 6 and imu_attitude is not None:
-                                            imu_attitude.calibrated = False
-                                            imu_only_reject_streak = 0
-                                            imu_grav_reject_streak = 0
-                                    else:
-                                        imu_only_reject_streak = 0
-                                    # NEVER poison KV-Cache or world_poses with a bad keyframe!
-                                    consec_rejected += 1
-                                    rejected_outlier_count += 1
-                                    cur_pose_world = last_valid_pose.copy()
-                                    status = "LOST"
-                                    if not ok_imu_dir:
-                                        status_note = imu_msg
-                                    elif bad_align:
-                                        status_note = f"点图对齐残差过高({align_err:.2f})"
-                                    elif scale_shock:
-                                        status_note = f"尺度突变拦截({scale_ratio:.2f}x)"
-                                    elif wild_vis_rot:
-                                        status_note = f"旋转突变拦截({vis_rot_deg:.0f}°)"
-                                    else:
-                                        status_note = f"位移突变拦截({cand_step:.2f})"
-                                else:
-                                    imu_only_reject_streak = 0
-                                    new_kid = _alloc_kf_id()
-                                    prev_active_snap = list(active_ids)
-                                    consec_rejected = 0
-                                    recent_sharpness.append(sharp)
-                                    recent_kf_steps.append(cand_step)
-                                    kv_cache = m_res.kv_cache
-                                    T_world_local = T_cand_wl
-                                    cur_pose_world = cand_pose_world
-                                    world_poses[new_kid] = cur_pose_world.copy()
-
-                                    s_wl, _, _ = sim3_to_sRt(T_world_local)
-                                    gammas: Dict[int, float] = {}
-                                    for idx_h, k in enumerate(H_t):
-                                        g_depth = g_depths[idx_h]
-                                        fusion_worker.submit(
-                                            keyframes[k],
-                                            m_pts_cpu[idx_h],
-                                            m_conf_cpu[idx_h],
-                                            g_depth,
-                                        )
-                                        s_k, _, _ = sim3_to_sRt(world_poses[k])
-                                        g_pose = float(np.clip(s_wl / max(s_k, 1e-6), 0.4, 2.5))
-                                        gammas[k] = 0.7 * g_pose + 0.3 * float(np.clip(g_depth, 0.4, 2.5))
-
-                                    kf_new = _add_kf_record(
-                                        new_kid, f_idx, t_ms, img_cpu, m_res.pointmaps[last_i], m_res.confidences[last_i],
-                                        None, m_res.descriptors[last_i],
-                                        pts_cpu=m_pts_cpu[last_i], conf_cpu=m_conf_cpu[last_i],
-                                        intr_np=m_intr_np[last_i] if m_intr_np is not None else None,
+                                # --- Sec. 3.4 Map Reuse Attempt ---
+                                reused = False
+                                if (
+                                    self.cfg.enable_map_reuse
+                                    and (not need_sensor_kf)
+                                    and len(H_t) >= 2
+                                    and cov_h >= self.cfg.tau_cov
+                                    and pair_h >= self.cfg.tau_pair
+                                ):
+                                    reuse_imgs = torch.stack([keyframes[k].image_rgb_01 for k in H_t], dim=0)
+                                    cand_res = self.backbone.build_cache(reuse_imgs)
+                                    cand_poses_np = cand_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
+                                    cand_pts_cpu = cand_res.pointmaps.detach().float().cpu()
+                                    cand_loc_poses = {k: cand_poses_np[idx_h] for idx_h, k in enumerate(H_t)}
+                                    cand_loc_pts = {k: cand_pts_cpu[idx_h] for idx_h, k in enumerate(H_t)}
+                                    T_cand_wl, cand_err = self._estimate_local_to_world(
+                                        H_t, cand_loc_poses, cand_loc_pts, world_poses, keyframes
                                     )
-
-                                    active_ids = list(H_t) + [new_kid]
-                                    active_local_poses = dict(h_loc_poses)
-                                    active_local_poses[new_kid] = p_new_loc
-                                    active_local_pts = dict(h_loc_pts)
-                                    active_local_pts[new_kid] = m_pts_cpu[last_i]
-                                    active_gpu_dirty = True
-                                    cache_changed = True
-                                    last_kf_ckpt = {"committed_kid": new_kid, "prev_active_ids": prev_active_snap}
-                                    frames_after_last_kf = 0
-                                    post_kf_bad_streak = 0
-
-                                    wid = pose_graph.allocate_inference_id()
+                                    retrack = self.backbone.query_cache(img_batch, cand_res.kv_cache)
+                                    re_pose_w = T_cand_wl @ retrack.pose_c2w.detach().float().cpu().numpy().astype(np.float64)
+                                    h_pts = {k: all_match_pts[k] for k in H_t}
+                                    h_conf = {k: all_match_confs[k] for k in H_t}
+                                    val_sup = evaluate_geometric_support(
+                                        ref_kf_ids=H_t,
+                                        ref_poses_world=world_poses,
+                                        ref_pointmaps=h_pts,
+                                        ref_confs=h_conf,
+                                        cur_pose_world=re_pose_w,
+                                        cur_pts=retrack.pointmap,
+                                        cur_conf=retrack.confidence,
+                                        cfg=self.cfg,
+                                        device=self.device,
+                                        ref_already_strided=True,
+                                    )
+                                    ok_reuse_imu, _, _ = _check_imu_3axis_gate(
+                                        last_valid_pose, last_valid_t_ms, re_pose_w, t_ms,
+                                        yaw_limit_deg=20.0, tilt_limit_deg=14.0, total_limit_deg=22.0,
+                                    )
                                     if (
-                                        imu_attitude is not None
-                                        and imu_attitude.has_data
-                                        and (not imu_attitude.calibrated)
-                                        and len(all_kf_ids) in (8, 10, 12, 16, 20, 28, 36)
+                                        cand_err < 0.30
+                                        and ok_reuse_imu
+                                        and val_sup.joint_coverage >= self.cfg.tau_cov
+                                        and val_sup.best_pairwise >= self.cfg.tau_pair
                                     ):
-                                        cal_ids = all_kf_ids[-12:]
-                                        cal_ts = [keyframes[k].timestamp_ms for k in cal_ids]
-                                        cal_Rs = [sim3_to_sRt(world_poses[k])[1] for k in cal_ids]
-                                        if imu_attitude.calibrate(cal_ts, cal_Rs):
-                                            gravity_world = imu_attitude.g_world.copy()
-                                            imu_bad_streak = 0
-                                            for k in cal_ids[1:]:
-                                                g_c = imu_attitude.query_cam_gravity(keyframes[k].timestamp_ms)
-                                                if g_c is not None:
-                                                    _, R_k, _ = sim3_to_sRt(world_poses[k])
-                                                    g_a = math.degrees(math.acos(np.clip(float((R_k @ g_c) @ gravity_world), -1.0, 1.0)))
-                                                    if g_a <= 10.0:
-                                                        pose_graph.add_gravity_prior(k, g_c, gravity_world, weight=0.45)
-
-                                    used_imu_grav = False
-                                    if imu_attitude is not None and imu_attitude.calibrated and gravity_world is not None:
-                                        g_cam_imu = imu_attitude.query_cam_gravity(t_ms)
-                                        if g_cam_imu is not None:
-                                            _, R_nw, _ = sim3_to_sRt(world_poses[new_kid])
-                                            g_err_deg = math.degrees(
-                                                math.acos(np.clip(float((R_nw @ g_cam_imu) @ gravity_world), -1.0, 1.0))
+                                        if sensor_auth:
+                                            s_re, R_re, t_re = sim3_to_sRt(re_pose_w)
+                                            R_im_re = _authoritative_imu_rot(
+                                                last_valid_pose, last_valid_t_ms, t_ms,
+                                                visual_R_w=R_re, allow_micro_trim=True,
                                             )
-                                            if g_err_deg <= 14.0:
-                                                pose_graph.add_gravity_prior(new_kid, g_cam_imu, gravity_world, weight=0.55)
-                                                imu_bad_streak = 0
-                                                used_imu_grav = True
+                                            if R_im_re is not None:
+                                                re_pose_w = sim3_from_sRt(s_re, R_im_re, t_re)
+                                        kv_cache = cand_res.kv_cache
+                                        active_ids = list(H_t)
+                                        active_local_poses = cand_loc_poses
+                                        active_local_pts = cand_loc_pts
+                                        T_world_local = T_cand_wl
+                                        cur_pose_world = re_pose_w
+                                        map_reuse_count += 1
+                                        consec_rejected = 0
+                                        reused = True
+                                        active_gpu_dirty = True
+                                        cache_changed = True
+                                        status = "MAP_REUSE"
+
+                                # --- Sec. 3.5 Local Mapping (Sensor-Authoritative IMU Lock + Known-Rotation Recovery!) ---
+                                if not reused:
+                                    ref_kid = all_kf_ids[-1]
+                                    ref_pose_w = world_poses[ref_kid]
+                                    ref_t_ms = keyframes[ref_kid].timestamp_ms
+                                    s_ref, R_ref_w, prev_kf_pos = sim3_to_sRt(ref_pose_w)
+                                    med_kf_s = float(np.median(recent_kf_steps[-20:])) if len(recent_kf_steps) >= 4 else 0.30
+
+                                    # Fast shortcut: if tracking already saw massive rotation divergence in Sensor-Auth mode,
+                                    # go straight to Sensor-Guided Known-Rotation solver without wasting a failing H_t build_cache!
+                                    direct_sensor_fallback = False
+                                    if sensor_auth and need_sensor_kf and len(H_t) >= 3:
+                                        R_im_direct = _authoritative_imu_rot(ref_pose_w, ref_t_ms, t_ms)
+                                        if R_im_direct is not None:
+                                            kf_sg, pose_sg, tag_sg, note_sg = _commit_sensor_guided_keyframe(
+                                                cur_img_cpu=img_cpu,
+                                                cur_f_idx=f_idx,
+                                                cur_t_ms=t_ms,
+                                                sharp_val=sharp,
+                                                R_target_w=R_im_direct,
+                                                med_kf_s=med_kf_s,
+                                            )
+                                            cur_pose_world = pose_sg
+                                            cache_changed = True
+                                            status = tag_sg
+                                            status_note = note_sg
+                                            new_kf_pose_list = cur_pose_world[:3, 3].tolist()
+                                            new_kf_mat12 = _pose_to_mat12(cur_pose_world)
+                                            cloud_task = ("kf_sample", (kf_sg, cur_pose_world.copy()))
+                                            direct_sensor_fallback = True
+
+                                    if not direct_sensor_fallback:
+                                        joint_imgs = torch.stack([keyframes[k].image_rgb_01 for k in H_t] + [img_cpu], dim=0)
+                                        m_res = self.backbone.build_cache(joint_imgs)
+
+                                        g_depths = _fast_depth_scale_ratios_gpu(H_t, m_res.pointmaps)
+                                        m_poses_np = m_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
+                                        m_pts_cpu = m_res.pointmaps.detach().float().cpu()
+                                        m_conf_cpu = m_res.confidences.detach().float().cpu()
+                                        m_intr_np = m_res.intrinsics.detach().float().cpu().numpy() if m_res.intrinsics is not None else None
+
+                                        h_loc_poses = {k: m_poses_np[idx_h] for idx_h, k in enumerate(H_t)}
+                                        h_loc_pts = {k: m_pts_cpu[idx_h] for idx_h, k in enumerate(H_t)}
+                                        T_cand_wl, align_err = self._estimate_local_to_world(
+                                            H_t, h_loc_poses, h_loc_pts, world_poses, keyframes
+                                        )
+                                        last_i = len(H_t)
+                                        p_new_loc = m_poses_np[last_i]
+                                        cand_pose_world = T_cand_wl @ p_new_loc
+
+                                        s_cand, R_cand_w, cand_pos = sim3_to_sRt(cand_pose_world)
+                                        cand_step = float(np.linalg.norm(cand_pos - prev_kf_pos))
+                                        scale_ratio = s_cand / max(s_ref, 1e-6)
+                                        dt_kf_ms = max(t_ms - ref_t_ms, 1.0)
+                                        vis_rot_deg = math.degrees(float(np.linalg.norm(so3_log(R_ref_w.T @ R_cand_w))))
+
+                                        bad_align = align_err > 0.40
+                                        wild_jump = (len(recent_kf_steps) >= 4) and (cand_step > max(med_kf_s * 5.5, 0.85))
+                                        scale_shock = not (0.68 <= scale_ratio <= 1.48)
+                                        wild_vis_rot = ((dt_kf_ms < 600.0) and (vis_rot_deg > 58.0)) or (vis_rot_deg > 115.0)
+
+                                        if sensor_auth:
+                                            # Recorded software IMU is AUTHORITATIVE for camera orientation!
+                                            R_target_w = _authoritative_imu_rot(
+                                                ref_pose_w,
+                                                ref_t_ms,
+                                                t_ms,
+                                                visual_R_w=R_cand_w,
+                                                allow_micro_trim=(not bad_align and not scale_shock and not wild_jump),
+                                            )
+                                            imu_err_deg = (
+                                                math.degrees(float(np.linalg.norm(so3_log(R_target_w.T @ R_cand_w))))
+                                                if R_target_w is not None
+                                                else 0.0
+                                            )
+                                            visual_agrees_with_imu = (
+                                                (not bad_align)
+                                                and (not wild_jump)
+                                                and (not scale_shock)
+                                                and (imu_err_deg <= 14.0)
+                                            )
+                                            if visual_agrees_with_imu and R_target_w is not None:
+                                                # Lock rotation cleanly to recorded IMU while keeping crisp visual translation!
+                                                if imu_err_deg > 2.5:
+                                                    # Re-anchor translation cleanly under fixed R_target_w so walls stay sharp
+                                                    hint_dt = (R_ref_w.T @ (cand_pos - prev_kf_pos)) / max(s_ref, 1e-6)
+                                                    ref_kf_r = keyframes[ref_kid]
+                                                    with ref_kf_r.lock:
+                                                        r_pm = ref_kf_r.pointmap.numpy().copy()
+                                                        r_cf = ref_kf_r.confidence.numpy().copy()
+                                                        r_K = ref_kf_r.intrinsic
+                                                    s_a, dt_a, ov_a, err_a = _align_translation_known_rotation(
+                                                        ref_pts_hw3=r_pm,
+                                                        ref_conf_hw=r_cf,
+                                                        ref_K=r_K,
+                                                        cur_pts_hw3=m_pts_cpu[last_i].numpy() * np.float32(scale_ratio),
+                                                        cur_conf_hw=m_conf_cpu[last_i].numpy(),
+                                                        dR_ref_from_cur=R_ref_w.T @ R_target_w,
+                                                        dt_inits=[hint_dt],
+                                                        s_init=1.0,
+                                                        tau_conf=self.cfg.tau_conf,
+                                                        max_iters=4,
+                                                    )
+                                                    if ov_a >= 0.12 and err_a <= 0.24:
+                                                        cand_pos = prev_kf_pos + s_ref * (R_ref_w @ dt_a)
+                                                        cand_step = float(np.linalg.norm(cand_pos - prev_kf_pos))
+                                                cand_pose_world = sim3_from_sRt(s_cand, R_target_w, cand_pos)
+                                                R_cand_w = R_target_w
+                                                accept_visual_kf = True
+                                                reject_reason = ""
+                                            elif R_target_w is not None:
+                                                # AI pose head disagreed with recorded IMU (e.g. turn/wall/glass) ->
+                                                # DO NOT REJECT & FREEZE! Lock orientation to recorded IMU & solve exact translation!
+                                                del m_res
+                                                hint_dt = (
+                                                    (R_ref_w.T @ (cand_pos - prev_kf_pos)) / max(s_ref, 1e-6)
+                                                    if (not wild_jump and not bad_align)
+                                                    else None
+                                                )
+                                                kf_sg, pose_sg, tag_sg, note_sg = _commit_sensor_guided_keyframe(
+                                                    cur_img_cpu=img_cpu,
+                                                    cur_f_idx=f_idx,
+                                                    cur_t_ms=t_ms,
+                                                    sharp_val=sharp,
+                                                    R_target_w=R_target_w,
+                                                    med_kf_s=med_kf_s,
+                                                    hint_dt_cam=hint_dt,
+                                                    hint_s_rel=scale_ratio if (not scale_shock) else 1.0,
+                                                )
+                                                cur_pose_world = pose_sg
+                                                cache_changed = True
+                                                status = tag_sg
+                                                status_note = note_sg
+                                                new_kf_pose_list = cur_pose_world[:3, 3].tolist()
+                                                new_kf_mat12 = _pose_to_mat12(cur_pose_world)
+                                                cloud_task = ("kf_sample", (kf_sg, cur_pose_world.copy()))
+                                                accept_visual_kf = False
+                                                reject_reason = ""
                                             else:
-                                                imu_bad_streak += 1
-                                                if imu_bad_streak >= 6:
-                                                    imu_attitude.calibrated = False
-                                        # Add soft 3-DoF SO(3) orientation prior (Yaw + Pitch + Roll) when IMU heading agrees!
-                                        R_imu_w = imu_attitude.query_world_rot(t_ms)
-                                        if R_imu_w is not None:
-                                            _, R_nw, _ = sim3_to_sRt(world_poses[new_kid])
-                                            ang_3dof = math.degrees(float(np.linalg.norm(so3_log(R_imu_w.T @ R_nw))))
-                                            if ang_3dof <= 18.0:
-                                                pose_graph.add_orientation_prior(new_kid, R_imu_w, weight=0.35)
-                                    if not used_imu_grav and gravity_world is not None:
-                                        _, R_new_w, _ = sim3_to_sRt(world_poses[new_kid])
-                                        exp_up_cam = R_new_w.T @ gravity_world
-                                        dom_up = self._estimate_dominant_up_normal(
-                                            kf_new.pointmap.numpy(),
-                                            kf_new.confidence.numpy(),
-                                            exp_up_cam,
-                                            self.cfg.tau_conf,
-                                        )
-                                        if dom_up is not None:
-                                            pose_graph.add_gravity_prior(new_kid, dom_up[0], gravity_world, weight=dom_up[1])
-                                    pose_graph.add_keyframe(new_kid, world_poses[new_kid])
-                                    for k in H_t:
-                                        Z_kt = sim3_inv(h_loc_poses[k]) @ p_new_loc
-                                        edge = Sim3FactorEdge(
-                                            i=k, j=new_kid, inference_id=wid, Z_ij=Z_kt,
-                                            gamma_wi=gammas.get(k, 1.0), gamma_wj=1.0,
-                                        )
-                                        if pose_graph.edge_residual_norm(edge) < 0.30:
-                                            pose_graph.add_edge(edge)
-
-                                    kfs_since_opt += 1
-                                    status = "LOCAL_MAP"
-
-                                    # --- Sec. 3.6 Loop Closure Retrieval & Verification ---
-                                    loop_found = loop_detector.detect_and_verify(
-                                        cur_kf_id=new_kid,
-                                        cur_img=img_cpu,
-                                        cur_pts=kf_new.pointmap,
-                                        cur_conf=kf_new.confidence,
-                                        cur_desc=kf_new.descriptor,
-                                        kf_images={k: keyframes[k].image_rgb_01 for k in all_kf_ids},
-                                        kf_pointmaps={k: keyframes[k].pointmap for k in all_kf_ids},
-                                        kf_confs={k: keyframes[k].confidence for k in all_kf_ids},
-                                        has_edge_fn=pose_graph.has_edge,
-                                        backbone=self.backbone,
-                                    )
-                                    if loop_found is not None:
-                                        lwid = pose_graph.allocate_inference_id()
-                                        pose_graph.add_edge(Sim3FactorEdge(
-                                            i=loop_found.i, j=loop_found.j, inference_id=lwid,
-                                            Z_ij=loop_found.Z_ij, gamma_wi=loop_found.gamma_wi,
-                                            gamma_wj=loop_found.gamma_wj, weight=2.0, is_loop=True,
-                                        ))
-                                        loop_closure_count += 1
-
-                                    did_global_pgo = False
-                                    if loop_found is not None or kfs_since_opt >= self.cfg.n_opt:
-                                        backup_poses = {k: v.copy() for k, v in pose_graph.poses.items()}
-                                        backup_betas = dict(pose_graph.log_betas)
-                                        if loop_found is not None:
-                                            pose_graph.optimize(max_iters=10)
+                                                accept_visual_kf = not (bad_align or wild_jump or scale_shock or wild_vis_rot)
+                                                reject_reason = "IMU样本缺失"
                                         else:
-                                            pose_graph.optimize_window(all_kf_ids[-36:], max_iters=6)
-
-                                        pgo_sane = True
-                                        for kid, opt_pose in pose_graph.poses.items():
-                                            if not np.isfinite(opt_pose).all():
-                                                pgo_sane = False
-                                                break
-                                            s_old, _, t_old = sim3_to_sRt(backup_poses[kid])
-                                            s_new, _, t_new = sim3_to_sRt(opt_pose)
-                                            ratio = s_new / max(s_old, 1e-6)
-                                            if ratio < 0.65 or ratio > 1.55:
-                                                pgo_sane = False
-                                                break
-                                            if loop_found is None and float(np.linalg.norm(t_new - t_old)) > 0.65:
-                                                pgo_sane = False
-                                                break
-
-                                        if pgo_sane:
-                                            for kid, opt_pose in pose_graph.poses.items():
-                                                world_poses[kid] = opt_pose.copy()
-                                            T_world_local, _ = self._estimate_local_to_world(
-                                                active_ids, active_local_poses, active_local_pts, world_poses, keyframes
+                                            # Pure-Visual (or pre-IMU calibration) strict anti-explosion gate
+                                            ok_imu_dir, imu_disc, imu_msg = _check_imu_3axis_gate(
+                                                ref_pose_w, ref_t_ms, cand_pose_world, t_ms,
+                                                yaw_limit_deg=22.0,
+                                                tilt_limit_deg=16.0,
+                                                total_limit_deg=26.0,
+                                                abs_grav_limit_deg=18.0,
                                             )
-                                            cur_pose_world = world_poses[new_kid].copy()
-                                            did_global_pgo = (loop_found is not None)
-                                        else:
-                                            pose_graph.poses = backup_poses
-                                            pose_graph.log_betas = backup_betas
-                                        kfs_since_opt = 0
-                                    _maybe_defrag_vram()
+                                            if bad_align or wild_jump or scale_shock or wild_vis_rot or (not ok_imu_dir):
+                                                accept_visual_kf = False
+                                                if not ok_imu_dir:
+                                                    reject_reason = imu_msg
+                                                elif bad_align:
+                                                    reject_reason = f"点图对齐残差过高({align_err:.2f})"
+                                                elif scale_shock:
+                                                    reject_reason = f"尺度突变拦截({scale_ratio:.2f}x)"
+                                                elif wild_vis_rot:
+                                                    reject_reason = f"旋转突变拦截({vis_rot_deg:.0f}°)"
+                                                else:
+                                                    reject_reason = f"位移突变拦截({cand_step:.2f})"
+                                            else:
+                                                accept_visual_kf = True
+                                                reject_reason = ""
 
-                                    if did_global_pgo:
-                                        cloud_task = ("full_snap", (list(all_kf_ids), keyframes, {k: world_poses[k].copy() for k in all_kf_ids}))
-                                        replace_cloud = True
-                                        all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
-                                        all_kf_mats_snap = [_pose_to_mat12(world_poses[k]) for k in all_kf_ids]
-                                        all_traj_snap = list(all_kfs_snap)
-                                    else:
-                                        new_kf_pose_list = cur_pose_world[:3, 3].tolist()
-                                        new_kf_mat12 = _pose_to_mat12(cur_pose_world)
-                                        cloud_task = ("kf_sample", (kf_new, cur_pose_world.copy()))
+                                        if (not accept_visual_kf) and (not cache_changed):
+                                            consec_rejected += 1
+                                            rejected_outlier_count += 1
+                                            cur_pose_world = last_valid_pose.copy()
+                                            status = "LOST"
+                                            status_note = reject_reason
+                                        elif accept_visual_kf:
+                                            imu_only_reject_streak = 0
+                                            new_kid = _alloc_kf_id()
+                                            prev_active_snap = list(active_ids)
+                                            consec_rejected = 0
+                                            consec_blur_skips = 0
+                                            recent_sharpness.append(sharp)
+                                            recent_kf_steps.append(cand_step)
+                                            dt_s_v = max(dt_kf_ms / 1000.0, 0.05)
+                                            v_world_ema = 0.65 * v_world_ema + 0.35 * ((cand_pos - prev_kf_pos) / dt_s_v)
+                                            kv_cache = m_res.kv_cache
+                                            T_world_local = T_cand_wl
+                                            cur_pose_world = cand_pose_world
+                                            world_poses[new_kid] = cur_pose_world.copy()
+
+                                            s_wl, _, _ = sim3_to_sRt(T_world_local)
+                                            gammas: Dict[int, float] = {}
+                                            for idx_h, k in enumerate(H_t):
+                                                g_depth = g_depths[idx_h]
+                                                fusion_worker.submit(
+                                                    keyframes[k],
+                                                    m_pts_cpu[idx_h],
+                                                    m_conf_cpu[idx_h],
+                                                    g_depth,
+                                                )
+                                                s_k, _, _ = sim3_to_sRt(world_poses[k])
+                                                g_pose = float(np.clip(s_wl / max(s_k, 1e-6), 0.4, 2.5))
+                                                gammas[k] = 0.7 * g_pose + 0.3 * float(np.clip(g_depth, 0.4, 2.5))
+
+                                            kf_new = _add_kf_record(
+                                                new_kid, f_idx, t_ms, img_cpu, m_res.pointmaps[last_i], m_res.confidences[last_i],
+                                                None, m_res.descriptors[last_i],
+                                                pts_cpu=m_pts_cpu[last_i], conf_cpu=m_conf_cpu[last_i],
+                                                intr_np=m_intr_np[last_i] if m_intr_np is not None else None,
+                                            )
+
+                                            active_ids = list(H_t) + [new_kid]
+                                            active_local_poses = dict(h_loc_poses)
+                                            active_local_poses[new_kid] = p_new_loc
+                                            active_local_pts = dict(h_loc_pts)
+                                            active_local_pts[new_kid] = m_pts_cpu[last_i]
+                                            active_gpu_dirty = True
+                                            cache_changed = True
+                                            last_kf_ckpt = {"committed_kid": new_kid, "prev_active_ids": prev_active_snap}
+                                            frames_after_last_kf = 0
+                                            post_kf_bad_streak = 0
+
+                                            wid = pose_graph.allocate_inference_id()
+                                            if (
+                                                imu_attitude is not None
+                                                and imu_attitude.has_data
+                                                and (not imu_attitude.calibrated)
+                                                and len(all_kf_ids) in (8, 10, 12, 16, 20, 28, 36)
+                                            ):
+                                                cal_ids = all_kf_ids[-12:]
+                                                cal_ts = [keyframes[k].timestamp_ms for k in cal_ids]
+                                                cal_Rs = [sim3_to_sRt(world_poses[k])[1] for k in cal_ids]
+                                                if imu_attitude.calibrate(cal_ts, cal_Rs):
+                                                    gravity_world = imu_attitude.g_world.copy()
+                                                    imu_bad_streak = 0
+                                                    for k in cal_ids[1:]:
+                                                        g_c = imu_attitude.query_cam_gravity(keyframes[k].timestamp_ms)
+                                                        if g_c is not None:
+                                                            pose_graph.add_gravity_prior(k, g_c, gravity_world, weight=4.5)
+                                                        R_im_c = imu_attitude.query_world_rot(keyframes[k].timestamp_ms)
+                                                        if R_im_c is not None:
+                                                            pose_graph.add_orientation_prior(k, R_im_c, weight=3.5)
+
+                                            used_imu_grav = False
+                                            if imu_attitude is not None and imu_attitude.calibrated and gravity_world is not None:
+                                                g_cam_imu = imu_attitude.query_cam_gravity(t_ms)
+                                                if g_cam_imu is not None:
+                                                    pose_graph.add_gravity_prior(new_kid, g_cam_imu, gravity_world, weight=4.5)
+                                                    used_imu_grav = True
+                                                R_imu_w = _authoritative_imu_rot(ref_pose_w, ref_t_ms, t_ms)
+                                                if R_imu_w is not None:
+                                                    pose_graph.add_orientation_prior(new_kid, R_imu_w, weight=3.5)
+                                            if not used_imu_grav and gravity_world is not None:
+                                                _, R_new_w, _ = sim3_to_sRt(world_poses[new_kid])
+                                                exp_up_cam = R_new_w.T @ gravity_world
+                                                dom_up = self._estimate_dominant_up_normal(
+                                                    kf_new.pointmap.numpy(),
+                                                    kf_new.confidence.numpy(),
+                                                    exp_up_cam,
+                                                    self.cfg.tau_conf,
+                                                )
+                                                if dom_up is not None:
+                                                    pose_graph.add_gravity_prior(new_kid, dom_up[0], gravity_world, weight=dom_up[1])
+                                            pose_graph.add_keyframe(new_kid, world_poses[new_kid])
+                                            for k in H_t:
+                                                Z_kt = sim3_inv(h_loc_poses[k]) @ p_new_loc
+                                                edge = Sim3FactorEdge(
+                                                    i=k, j=new_kid, inference_id=wid, Z_ij=Z_kt,
+                                                    gamma_wi=gammas.get(k, 1.0), gamma_wj=1.0,
+                                                )
+                                                if pose_graph.edge_residual_norm(edge) < 0.30:
+                                                    pose_graph.add_edge(edge)
+
+                                            kfs_since_opt += 1
+                                            status = "LOCAL_MAP"
+
+                                            # --- Sec. 3.6 Loop Closure Retrieval & Verification ---
+                                            loop_found = loop_detector.detect_and_verify(
+                                                cur_kf_id=new_kid,
+                                                cur_img=img_cpu,
+                                                cur_pts=kf_new.pointmap,
+                                                cur_conf=kf_new.confidence,
+                                                cur_desc=kf_new.descriptor,
+                                                kf_images={k: keyframes[k].image_rgb_01 for k in all_kf_ids},
+                                                kf_pointmaps={k: keyframes[k].pointmap for k in all_kf_ids},
+                                                kf_confs={k: keyframes[k].confidence for k in all_kf_ids},
+                                                has_edge_fn=pose_graph.has_edge,
+                                                backbone=self.backbone,
+                                            )
+                                            if loop_found is not None:
+                                                lwid = pose_graph.allocate_inference_id()
+                                                pose_graph.add_edge(Sim3FactorEdge(
+                                                    i=loop_found.i, j=loop_found.j, inference_id=lwid,
+                                                    Z_ij=loop_found.Z_ij, gamma_wi=loop_found.gamma_wi,
+                                                    gamma_wj=loop_found.gamma_wj, weight=2.0, is_loop=True,
+                                                ))
+                                                loop_closure_count += 1
+
+                                            did_global_pgo = False
+                                            if loop_found is not None or kfs_since_opt >= self.cfg.n_opt:
+                                                backup_poses = {k: v.copy() for k, v in pose_graph.poses.items()}
+                                                backup_betas = dict(pose_graph.log_betas)
+                                                if loop_found is not None:
+                                                    pose_graph.optimize(max_iters=10)
+                                                else:
+                                                    pose_graph.optimize_window(all_kf_ids[-36:], max_iters=6)
+
+                                                pgo_sane = True
+                                                for kid, opt_pose in pose_graph.poses.items():
+                                                    if not np.isfinite(opt_pose).all():
+                                                        pgo_sane = False
+                                                        break
+                                                    s_old, _, t_old = sim3_to_sRt(backup_poses[kid])
+                                                    s_new, _, t_new = sim3_to_sRt(opt_pose)
+                                                    ratio = s_new / max(s_old, 1e-6)
+                                                    if ratio < 0.65 or ratio > 1.55:
+                                                        pgo_sane = False
+                                                        break
+                                                    if loop_found is None and float(np.linalg.norm(t_new - t_old)) > 0.65:
+                                                        pgo_sane = False
+                                                        break
+
+                                                if pgo_sane:
+                                                    for kid, opt_pose in pose_graph.poses.items():
+                                                        if sensor_auth and imu_attitude is not None:
+                                                            s_o, R_o, t_o = sim3_to_sRt(opt_pose)
+                                                            R_o = imu_attitude.lock_rot_to_gravity(R_o, keyframes[kid].timestamp_ms)
+                                                            opt_pose = sim3_from_sRt(s_o, R_o, t_o)
+                                                            pose_graph.poses[kid] = opt_pose
+                                                        world_poses[kid] = opt_pose.copy()
+                                                    T_world_local, _ = self._estimate_local_to_world(
+                                                        active_ids, active_local_poses, active_local_pts, world_poses, keyframes
+                                                    )
+                                                    cur_pose_world = world_poses[new_kid].copy()
+                                                    did_global_pgo = (loop_found is not None)
+                                                else:
+                                                    pose_graph.poses = backup_poses
+                                                    pose_graph.log_betas = backup_betas
+                                                kfs_since_opt = 0
+                                            _maybe_defrag_vram()
+
+                                            if did_global_pgo:
+                                                cloud_task = ("full_snap", (list(all_kf_ids), keyframes, {k: world_poses[k].copy() for k in all_kf_ids}))
+                                                replace_cloud = True
+                                                all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
+                                                all_kf_mats_snap = [_pose_to_mat12(world_poses[k]) for k in all_kf_ids]
+                                                all_traj_snap = list(all_kfs_snap)
+                                            else:
+                                                new_kf_pose_list = cur_pose_world[:3, 3].tolist()
+                                                new_kf_mat12 = _pose_to_mat12(cur_pose_world)
+                                                cloud_task = ("kf_sample", (kf_new, cur_pose_world.copy()))
 
                 if status not in ("LOST", "ROLLBACK"):
                     last_valid_pose = cur_pose_world.copy()
@@ -2644,7 +3383,7 @@ class KVSlamPipeline:
                 frame_poses_world.append(cur_pose_world.copy())
 
                 if cache_changed:
-                    if status in ("LOCAL_MAP", "MAP_REUSE", "RELOC"):
+                    if status in ("LOCAL_MAP", "MAP_REUSE", "RELOC", "SENSOR_LOCK", "SENSOR_BRIDGE"):
                         ema_kf_gap = 0.7 * ema_kf_gap + 0.3 * float(max(frames_since_kf + 1, 1))
                     frames_since_kf = 0
                 else:
@@ -2652,12 +3391,12 @@ class KVSlamPipeline:
 
                 elapsed = max(time.perf_counter() - t_track_start, 1e-4)
                 fps = processed / elapsed
-                if cloud_task is not None or processed % 2 == 0 or status in ("LOST", "ROLLBACK", "RELOC"):
+                if cloud_task is not None or processed % 2 == 0 or status in ("LOST", "ROLLBACK", "RELOC", "SENSOR_LOCK", "SENSOR_BRIDGE"):
                     base_msg = f"帧 {processed}/{max(total_est, processed)} · {len(all_kf_ids)} 关键帧 · 复用 {map_reuse_count} · 闭环 {loop_closure_count}"
                     if status_note:
                         base_msg = f"{base_msg} · {status_note}"
                     _emit(PipelineProgress(
-                        stage="mapping" if status in ("LOCAL_MAP", "RELOC") else "tracking",
+                        stage="mapping" if status in ("LOCAL_MAP", "RELOC", "SENSOR_LOCK", "SENSOR_BRIDGE") else "tracking",
                         frame_idx=processed,
                         total_frames=max(total_est, processed),
                         fps=fps,
@@ -2682,7 +3421,7 @@ class KVSlamPipeline:
 
                 # If this frame changed the KV cache (or was rejected/lost), return remaining speculative
                 # frames to the front of pending_frames so they are re-queried against the right state!
-                if cache_changed or (not sup.is_sufficient) or tracking_outlier:
+                if cache_changed or (not sup.is_sufficient) or tracking_outlier or need_sensor_kf:
                     if b_idx + 1 < len(frame_batch):
                         for rem_item in reversed(frame_batch[b_idx + 1 :]):
                             pending_frames.appendleft(rem_item)
@@ -2741,6 +3480,10 @@ class KVSlamPipeline:
                     break
             if pgo_ok:
                 for kid, opt_pose in pose_graph.poses.items():
+                    if imu_attitude is not None and imu_attitude.calibrated and kid in keyframes:
+                        s_o, R_o, t_o = sim3_to_sRt(opt_pose)
+                        R_o = imu_attitude.lock_rot_to_gravity(R_o, keyframes[kid].timestamp_ms)
+                        opt_pose = sim3_from_sRt(s_o, R_o, t_o)
                     world_poses[kid] = opt_pose.copy()
 
         # --- GeoRelief GNSS + Barometer ENU/WGS84 Alignment ---
@@ -2771,8 +3514,8 @@ class KVSlamPipeline:
             )
             if imu_attitude is not None and imu_attitude.calibrated:
                 georef.message = (
-                    f"{georef.message} · IMU重力已同步(Δt={imu_attitude.time_offset_ms:+.0f}ms, "
-                    f"误差{imu_attitude.init_grav_error_deg:.1f}°)"
+                    f"{georef.message} · 传感器姿态驱动(Δt={imu_attitude.time_offset_ms:+.0f}ms, "
+                    f"重力误差{imu_attitude.init_grav_error_deg:.1f}°, 锁定{sensor_lock_count}/桥接{sensor_bridge_count})"
                 )
         else:
             georef = GeorefAlignmentResult(

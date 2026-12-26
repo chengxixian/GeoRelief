@@ -17,7 +17,7 @@ Unicode True
 !endif
 
 !define APP_NAME "GeoRelief Desktop"
-!define APP_VERSION "1.7.1"
+!define APP_VERSION "1.7.2"
 !define APP_PUBLISHER "GeoRelief Open-Source Community (GPL-3.0)"
 !define APP_URL "https://github.com/chengxixian/GeoRelief"
 !define APP_EXE "georelief_desktop.exe"

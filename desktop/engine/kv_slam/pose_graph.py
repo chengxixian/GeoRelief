@@ -364,7 +364,7 @@ class Sim3PoseGraph:
                     rr, cc = np.meshgrid(np.arange(ci_r, ci_r + 3), np.arange(ci_r, ci_r + 3), indexing="ij")
                     rows_l.append(rr.ravel()); cols_l.append(cc.ravel()); vals_l.append(H_rr.ravel())
 
-            # Optional soft 3-DoF IMU orientation priors (prevents glass/reflection yaw/direction flips)
+            # Optional 3-DoF IMU orientation priors (authoritative sensor heading + pitch/roll lock)
             for idx_o, kid in enumerate(kf_ids):
                 if idx_o == 0 or kid not in self.orientation_priors:
                     continue
@@ -374,8 +374,9 @@ class Sim3PoseGraph:
                 R_k = A_k / s_k
                 r_o = so3_log(R_tgt.T @ R_k)
                 rn_o = float(np.linalg.norm(r_o))
-                # Huber delta = 0.20 rad (~11.5 deg) so indoor compass bias cannot fight sharp visual constraints
-                w_eff_o = w_o * (1.0 if rn_o <= 0.20 else 0.20 / max(rn_o, 1e-12))
+                # Wider linear basin when authoritative sensor weight >= 1.0 so PGO never twists away from IMU
+                delta_o = 0.45 if w_o >= 1.0 else 0.20
+                w_eff_o = w_o * (1.0 if rn_o <= delta_o else delta_o / max(rn_o, 1e-12))
                 total_cost += 0.5 * w_eff_o * (rn_o * rn_o)
                 ci_r = 7 * idx_o + 3
                 b[ci_r : ci_r + 3] -= w_eff_o * r_o

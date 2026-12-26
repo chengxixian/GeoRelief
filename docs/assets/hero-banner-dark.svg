@@ -411,7 +411,7 @@
       </g>
       <rect x="136" y="48" width="84" height="26" rx="13" fill="#0D2E2A" stroke="#1D685E" stroke-width="1"/>
       <circle cx="151" cy="61" r="3.6" fill="#2DD4BF"/>
-      <text x="162" y="65.2" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" font-weight="700" fill="#5EEAD4">v1.7.1</text>
+      <text x="162" y="65.2" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" font-weight="700" fill="#5EEAD4">v1.7.2</text>
       <rect x="228" y="48" width="116" height="26" rx="13" fill="#112228" stroke="#213E45" stroke-width="1"/>
       <text x="286" y="65.2" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="600" fill="#CBD5E1">GNU GPL v3.0</text>
       <rect x="352" y="48" width="194" height="26" rx="13" fill="#0F2436" stroke="#1F4B6E" stroke-width="1"/>

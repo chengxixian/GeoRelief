@@ -106,4 +106,48 @@ void main() {
     ctrl.engine.status = EngineLifecycle.settingUp;
     expect(ctrl.engine.needsFirstTimeSetup, isTrue);
   });
+
+  testWidgets('PointCloudViewport HUD controls never overlap on narrow split-screen panes',
+      (WidgetTester tester) async {
+    for (final sz in const [Size(460, 520), Size(640, 560), Size(1100, 720)]) {
+      tester.view.physicalSize = sz;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: GeoReliefTheme.build(GeoPalette.forestTeal, Brightness.dark),
+          home: Scaffold(
+            body: PointCloudViewport(
+              key: ValueKey(sz),
+              cloud: PointCloudBuffer.empty(),
+              isRunning: true,
+              renderBackendMode: 'cpu',
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      // Tap Lock-X to also verify the active single-axis lock indicator never overlaps stats/gizmo!
+      await tester.tap(find.text('锁X'));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      final statsRect = tester.getRect(find.textContaining('点 ·').first);
+      final lockXRect = tester.getRect(find.text('锁X'));
+      final axisPillRect = tester.getRect(find.textContaining('单轴锁定 X 轴旋转'));
+      final colorBtnRect = tester.getRect(find.text('真实色彩'));
+      final pointSizeRect = tester.getRect(find.text('点径'));
+
+      expect(statsRect.overlaps(lockXRect), isFalse, reason: 'Stats pill overlapped Lock-X at $sz');
+      expect(statsRect.overlaps(axisPillRect), isFalse, reason: 'Stats pill overlapped axis-lock pill at $sz');
+      expect(axisPillRect.overlaps(lockXRect), isFalse, reason: 'Axis-lock pill overlapped Lock-X at $sz');
+      expect(colorBtnRect.overlaps(pointSizeRect), isFalse, reason: 'Bottom color pill overlapped point-size control at $sz');
+      // Also verify top HUD does not collide with bottom bar
+      expect(axisPillRect.overlaps(colorBtnRect), isFalse, reason: 'Top HUD overlapped bottom bar at $sz');
+      expect(lockXRect.overlaps(pointSizeRect), isFalse, reason: 'Right gizmo lock overlapped bottom bar at $sz');
+    }
+  });
 }
