@@ -72,6 +72,7 @@ class SurveyInputInfo:
     video_height: int = 0
     video_fps: float = 30.0
     video_frame_count: int = 0
+    video_rotation_override_deg: Optional[int] = None
     intrinsics: Optional[dict] = None
     extracted_dir: Optional[str] = None
     telemetry: List[TelemetryRecord] = field(default_factory=list)
@@ -148,12 +149,56 @@ def _parse_survey_csv(path: Path) -> Tuple[List[Tuple[float, float, float]], flo
     return pts, origin_lat, origin_lon
 
 
-def _probe_video(video_path: Path) -> Tuple[int, int, float, int]:
+def resolve_imu_steady_roll_deg(telemetry: List[TelemetryRecord]) -> Optional[float]:
+    """Compute steady recording circular-mean roll angle (deg) skipping initial 2s button-tap swing."""
+    valid = [r for r in telemetry if r.orientation_valid]
+    if len(valid) < 8:
+        return None
+    max_t = valid[-1].t_rel_ms
+    body = [r for r in valid if r.t_rel_ms >= 2000.0] if max_t > 5000.0 else valid
+    if len(body) < 5:
+        body = valid
+    rad = np.radians([r.roll_deg for r in body])
+    return math.degrees(math.atan2(float(np.mean(np.sin(rad))), float(np.mean(np.cos(rad)))))
+
+
+def resolve_imu_upright_rotation_deg(
+    telemetry: List[TelemetryRecord],
+    intrinsics: Optional[dict],
+) -> Optional[int]:
+    """Determine true CW display rotation (0/90/180/270) of raw camera sensor pixels from IMU roll.
+
+    Fixes Android MediaRecorder stale orientation hints (e.g. tapping Record while pitched down
+    stamps rotate=90 portrait metadata onto a video actually filmed in landscape roll=+90 deg).
+    """
+    med_roll = resolve_imu_steady_roll_deg(telemetry)
+    if med_roll is None:
+        return None
+    sensor_ori = int((intrinsics or {}).get("sensor_orientation_deg", 90)) % 360
+
+    if 45.0 <= med_roll <= 135.0:
+        # Landscape-Left (phone top facing left, standard horizontal hold -> dev=270)
+        return (sensor_ori - 90) % 360
+    if -45.0 < med_roll < 45.0:
+        # Upright Portrait (dev=0)
+        return sensor_ori % 360
+    if -135.0 <= med_roll <= -45.0:
+        # Landscape-Right (dev=90)
+        return (sensor_ori + 90) % 360
+    # Upside-down Portrait (dev=180)
+    return (sensor_ori + 180) % 360
+
+
+def _probe_video(video_path: Path, rotation_override_deg: Optional[int] = None) -> Tuple[int, int, float, int]:
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         return 0, 0, 30.0, 0
+    if rotation_override_deg is not None and hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+        cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0.0)
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    if rotation_override_deg in (90, 270):
+        w, h = h, w
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     if fps <= 0.1 or fps > 240.0:
         fps = 30.0
@@ -206,7 +251,11 @@ def inspect_and_load_input(
                     continue
                 man_path = sub / "manifest.json"
                 man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.is_file() else {}
-                w, h, fps, n_fr = _probe_video(vid)
+                intr_sub_path = sub / "camera_intrinsics.json"
+                intr_sub = json.loads(intr_sub_path.read_text(encoding="utf-8")) if intr_sub_path.is_file() else None
+                tel_sub = _parse_telemetry_jsonl(sub / "telemetry.jsonl")
+                rot_override = resolve_imu_upright_rotation_deg(tel_sub, intr_sub)
+                w, h, fps, n_fr = _probe_video(vid, rotation_override_deg=rot_override)
                 slam_captures.append({
                     "dir_name": sub.name,
                     "dir_path": str(sub),
@@ -219,6 +268,7 @@ def inspect_and_load_input(
                     "duration_ms": man.get("duration_ms", int(n_fr / max(fps, 1.0) * 1000)),
                     "telemetry_samples": man.get("telemetry_sample_count", 0),
                     "has_gnss_anchor": bool(man.get("has_gnss_anchor", False)),
+                    "rotation_override_deg": rot_override,
                 })
 
         info = SurveyInputInfo(
@@ -248,6 +298,7 @@ def inspect_and_load_input(
             info.video_height = chosen["height"]
             info.video_fps = chosen["fps"]
             info.video_frame_count = chosen["frame_count"]
+            info.video_rotation_override_deg = chosen.get("rotation_override_deg")
             intr_path = sub_dir / "camera_intrinsics.json"
             if intr_path.is_file():
                 info.intrinsics = json.loads(intr_path.read_text(encoding="utf-8"))
@@ -264,7 +315,6 @@ def inspect_and_load_input(
 
     # Case 2: Standalone video file
     if p.is_file() and p.suffix.lower() in (".mp4", ".mov", ".mkv", ".avi", ".webm"):
-        w, h, fps, n_fr = _probe_video(p)
         # Also detect sibling telemetry.jsonl, <stem>.telemetry.jsonl, or <stem>.jsonl
         telemetry: List[TelemetryRecord] = []
         for t_cand in (
@@ -278,6 +328,8 @@ def inspect_and_load_input(
                     break
         intr_path = p.parent / "camera_intrinsics.json"
         intr = json.loads(intr_path.read_text(encoding="utf-8")) if intr_path.is_file() else None
+        rot_override = resolve_imu_upright_rotation_deg(telemetry, intr)
+        w, h, fps, n_fr = _probe_video(p, rotation_override_deg=rot_override)
         return SurveyInputInfo(
             source_path=str(p),
             source_type="video",
@@ -287,6 +339,7 @@ def inspect_and_load_input(
             video_height=h,
             video_fps=fps,
             video_frame_count=n_fr,
+            video_rotation_override_deg=rot_override,
             telemetry=telemetry,
             telemetry_count=len(telemetry),
             has_gnss_anchor=any(t.has_gnss for t in telemetry),
@@ -518,11 +571,15 @@ class ImuAttitudeModel:
         dt_ms: float,
     ) -> Optional[Tuple[float, float, np.ndarray, np.ndarray]]:
         pairs: List[Tuple[np.ndarray, np.ndarray]] = []
+        paired_ts: List[float] = []
         for t_ms, R_w in zip(kf_times_ms, kf_world_rots):
             R_e = self._query_enu_rot_raw(t_ms + dt_ms)
             if R_e is not None:
                 pairs.append((R_e, R_w))
-        if len(pairs) < max(4, len(kf_times_ms) // 2):
+                paired_ts.append(t_ms)
+        if len(pairs) < max(5, int(math.ceil(len(kf_times_ms) * 0.70))):
+            return None
+        if (max(paired_ts) - min(paired_ts)) < 500.0:
             return None
 
         best_rot_err = float("inf")
@@ -591,7 +648,7 @@ class ImuAttitudeModel:
                 best_dt = cand_dt
 
         rot_err, grav_err, best_Rw, best_Rm = best_fit
-        if rot_err > 12.0 or grav_err > 8.0:
+        if rot_err > 8.5 or grav_err > 4.5:
             return False
 
         self.time_offset_ms = best_dt

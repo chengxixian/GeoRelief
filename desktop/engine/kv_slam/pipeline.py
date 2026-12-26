@@ -177,9 +177,14 @@ def _iter_input_frames(
     """Yield (frame_idx, t_rel_ms, rgb_uint8_resized) from video or image sequence (supports instant seek)."""
     start_idx = max(0, int(start_frame_idx))
     if input_info.video_path:
+        rot_override = input_info.video_rotation_override_deg
         cap, _hw_active = _open_video_capture_smart(input_info.video_path)
+        if rot_override is not None and hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+            cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0.0)
         orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if rot_override in (90, 270):
+            orig_w, orig_h = orig_h, orig_w
         fps = float(cap.get(cv2.CAP_PROP_FPS) or input_info.video_fps or 30.0)
         if fps <= 0.1 or fps > 240.0:
             fps = 30.0
@@ -213,6 +218,12 @@ def _iter_input_frames(
                         ok, bgr = cap.read()
                         if not ok:
                             break
+                        if rot_override == 90:
+                            bgr = cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE)
+                        elif rot_override == 180:
+                            bgr = cv2.rotate(bgr, cv2.ROTATE_180)
+                        elif rot_override == 270:
+                            bgr = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
                         t_ms = (raw_idx / fps) * 1000.0
                         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                         if rgb.shape[0] != new_h or rgb.shape[1] != new_w:
@@ -1361,6 +1372,21 @@ class KVSlamPipeline:
         imu_attitude = ImuAttitudeModel(input_info.telemetry) if input_info.telemetry else None
         imu_bad_streak = 0
         imu_grav_reject_streak = 0
+        imu_only_reject_streak = 0
+        # Startup button-tap swing filter: if recording is >5s with steady landscape/portrait roll,
+        # skip the first <=2.5s of extreme pocket/shoe-pointing swing before initializing Frame 0!
+        startup_steady_roll: Optional[float] = None
+        startup_tel_times: Optional[np.ndarray] = None
+        startup_tel_rolls: Optional[np.ndarray] = None
+        startup_tel_pitches: Optional[np.ndarray] = None
+        if input_info.telemetry and len(input_info.telemetry) >= 12 and input_info.telemetry[-1].t_rel_ms > 5000.0:
+            from .georef import resolve_imu_steady_roll_deg
+            startup_steady_roll = resolve_imu_steady_roll_deg(input_info.telemetry)
+            valid_st = [r for r in input_info.telemetry if r.orientation_valid]
+            if startup_steady_roll is not None and len(valid_st) >= 8:
+                startup_tel_times = np.array([r.t_rel_ms for r in valid_st], dtype=np.float64)
+                startup_tel_rolls = np.array([r.roll_deg for r in valid_st], dtype=np.float64)
+                startup_tel_pitches = np.array([r.pitch_deg for r in valid_st], dtype=np.float64)
         last_kf_ckpt: Optional[dict] = None
         frames_after_last_kf = 999
         post_kf_bad_streak = 0
@@ -1890,9 +1916,22 @@ class KVSlamPipeline:
                 if not batch0:
                     break
                 f_idx, t_ms, rgb_u8 = batch0[0]
+                processed += 1
+                # Skip initial <=2.5s button-tap swing (e.g. phone pointed at ground / rotating into landscape)
+                if (
+                    startup_steady_roll is not None
+                    and startup_tel_times is not None
+                    and startup_tel_rolls is not None
+                    and startup_tel_pitches is not None
+                    and t_ms < 2500.0
+                ):
+                    s_idx = int(np.clip(np.searchsorted(startup_tel_times, t_ms), 0, len(startup_tel_times) - 1))
+                    d_roll = abs(((float(startup_tel_rolls[s_idx]) - startup_steady_roll + 180.0) % 360.0) - 180.0)
+                    cur_pitch = float(startup_tel_pitches[s_idx])
+                    if d_roll > 28.0 or cur_pitch < -60.0:
+                        continue
                 img_cpu = _frame_to_tensor(rgb_u8)
                 img_batch = img_cpu.unsqueeze(0)
-                processed += 1
 
                 res0 = self.backbone.build_cache(torch.cat([img_batch, img_batch], dim=0))
                 kv_cache = res0.kv_cache
@@ -2369,6 +2408,16 @@ class KVSlamPipeline:
                                             R_cand_w = R_corr
 
                                 if bad_align or wild_jump or scale_shock or wild_vis_rot or (not ok_imu_dir):
+                                    # Self-heal if IMU calibration itself was corrupted (visual alignment & scale both clean
+                                    # for 6+ consecutive frames while ONLY IMU rejects -> clear & recalibrate cleanly!)
+                                    if (not ok_imu_dir) and (not bad_align) and (not scale_shock) and (not wild_jump) and (not wild_vis_rot):
+                                        imu_only_reject_streak += 1
+                                        if imu_only_reject_streak >= 6 and imu_attitude is not None:
+                                            imu_attitude.calibrated = False
+                                            imu_only_reject_streak = 0
+                                            imu_grav_reject_streak = 0
+                                    else:
+                                        imu_only_reject_streak = 0
                                     # NEVER poison KV-Cache or world_poses with a bad keyframe!
                                     consec_rejected += 1
                                     rejected_outlier_count += 1
@@ -2385,6 +2434,7 @@ class KVSlamPipeline:
                                     else:
                                         status_note = f"位移突变拦截({cand_step:.2f})"
                                 else:
+                                    imu_only_reject_streak = 0
                                     new_kid = _alloc_kf_id()
                                     prev_active_snap = list(active_ids)
                                     consec_rejected = 0
@@ -2432,7 +2482,7 @@ class KVSlamPipeline:
                                         imu_attitude is not None
                                         and imu_attitude.has_data
                                         and (not imu_attitude.calibrated)
-                                        and len(all_kf_ids) in (8, 10, 12, 16)
+                                        and len(all_kf_ids) in (8, 10, 12, 16, 20, 28, 36)
                                     ):
                                         cal_ids = all_kf_ids[-12:]
                                         cal_ts = [keyframes[k].timestamp_ms for k in cal_ids]
