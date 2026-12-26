@@ -725,6 +725,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                               showCameras: _showCameras,
                               showGrid: _showGrid,
                               showPivotCrosshair: isInteracting,
+                              isStreaming: widget.isRunning,
                               accentColor: cs.primary,
                               tertiaryColor: cs.tertiary,
                             ),
@@ -1292,6 +1293,7 @@ class _PointCloudPainter extends CustomPainter {
   final bool showCameras;
   final bool showGrid;
   final bool showPivotCrosshair;
+  final bool isStreaming;
   final Color accentColor;
   final Color tertiaryColor;
 
@@ -1309,6 +1311,7 @@ class _PointCloudPainter extends CustomPainter {
     required this.showCameras,
     required this.showGrid,
     required this.showPivotCrosshair,
+    required this.isStreaming,
     required this.accentColor,
     required this.tertiaryColor,
   });
@@ -1428,12 +1431,15 @@ class _PointCloudPainter extends CustomPainter {
       }
     }
 
-    // O(N) 24-slice back-to-front depth-bucketed rendering (Painter's algorithm):
-    // Eliminates background wall bleed-through on foreground surfaces and draws up to 120,000 crisp points!
+    // O(N) back-to-front depth-bucketed rendering (Painter's algorithm):
+    // While streaming: lean 8-bin + 4-bit RGB (<=50k live points, ~20x fewer heap allocations -> low RAM, 60 FPS).
+    // When paused/finished: full 24-bin + 5-bit RGB (up to 120k crisp points).
     if (n > 0) {
       final elevSpan = math.max(maxElev - minElev, 1e-4);
-      final drawStep = math.max(1, n ~/ 120000);
-      const int numBins = 24;
+      final int maxDrawPts = isStreaming ? 50000 : 120000;
+      final drawStep = math.max(1, n ~/ maxDrawPts);
+      final int numBins = isStreaming ? 8 : 24;
+      final int rgbMask = isStreaming ? 0xF0 : 0xF8;
       final zNear = math.max(0.05, camDist - radius * 2.2);
       final zRange = math.max(radius * 4.4, 0.25);
       final invZRange = (numBins - 1) / zRange;
@@ -1465,9 +1471,9 @@ class _PointCloudPainter extends CustomPainter {
 
         int colorKey;
         if (colorMode == PointColorMode.rgb && rgb.length >= i * 3 + 3) {
-          final r = rgb[i * 3] & 0xF8;
-          final g = rgb[i * 3 + 1] & 0xF8;
-          final b = rgb[i * 3 + 2] & 0xF8;
+          final r = rgb[i * 3] & rgbMask;
+          final g = rgb[i * 3 + 1] & rgbMask;
+          final b = rgb[i * 3 + 2] & rgbMask;
           colorKey = (0xFF << 24) | (r << 16) | (g << 8) | b;
         } else {
           final elev = zIsUp ? wz : -wy;
@@ -1738,5 +1744,6 @@ class _PointCloudPainter extends CustomPainter {
       old.showTrajectory != showTrajectory ||
       old.showCameras != showCameras ||
       old.showGrid != showGrid ||
-      old.showPivotCrosshair != showPivotCrosshair;
+      old.showPivotCrosshair != showPivotCrosshair ||
+      old.isStreaming != isStreaming;
 }

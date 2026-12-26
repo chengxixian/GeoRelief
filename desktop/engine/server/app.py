@@ -262,19 +262,46 @@ def api_inspect_input(req: InspectRequest) -> dict:
     }
 
 
+def _is_critical_ws_payload(item: dict) -> bool:
+    t = item.get("type")
+    if t in ("completed", "error"):
+        return True
+    return bool(
+        item.get("point_batch_xyz")
+        or item.get("replace_cloud")
+        or item.get("keyframe_pose")
+        or item.get("is_paused")
+        or item.get("stage") not in (None, "tracking")
+    )
+
+
 def _broadcast(job: JobState, payload: dict) -> None:
     job.latest_progress = payload
     loop = _EVENT_LOOP
     if loop is None:
         return
 
+    critical = _is_critical_ws_payload(payload)
+
     def _enqueue(q: asyncio.Queue, item: dict) -> None:
         try:
             if q.full():
-                try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
+                if not critical:
+                    # Drop redundant tracking-only frame instead of evicting queued keyframe clouds!
+                    return
+                # Evict one non-critical item if possible; otherwise evict oldest
+                kept: List[dict] = []
+                evicted = False
+                while not q.empty():
+                    old = q.get_nowait()
+                    if not evicted and not _is_critical_ws_payload(old):
+                        evicted = True
+                        continue
+                    kept.append(old)
+                if not evicted and kept:
+                    kept.pop(0)
+                for old in kept:
+                    q.put_nowait(old)
             q.put_nowait(item)
         except Exception:
             pass
@@ -439,6 +466,28 @@ def api_job_checkpoints(job_id: str) -> dict:
         "paused": job.pipeline.is_paused,
         "checkpoints": job.pipeline.get_checkpoints(),
     }
+
+
+@app.get("/api/jobs")
+def api_list_jobs() -> dict:
+    items = []
+    for jid in reversed(_JOB_ORDER[-10:]):
+        job = _JOBS.get(jid)
+        if not job:
+            continue
+        lp = job.latest_progress or {}
+        items.append({
+            "job_id": jid,
+            "status": job.status,
+            "source_path": job.source_path,
+            "frame_idx": lp.get("frame_idx"),
+            "total_frames": lp.get("total_frames"),
+            "keyframe_count": lp.get("keyframe_count"),
+            "fps": lp.get("fps"),
+            "tracking_status": lp.get("tracking_status"),
+            "message": lp.get("message"),
+        })
+    return {"jobs": items}
 
 
 @app.get("/api/jobs/{job_id}")

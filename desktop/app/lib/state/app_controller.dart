@@ -40,6 +40,7 @@ class AppController extends ChangeNotifier {
   WebSocketChannel? _ws;
   Timer? _modelPollTimer;
   bool _refreshingSystem = false;
+  DateTime _lastUiNotify = DateTime.fromMillisecondsSinceEpoch(0);
   final List<double> _streamXyz = [];
   final List<int> _streamRgb = [];
   final List<List<double>> _streamTraj = [];
@@ -336,11 +337,12 @@ class AppController extends ChangeNotifier {
     _ws = channel;
 
     channel.stream.listen(
-      (event) async {
+      (event) {
         try {
           final j = jsonDecode(event.toString()) as Map<String, dynamic>;
           final type = j['type']?.toString();
           if (type == 'progress') {
+            final prevPaused = isPaused;
             progress = SlamProgress.fromJson(j);
             isPaused = progress.isPaused;
             if (isRewinding && (j['replace_cloud'] == true || progress.trackingStatus == 'REWIND' || progress.trackingStatus == 'PAUSED')) {
@@ -407,6 +409,15 @@ class AppController extends ChangeNotifier {
                   (pose[1] as num).toDouble(),
                   (pose[2] as num).toDouble(),
                 ]);
+                if (_streamTraj.length > 4000) {
+                  final thinned = <List<double>>[];
+                  for (int i = 0; i < _streamTraj.length; i += 2) {
+                    thinned.add(_streamTraj[i]);
+                  }
+                  _streamTraj
+                    ..clear()
+                    ..addAll(thinned);
+                }
                 cloudUpdated = true;
               }
               final kfPose = j['keyframe_pose'] as List?;
@@ -427,7 +438,8 @@ class AppController extends ChangeNotifier {
 
             final px = j['point_batch_xyz'] as List?;
             final pr = j['point_batch_rgb'] as List?;
-            if (px != null && pr != null && px.isNotEmpty) {
+            final hasNewPoints = px != null && pr != null && px.isNotEmpty;
+            if (hasNewPoints) {
               const int maxStreamFloats = 300000; // 100,000 crisp live display points
               if (replaceCloud) {
                 _streamAccumulatedPoints = px.length ~/ 3;
@@ -487,7 +499,13 @@ class AppController extends ChangeNotifier {
                     : pointCloud.totalOriginalPoints,
               );
             }
-            notifyListeners();
+            // Immediate repaint for new point batches, rewind/replace, or pause state flips;
+            // throttle pure-tracking repaints to <=12 Hz so UI thread & GC stay smooth on long runs!
+            final now = DateTime.now();
+            if (hasNewPoints || replaceCloud || (isPaused != prevPaused) || now.difference(_lastUiNotify).inMilliseconds >= 80) {
+              _lastUiNotify = now;
+              notifyListeners();
+            }
           } else if (type == 'completed') {
             isRunning = false;
             isPaused = false;
@@ -496,7 +514,7 @@ class AppController extends ChangeNotifier {
               lastSummary = SlamSummary.fromJson(Map<String, dynamic>.from(j['summary'] as Map));
             }
             notifyListeners();
-            await _fetchFinalOutputs(jobId);
+            unawaited(_fetchFinalOutputs(jobId));
           } else if (type == 'error') {
             isRunning = false;
             isPaused = false;

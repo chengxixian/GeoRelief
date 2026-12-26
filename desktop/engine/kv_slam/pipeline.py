@@ -434,6 +434,7 @@ class _AsyncProgressDispatcher:
         self._tau_conf = float(tau_conf)
         self._q: "queue.Queue[Optional[Tuple[PipelineProgress, Optional[np.ndarray], Optional[Tuple[str, object]]]]]" = queue.Queue(maxsize=48)
         self._closed = False
+        self._last_noncrit_ts = 0.0
         self._th = threading.Thread(target=self._run, daemon=True, name="kvslam-preview-stream") if callback is not None else None
         if self._th is not None:
             self._th.start()
@@ -448,10 +449,20 @@ class _AsyncProgressDispatcher:
             return
         if not prog.compute_device:
             prog.compute_device = self._get_device_label()
-        # Coalesce pure-tracking previews if UI falls behind; NEVER drop keyframes, cloud updates, or stage transitions!
-        is_critical = (cloud_task is not None) or (prog.keyframe_pose is not None) or prog.replace_cloud or (prog.stage != "tracking")
-        if not is_critical and self._q.qsize() >= 6:
-            return
+        # Coalesce pure-tracking/LOST previews (>=120ms interval) so WebSocket & Flutter UI never lag;
+        # NEVER drop keyframes, cloud updates, pause/rewind events, or stage transitions!
+        is_critical = (
+            (cloud_task is not None)
+            or (prog.keyframe_pose is not None)
+            or prog.replace_cloud
+            or prog.is_paused
+            or (prog.stage != "tracking")
+        )
+        if not is_critical:
+            now = time.perf_counter()
+            if self._q.qsize() >= 3 or (now - self._last_noncrit_ts) < 0.12:
+                return
+            self._last_noncrit_ts = now
         rgb_copy = rgb_u8.copy() if rgb_u8 is not None else None
         self._q.put((prog, rgb_copy, cloud_task))
 
@@ -1349,6 +1360,7 @@ class KVSlamPipeline:
         gravity_world: Optional[np.ndarray] = None
         imu_attitude = ImuAttitudeModel(input_info.telemetry) if input_info.telemetry else None
         imu_bad_streak = 0
+        imu_grav_reject_streak = 0
         last_kf_ckpt: Optional[dict] = None
         frames_after_last_kf = 999
         post_kf_bad_streak = 0
@@ -1444,27 +1456,44 @@ class KVSlamPipeline:
             tilt_limit_deg: float = 16.0,
             total_limit_deg: float = 26.0,
             abs_grav_limit_deg: float = 18.0,
+            check_abs_grav: bool = True,
         ) -> Tuple[bool, Optional[Tuple[float, float, float]], str]:
-            """3-axis IMU horizontal (Yaw) + vertical (Pitch/Roll) hard orientation gate."""
+            """3-axis IMU horizontal (Yaw) + vertical (Pitch/Roll) hard orientation gate (drift-adaptive)."""
+            nonlocal imu_grav_reject_streak, gravity_world
             if imu_attitude is None or not imu_attitude.calibrated:
                 return True, None, ""
             _, R_ref, _ = sim3_to_sRt(ref_pose_w)
             _, R_cand, _ = sim3_to_sRt(cand_pose_w)
-            disc = imu_attitude.rotation_discrepancy_deg(
-                R_ref, R_cand, ref_t_ms, cur_t_ms, gravity_world=gravity_world
-            )
-            if disc is not None:
-                tot_d, yaw_d, tilt_d = disc
-                if yaw_d > yaw_limit_deg or tilt_d > tilt_limit_deg or tot_d > total_limit_deg:
-                    return False, disc, f"IMU方向拦截(水平偏{yaw_d:.0f}°/竖直偏{tilt_d:.0f}°)"
-            if gravity_world is not None:
+            dt_s = abs(cur_t_ms - ref_t_ms) / 1000.0
+            disc = None
+            if dt_s <= 12.0:
+                disc = imu_attitude.rotation_discrepancy_deg(
+                    R_ref, R_cand, ref_t_ms, cur_t_ms, gravity_world=gravity_world
+                )
+                if disc is not None:
+                    tot_d, yaw_d, tilt_d = disc
+                    eff_yaw = yaw_limit_deg + 2.5 * min(dt_s, 8.0)
+                    eff_tilt = tilt_limit_deg + 1.2 * min(dt_s, 8.0)
+                    eff_tot = total_limit_deg + 2.8 * min(dt_s, 8.0)
+                    if yaw_d > eff_yaw or tilt_d > eff_tilt or tot_d > eff_tot:
+                        return False, disc, f"IMU方向拦截(水平偏{yaw_d:.0f}°/竖直偏{tilt_d:.0f}°)"
+            if check_abs_grav and gravity_world is not None:
                 g_cam = imu_attitude.query_cam_gravity(cur_t_ms)
                 if g_cam is not None:
                     g_ang = math.degrees(
                         math.acos(np.clip(float((R_cand @ g_cam) @ gravity_world), -1.0, 1.0))
                     )
                     if g_ang > abs_grav_limit_deg:
+                        imu_grav_reject_streak += 1
+                        if imu_grav_reject_streak >= 6 and (disc is not None and disc[0] < 16.0):
+                            # Long-sequence gradual visual tilt exceeded static frame-0 gravity_world -> re-anchor!
+                            gravity_world = R_cand @ g_cam
+                            gravity_world /= max(float(np.linalg.norm(gravity_world)), 1e-9)
+                            imu_grav_reject_streak = 0
+                            return True, disc, ""
                         return False, disc, f"IMU重力倾角拦截({g_ang:.0f}°)"
+                    else:
+                        imu_grav_reject_streak = 0
             return True, disc, ""
 
         def _rollback_last_keyframe() -> bool:
@@ -1521,6 +1550,8 @@ class KVSlamPipeline:
             cur_t_ms: float,
             cur_f_idx: int,
             sharp_val: float,
+            max_cands: int = 2,
+            min_score: float = 0.20,
         ) -> Optional[Tuple[KeyframeRecord, np.ndarray]]:
             """When LOST, match against healthy historical keyframes & rebuild a clean KV-Cache."""
             nonlocal kv_cache, active_ids, active_local_poses, active_local_pts, T_world_local
@@ -1529,10 +1560,10 @@ class KVSlamPipeline:
                 return None
 
             cand_ids: List[int] = []
-            for kid in loop_detector.retrieve_reloc_candidates(cur_desc, top_k=3):
+            for kid in loop_detector.retrieve_reloc_candidates(cur_desc, top_k=2):
                 if kid in keyframes and kid not in cand_ids:
                     cand_ids.append(kid)
-            for kid in reversed(all_kf_ids[-3:]):
+            for kid in reversed(all_kf_ids[-2:]):
                 if kid in keyframes and kid not in cand_ids:
                     cand_ids.append(kid)
             if not cand_ids:
@@ -1541,7 +1572,7 @@ class KVSlamPipeline:
             img_cur_b = cur_img_cpu.unsqueeze(0)
             best_anchor: Optional[int] = None
             best_score = 0.0
-            for anchor_id in cand_ids[:4]:
+            for anchor_id in cand_ids[:max_cands]:
                 img_a = keyframes[anchor_id].image_rgb_01.unsqueeze(0)
                 pair_res = self.backbone.infer_pair(img_a, img_cur_b)
                 T_a = pair_res.poses_c2w[0].detach().float().cpu().numpy().astype(np.float64)
@@ -1559,7 +1590,8 @@ class KVSlamPipeline:
                     yaw_limit_deg=26.0,
                     tilt_limit_deg=18.0,
                     total_limit_deg=30.0,
-                    abs_grav_limit_deg=20.0,
+                    abs_grav_limit_deg=22.0,
+                    check_abs_grav=(imu_grav_reject_streak < 4),
                 )
                 if not ok_imu:
                     del pair_res
@@ -1576,7 +1608,7 @@ class KVSlamPipeline:
                 )
                 del pair_res
                 score = min(p_ab, q_ab)
-                if score >= 0.22 and score > best_score:
+                if score >= min_score and score > best_score:
                     best_score = score
                     best_anchor = anchor_id
 
@@ -1988,15 +2020,17 @@ class KVSlamPipeline:
                         tracking_outlier = True
                         status_note = "平移跳变拦截"
                     elif sup.is_sufficient and init_committed:
+                        strong_visual = (sup.joint_coverage >= 0.42) and (sup.best_pairwise >= 0.50)
                         ok_tr_imu, _, imu_reason = _check_imu_3axis_gate(
                             last_valid_pose,
                             last_valid_t_ms,
                             cur_pose_world,
                             t_ms,
-                            yaw_limit_deg=24.0,
-                            tilt_limit_deg=18.0,
-                            total_limit_deg=28.0,
-                            abs_grav_limit_deg=20.0,
+                            yaw_limit_deg=26.0,
+                            tilt_limit_deg=20.0,
+                            total_limit_deg=30.0,
+                            abs_grav_limit_deg=22.0,
+                            check_abs_grav=(not strong_visual),
                         )
                         if not ok_tr_imu:
                             tracking_outlier = True
@@ -2148,10 +2182,22 @@ class KVSlamPipeline:
                                 all_kf_mats_snap = [_pose_to_mat12(world_poses[k]) for k in all_kf_ids]
                                 all_traj_snap = list(all_kfs_snap)
 
-                        # If LOST / consecutive rejects >= 2: FREEZE healthy map and attempt global relocalization!
-                        if status != "ROLLBACK" and (consec_rejected >= 2 or tracking_outlier):
-                            if not is_blurred and (consec_rejected >= 2 or consec_rejected % 2 == 1):
-                                reloc_res = _attempt_relocalization(img_cpu, q_batch[b_idx].descriptor, t_ms, f_idx, sharp)
+                        # Lockout-free 3-tier recovery:
+                        # - Tier 2 (2 <= consec_rejected <= 5 or tracking_outlier): freeze healthy map & try throttled global reloc
+                        # - Tier 3 (consec_rejected >= 6): fall through to Guided Local-Map Re-Entry (never lock out forever!)
+                        tried_reloc_branch = False
+                        if status != "ROLLBACK" and ((2 <= consec_rejected <= 5) or (tracking_outlier and consec_rejected < 6)):
+                            tried_reloc_branch = True
+                            if not is_blurred and (consec_rejected in (2, 4) or (tracking_outlier and consec_rejected <= 2)):
+                                reloc_res = _attempt_relocalization(
+                                    img_cpu,
+                                    q_batch[b_idx].descriptor,
+                                    t_ms,
+                                    f_idx,
+                                    sharp,
+                                    max_cands=2,
+                                    min_score=0.18 if consec_rejected >= 3 else 0.20,
+                                )
                                 if reloc_res is not None:
                                     kf_reloc, reloc_pose_w = reloc_res
                                     cur_pose_world = reloc_pose_w
@@ -2162,16 +2208,72 @@ class KVSlamPipeline:
                                     new_kf_mat12 = _pose_to_mat12(cur_pose_world)
                                     cloud_task = ("kf_sample", (kf_reloc, cur_pose_world.copy()))
                                 else:
+                                    consec_rejected += 1
                                     status = "LOST"
                                     cur_pose_world = last_valid_pose.copy()
                                     if not status_note:
-                                        status_note = f"已拦截异常帧，冻结健康地图等待重定位({consec_rejected})"
+                                        status_note = f"已拦截异常帧，等待重定位({consec_rejected})"
                             else:
+                                consec_rejected += 1
                                 status = "LOST"
                                 cur_pose_world = last_valid_pose.copy()
                                 if not status_note:
-                                    status_note = "跳过运动模糊帧"
-                        elif status != "ROLLBACK":
+                                    status_note = "跳过运动模糊帧" if is_blurred else f"冻结健康地图等待恢复({consec_rejected})"
+                        elif status != "ROLLBACK" and consec_rejected >= 14 and (not is_blurred):
+                            # Hard escape hatch after prolonged blind turn/occlusion (>=14 consecutive lost frames):
+                            # Re-anchor a clean local sub-window smoothly from last_valid_pose (with IMU orientation if calibrated)
+                            # so live point cloud mapping NEVER freezes permanently on long walking videos!
+                            tried_reloc_branch = True
+                            ref_kid = all_kf_ids[-1]
+                            s_ref, R_ref_w, prev_pos = sim3_to_sRt(world_poses[ref_kid])
+                            R_anchor = R_ref_w
+                            if imu_attitude is not None and imu_attitude.calibrated:
+                                dR_rec = imu_attitude.query_relative_rot(keyframes[ref_kid].timestamp_ms, t_ms)
+                                if dR_rec is not None and abs(t_ms - keyframes[ref_kid].timestamp_ms) <= 12000.0:
+                                    R_anchor = R_ref_w @ dR_rec
+                                else:
+                                    R_iw = imu_attitude.query_world_rot(t_ms)
+                                    if R_iw is not None:
+                                        R_anchor = R_iw
+                            img_cur_b = img_cpu.unsqueeze(0)
+                            res_rec = self.backbone.build_cache(torch.cat([img_cur_b, img_cur_b], dim=0))
+                            p0_rec = res_rec.poses_c2w[0].detach().float().cpu().numpy().astype(np.float64)
+                            pts_rec_cpu = res_rec.pointmaps[0].detach().float().cpu()
+                            conf_rec_cpu = res_rec.confidences[0].detach().float().cpu()
+                            intr_rec_np = res_rec.intrinsics[0].detach().float().cpu().numpy() if res_rec.intrinsics is not None else None
+                            # Small forward continuity offset along camera +Z to avoid exact zero-distance overlap
+                            fwd_step = float(np.median(recent_kf_steps[-12:])) if len(recent_kf_steps) >= 3 else 0.15
+                            rec_pos = prev_pos + R_anchor @ np.array([0.0, 0.0, min(fwd_step, 0.25)], dtype=np.float64)
+                            rec_pose_w = sim3_from_sRt(s_ref, R_anchor, rec_pos)
+                            new_kid = _alloc_kf_id()
+                            prev_active_snap = list(active_ids)
+                            kv_cache = res_rec.kv_cache
+                            T_world_local = rec_pose_w @ sim3_inv(p0_rec)
+                            cur_pose_world = rec_pose_w
+                            world_poses[new_kid] = rec_pose_w.copy()
+                            kf_rec = _add_kf_record(
+                                new_kid, f_idx, t_ms, img_cpu, res_rec.pointmaps[0], res_rec.confidences[0],
+                                None, res_rec.descriptors[0],
+                                pts_cpu=pts_rec_cpu, conf_cpu=conf_rec_cpu, intr_np=intr_rec_np,
+                            )
+                            active_ids = [new_kid]
+                            active_local_poses = {new_kid: p0_rec}
+                            active_local_pts = {new_kid: pts_rec_cpu}
+                            active_gpu_dirty = True
+                            cache_changed = True
+                            consec_rejected = 0
+                            reloc_count += 1
+                            last_kf_ckpt = {"committed_kid": new_kid, "prev_active_ids": prev_active_snap}
+                            frames_after_last_kf = 0
+                            post_kf_bad_streak = 0
+                            pose_graph.add_keyframe(new_kid, world_poses[new_kid])
+                            status = "RELOC"
+                            status_note = f"长失锁平滑续建(#{reloc_count})，已恢复实时建图"
+                            new_kf_pose_list = cur_pose_world[:3, 3].tolist()
+                            new_kf_mat12 = _pose_to_mat12(cur_pose_world)
+                            cloud_task = ("kf_sample", (kf_rec, cur_pose_world.copy()))
+
+                        if status != "ROLLBACK" and not tried_reloc_branch:
                             # --- Sec. 3.3 Historical Support View Selection ---
                             H_t, cov_h, pair_h = select_historical_support_views(
                                 active_ids=active_ids,
@@ -2282,19 +2384,32 @@ class KVSlamPipeline:
                                 dt_kf_ms = max(t_ms - ref_t_ms, 1.0)
                                 vis_rot_deg = math.degrees(float(np.linalg.norm(so3_log(R_ref_w.T @ R_cand_w))))
 
-                                bad_align = align_err > 0.45
-                                wild_jump = (len(recent_kf_steps) >= 4) and (cand_step > max(med_kf_s * 6.5, 0.90))
-                                scale_shock = not (0.60 <= scale_ratio <= 1.65)
-                                wild_vis_rot = (dt_kf_ms < 600.0) and (vis_rot_deg > 68.0)
+                                recovery_mode = consec_rejected >= 6
+                                bad_align = align_err > (0.58 if recovery_mode else 0.45)
+                                step_mult = min(3.0, 1.0 + dt_kf_ms / 1500.0) if recovery_mode else 1.0
+                                wild_jump = (len(recent_kf_steps) >= 4) and (cand_step > max(med_kf_s * 6.5 * step_mult, 0.90 * step_mult))
+                                scale_shock = not ((0.55 if recovery_mode else 0.60) <= scale_ratio <= (1.80 if recovery_mode else 1.65))
+                                wild_vis_rot = (not recovery_mode) and (dt_kf_ms < 600.0) and (vis_rot_deg > 68.0)
 
                                 # 3-axis IMU horizontal (Yaw) + vertical (Pitch/Roll) hard gate!
                                 ok_imu_dir, imu_disc, imu_msg = _check_imu_3axis_gate(
                                     ref_pose_w, ref_t_ms, cand_pose_world, t_ms,
-                                    yaw_limit_deg=22.0,
-                                    tilt_limit_deg=16.0,
-                                    total_limit_deg=26.0,
-                                    abs_grav_limit_deg=18.0,
+                                    yaw_limit_deg=26.0 if recovery_mode else 22.0,
+                                    tilt_limit_deg=20.0 if recovery_mode else 16.0,
+                                    total_limit_deg=30.0 if recovery_mode else 26.0,
+                                    abs_grav_limit_deg=22.0 if recovery_mode else 18.0,
+                                    check_abs_grav=(not recovery_mode),
                                 )
+                                if (not ok_imu_dir) and recovery_mode and (not bad_align) and (not scale_shock) and imu_attitude is not None:
+                                    # Guided IMU-locked recovery: snap candidate 3-axis rotation to exact IMU delta so we recover without flipping!
+                                    dR_imu_rec = imu_attitude.query_relative_rot(ref_t_ms, t_ms)
+                                    if dR_imu_rec is not None and abs(t_ms - ref_t_ms) <= 10000.0:
+                                        R_corr = R_ref_w @ dR_imu_rec
+                                        s_safe = float(np.clip(s_cand, 0.78 * s_ref, 1.28 * s_ref))
+                                        cand_pose_world = sim3_from_sRt(s_safe, R_corr, cand_pos)
+                                        R_cand_w = R_corr
+                                        ok_imu_dir = True
+                                        status_note = "IMU三轴锁定恢复"
                                 if ok_imu_dir and imu_disc is not None and (not bad_align):
                                     # Active stabilization: for moderate visual drift (8..26 deg, e.g. blank wall/glass),
                                     # steer candidate pose rotation 70% toward exact short-baseline IMU delta!
