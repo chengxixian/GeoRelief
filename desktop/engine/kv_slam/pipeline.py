@@ -169,6 +169,17 @@ def _open_video_capture_smart(video_path: str) -> Tuple[cv2.VideoCapture, bool]:
     return probe, False
 
 
+def _apply_cw_rotation(bgr: np.ndarray, rot_deg: int) -> np.ndarray:
+    r = rot_deg % 360
+    if r == 90:
+        return cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE)
+    if r == 180:
+        return cv2.rotate(bgr, cv2.ROTATE_180)
+    if r == 270:
+        return cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return bgr
+
+
 def _iter_input_frames(
     input_info: SurveyInputInfo,
     cfg: KVSlamConfig,
@@ -176,14 +187,20 @@ def _iter_input_frames(
 ) -> Tuple[int, Tuple[int, int], Iterator[Tuple[int, float, np.ndarray]]]:
     """Yield (frame_idx, t_rel_ms, rgb_uint8_resized) from video or image sequence (supports instant seek)."""
     start_idx = max(0, int(start_frame_idx))
+    user_rot = int(getattr(cfg, "video_rotation_deg", 0) or 0) % 360
+    if user_rot not in (0, 90, 180, 270):
+        user_rot = 0
     if input_info.video_path:
-        rot_override = input_info.video_rotation_override_deg
+        base_override = input_info.video_rotation_override_deg
         cap, _hw_active = _open_video_capture_smart(input_info.video_path)
-        if rot_override is not None and hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+        if base_override is not None and hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
             cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0.0)
+            final_rot = (base_override + user_rot) % 360
+        else:
+            final_rot = user_rot
         orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        if rot_override in (90, 270):
+        if final_rot in (90, 270):
             orig_w, orig_h = orig_h, orig_w
         fps = float(cap.get(cv2.CAP_PROP_FPS) or input_info.video_fps or 30.0)
         if fps <= 0.1 or fps > 240.0:
@@ -218,12 +235,8 @@ def _iter_input_frames(
                         ok, bgr = cap.read()
                         if not ok:
                             break
-                        if rot_override == 90:
-                            bgr = cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE)
-                        elif rot_override == 180:
-                            bgr = cv2.rotate(bgr, cv2.ROTATE_180)
-                        elif rot_override == 270:
-                            bgr = cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                        if final_rot != 0:
+                            bgr = _apply_cw_rotation(bgr, final_rot)
                         t_ms = (raw_idx / fps) * 1000.0
                         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                         if rgb.shape[0] != new_h or rgb.shape[1] != new_w:
@@ -271,6 +284,8 @@ def _iter_input_frames(
     first = cv2.imread(paths[0])
     if first is None:
         raise RuntimeError(f"无法读取首帧图像: {paths[0]}")
+    if user_rot != 0:
+        first = _apply_cw_rotation(first, user_rot)
     new_h, new_w = compute_resized_dims(first.shape[0], first.shape[1], cfg.pixel_budget, cfg.patch_size)
 
     def _gen_imgs():
@@ -279,6 +294,8 @@ def _iter_input_frames(
             bgr = cv2.imread(img_path)
             if bgr is None:
                 continue
+            if user_rot != 0:
+                bgr = _apply_cw_rotation(bgr, user_rot)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             if rgb.shape[0] != new_h or rgb.shape[1] != new_w:
                 rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)

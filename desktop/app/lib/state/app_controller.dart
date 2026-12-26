@@ -251,6 +251,7 @@ class AppController extends ChangeNotifier {
     try {
       bannerMessage = null;
       inspectedInput = await api.inspectInput(path, slamCaptureName: slamCaptureName);
+      jobConfig.videoRotationDeg = 0;
       if (slamCaptureName != null) {
         selectedSlamCapture = slamCaptureName;
       } else if (inspectedInput!.slamCaptures.isNotEmpty) {

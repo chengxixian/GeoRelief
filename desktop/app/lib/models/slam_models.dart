@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import 'dart:convert';
 import 'dart:typed_data';
 
 class SystemInfo {
@@ -153,6 +154,8 @@ class InspectInfo {
   final int videoHeight;
   final double videoFps;
   final int videoFrameCount;
+  final int? imuRotationOverrideDeg;
+  final Uint8List? previewJpeg;
   final bool hasIntrinsics;
 
   const InspectInfo({
@@ -171,29 +174,42 @@ class InspectInfo {
     required this.videoHeight,
     required this.videoFps,
     required this.videoFrameCount,
+    this.imuRotationOverrideDeg,
+    this.previewJpeg,
     required this.hasIntrinsics,
   });
 
-  factory InspectInfo.fromJson(Map<String, dynamic> j) => InspectInfo(
-        sourcePath: (j['source_path'] ?? '').toString(),
-        sourceType: (j['source_type'] ?? '').toString(),
-        sessionName: (j['session_name'] ?? '').toString(),
-        videoPath: j['video_path']?.toString(),
-        slamCaptures: ((j['slam_captures'] as List?) ?? const [])
-            .map((e) => SlamCaptureOption.fromJson(Map<String, dynamic>.from(e as Map)))
-            .toList(),
-        pointCount: (j['point_count'] as num?)?.toInt() ?? 0,
-        photoCount: (j['photo_count'] as num?)?.toInt() ?? 0,
-        telemetryCount: (j['telemetry_count'] as num?)?.toInt() ?? 0,
-        hasGnssAnchor: j['has_gnss_anchor'] == true,
-        originLat: (j['origin_lat'] as num?)?.toDouble() ?? 0.0,
-        originLon: (j['origin_lon'] as num?)?.toDouble() ?? 0.0,
-        videoWidth: (j['video_width'] as num?)?.toInt() ?? 0,
-        videoHeight: (j['video_height'] as num?)?.toInt() ?? 0,
-        videoFps: (j['video_fps'] as num?)?.toDouble() ?? 30.0,
-        videoFrameCount: (j['video_frame_count'] as num?)?.toInt() ?? 0,
-        hasIntrinsics: j['has_intrinsics'] == true,
-      );
+  factory InspectInfo.fromJson(Map<String, dynamic> j) {
+    Uint8List? thumb;
+    final b64 = j['preview_jpeg_b64']?.toString();
+    if (b64 != null && b64.isNotEmpty) {
+      try {
+        thumb = base64Decode(b64);
+      } catch (_) {}
+    }
+    return InspectInfo(
+      sourcePath: (j['source_path'] ?? '').toString(),
+      sourceType: (j['source_type'] ?? '').toString(),
+      sessionName: (j['session_name'] ?? '').toString(),
+      videoPath: j['video_path']?.toString(),
+      slamCaptures: ((j['slam_captures'] as List?) ?? const [])
+          .map((e) => SlamCaptureOption.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+      pointCount: (j['point_count'] as num?)?.toInt() ?? 0,
+      photoCount: (j['photo_count'] as num?)?.toInt() ?? 0,
+      telemetryCount: (j['telemetry_count'] as num?)?.toInt() ?? 0,
+      hasGnssAnchor: j['has_gnss_anchor'] == true,
+      originLat: (j['origin_lat'] as num?)?.toDouble() ?? 0.0,
+      originLon: (j['origin_lon'] as num?)?.toDouble() ?? 0.0,
+      videoWidth: (j['video_width'] as num?)?.toInt() ?? 0,
+      videoHeight: (j['video_height'] as num?)?.toInt() ?? 0,
+      videoFps: (j['video_fps'] as num?)?.toDouble() ?? 30.0,
+      videoFrameCount: (j['video_frame_count'] as num?)?.toInt() ?? 0,
+      imuRotationOverrideDeg: (j['video_rotation_override_deg'] as num?)?.toInt(),
+      previewJpeg: thumb,
+      hasIntrinsics: j['has_intrinsics'] == true,
+    );
+  }
 }
 
 class SlamJobConfig {
@@ -202,6 +218,7 @@ class SlamJobConfig {
   int pixelBudget;
   double targetFps;
   int maxFrames;
+  int videoRotationDeg; // 0 (auto) | 90 | 180 | 270 CW
   bool enableMapReuse;
   bool enableLoopClosure;
   String vprBackend;
@@ -217,6 +234,7 @@ class SlamJobConfig {
     this.pixelBudget = 308,
     this.targetFps = 10.0,
     this.maxFrames = 0,
+    this.videoRotationDeg = 0,
     this.enableMapReuse = true,
     this.enableLoopClosure = true,
     this.vprBackend = 'dinov2-gem',
@@ -235,6 +253,7 @@ class SlamJobConfig {
         'pixel_budget': pixelBudget,
         'target_fps': targetFps,
         'max_frames': maxFrames,
+        'video_rotation_deg': videoRotationDeg,
         'enable_map_reuse': enableMapReuse,
         'enable_loop_closure': enableLoopClosure,
         'vpr_backend': vprBackend,

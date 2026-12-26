@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
@@ -73,6 +74,7 @@ class SurveyInputInfo:
     video_fps: float = 30.0
     video_frame_count: int = 0
     video_rotation_override_deg: Optional[int] = None
+    preview_jpeg_b64: Optional[str] = None
     intrinsics: Optional[dict] = None
     extracted_dir: Optional[str] = None
     telemetry: List[TelemetryRecord] = field(default_factory=list)
@@ -189,6 +191,54 @@ def resolve_imu_upright_rotation_deg(
     return (sensor_ori + 180) % 360
 
 
+def _extract_preview_jpeg_b64(
+    video_path: Optional[Path] = None,
+    image_path: Optional[Path] = None,
+    rotation_override_deg: Optional[int] = None,
+    max_side: int = 320,
+) -> Optional[str]:
+    """Extract a lightweight upright preview thumbnail JPEG (base64) for orientation check before SLAM."""
+    bgr: Optional[np.ndarray] = None
+    if video_path is not None and video_path.is_file():
+        cap = cv2.VideoCapture(str(video_path))
+        if cap.isOpened():
+            try:
+                if rotation_override_deg is not None and hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
+                    cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0.0)
+                n_fr = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                # Pick a representative frame ~2s in (skips initial button-tap / fade-in frame 0)
+                target_fr = min(60, max(0, n_fr // 5)) if n_fr > 10 else 0
+                if target_fr > 0:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, float(target_fr))
+                ok, frame = cap.read()
+                if not ok and target_fr > 0:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                    ok, frame = cap.read()
+                if ok and frame is not None:
+                    if rotation_override_deg == 90:
+                        frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+                    elif rotation_override_deg == 180:
+                        frame = cv2.rotate(frame, cv2.ROTATE_180)
+                    elif rotation_override_deg == 270:
+                        frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                    bgr = frame
+            finally:
+                cap.release()
+    elif image_path is not None and image_path.is_file():
+        bgr = cv2.imread(str(image_path))
+
+    if bgr is None or bgr.size == 0:
+        return None
+    h, w = bgr.shape[:2]
+    scale = min(1.0, float(max_side) / float(max(h, w, 1)))
+    if scale < 0.99:
+        bgr = cv2.resize(bgr, (max(16, int(round(w * scale))), max(16, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+    if not ok:
+        return None
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
 def _probe_video(video_path: Path, rotation_override_deg: Optional[int] = None) -> Tuple[int, int, float, int]:
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -299,6 +349,10 @@ def inspect_and_load_input(
             info.video_fps = chosen["fps"]
             info.video_frame_count = chosen["frame_count"]
             info.video_rotation_override_deg = chosen.get("rotation_override_deg")
+            info.preview_jpeg_b64 = _extract_preview_jpeg_b64(
+                video_path=Path(chosen["video_path"]),
+                rotation_override_deg=info.video_rotation_override_deg,
+            )
             intr_path = sub_dir / "camera_intrinsics.json"
             if intr_path.is_file():
                 info.intrinsics = json.loads(intr_path.read_text(encoding="utf-8"))
@@ -311,6 +365,7 @@ def inspect_and_load_input(
         elif photo_files:
             # Fallback: allow reconstructing directly from GeoRelief oriented survey photos
             info.image_paths = photo_files
+            info.preview_jpeg_b64 = _extract_preview_jpeg_b64(image_path=Path(photo_files[0]))
         return info
 
     # Case 2: Standalone video file
@@ -340,6 +395,7 @@ def inspect_and_load_input(
             video_fps=fps,
             video_frame_count=n_fr,
             video_rotation_override_deg=rot_override,
+            preview_jpeg_b64=_extract_preview_jpeg_b64(video_path=p, rotation_override_deg=rot_override),
             telemetry=telemetry,
             telemetry_count=len(telemetry),
             has_gnss_anchor=any(t.has_gnss for t in telemetry),
@@ -363,6 +419,7 @@ def inspect_and_load_input(
             session_name=p.name,
             image_paths=imgs,
             photo_count=len(imgs),
+            preview_jpeg_b64=_extract_preview_jpeg_b64(image_path=Path(imgs[0])),
         )
 
     raise ValueError(f"不支持的输入格式: {source_path}")

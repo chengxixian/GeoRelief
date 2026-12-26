@@ -67,6 +67,7 @@ class StartJobRequest(BaseModel):
     pixel_budget: int = 308
     target_fps: float = 10.0
     max_frames: int = 0
+    video_rotation_deg: int = 0  # 0 (auto) | 90 | 180 | 270 CW
     enable_map_reuse: bool = True
     enable_loop_closure: bool = True
     vpr_backend: str = "dinov2-gem"
@@ -258,6 +259,8 @@ def api_inspect_input(req: InspectRequest) -> dict:
         "video_height": info.video_height,
         "video_fps": info.video_fps,
         "video_frame_count": info.video_frame_count,
+        "video_rotation_override_deg": info.video_rotation_override_deg,
+        "preview_jpeg_b64": info.preview_jpeg_b64,
         "has_intrinsics": info.intrinsics is not None,
     }
 
@@ -332,6 +335,7 @@ def api_start_job(req: StartJobRequest) -> dict:
         pixel_budget=req.pixel_budget,
         target_fps=req.target_fps,
         max_frames=req.max_frames,
+        video_rotation_deg=int(req.video_rotation_deg or 0) % 360,
         enable_map_reuse=req.enable_map_reuse,
         enable_loop_closure=req.enable_loop_closure,
         vpr_backend=req.vpr_backend,

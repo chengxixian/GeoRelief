@@ -58,6 +58,7 @@ class KVSlamConfig:
     # Video ingestion & GeoRelief fusion
     target_fps: float = 10.0         # Subsample 30fps handheld video to crisp stride (0 = all frames)
     max_frames: int = 0              # 0 = unlimited
+    video_rotation_deg: int = 0      # User manual CW extra rotation: 0 (auto) | 90 | 180 | 270
     enable_georef: bool = True       # Align visual Sim(3) map to GeoRelief GNSS/Baro ENU
     enable_tsdf_mesh: bool = True    # Generate ghost-free mesh via Poisson/TSDF postprocessing
     dem_cell_size_m: float = 0.25    # High-resolution DEM cell size (meters)

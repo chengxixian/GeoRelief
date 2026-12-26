@@ -213,6 +213,92 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                   },
                           ),
                         ],
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: cs.surfaceContainerLow,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.35)),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              if (info.previewJpeg != null) ...[
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: Container(
+                                    width: 88,
+                                    height: 64,
+                                    color: Colors.black,
+                                    alignment: Alignment.center,
+                                    child: RotatedBox(
+                                      quarterTurns: (cfg.videoRotationDeg ~/ 90) % 4,
+                                      child: Image.memory(
+                                        info.previewJpeg!,
+                                        fit: BoxFit.contain,
+                                        gaplessPlayback: true,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                              ],
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Builder(builder: (_) {
+                                      final swap = cfg.videoRotationDeg == 90 || cfg.videoRotationDeg == 270;
+                                      final ew = swap ? info.videoHeight : info.videoWidth;
+                                      final eh = swap ? info.videoWidth : info.videoHeight;
+                                      final orientLabel = (ew > 0 && eh > 0)
+                                          ? (ew >= eh ? '横屏 $ew×$eh' : '竖屏 $ew×$eh')
+                                          : '手动旋转';
+                                      final imuTag = (info.imuRotationOverrideDeg != null && cfg.videoRotationDeg == 0)
+                                          ? ' · IMU纠偏'
+                                          : '';
+                                      return Text(
+                                        '视频方向（$orientLabel$imuTag）',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: cs.onSurface,
+                                        ),
+                                        overflow: TextOverflow.ellipsis,
+                                      );
+                                    }),
+                                    const SizedBox(height: 6),
+                                    Wrap(
+                                      spacing: 5,
+                                      runSpacing: 5,
+                                      children: [
+                                        for (final opt in const [
+                                          (0, '自动'),
+                                          (90, '顺转90°'),
+                                          (180, '倒置180°'),
+                                          (270, '逆转90°'),
+                                        ])
+                                          ChoiceChip(
+                                            label: Text(opt.$2, style: const TextStyle(fontSize: 11)),
+                                            selected: cfg.videoRotationDeg == opt.$1,
+                                            visualDensity: VisualDensity.compact,
+                                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                                            onSelected: c.isRunning
+                                                ? null
+                                                : (_) {
+                                                    cfg.videoRotationDeg = opt.$1;
+                                                    c.notifyConfigChanged();
+                                                  },
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ],
                     ),
                   ),
