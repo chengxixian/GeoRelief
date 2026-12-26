@@ -58,6 +58,8 @@ class KeyframeRecord:
     descriptor: torch.Tensor            # CPU float32 (D,)
     match_pts_dev: Optional[torch.Tensor] = None   # Pre-strided GPU float16/32 (Hs, Ws, 3) (~80KB)
     match_conf_dev: Optional[torch.Tensor] = None  # Pre-strided GPU float16/32 (Hs, Ws)
+    pending_match_cpu: Optional[Tuple[torch.Tensor, torch.Tensor]] = None  # Produced by CPU async fusion worker
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
 
 @dataclass
@@ -114,15 +116,41 @@ def compute_resized_dims(orig_h: int, orig_w: int, pixel_budget: int, patch_size
     return new_h, new_w
 
 
+def _open_video_capture_smart(video_path: str) -> Tuple[cv2.VideoCapture, bool]:
+    """Open video with Windows D3D11VA hardware decode (NVDEC/QuickSync/VCN) for >=1080p or HEVC/AV1,
+    and fast software decode for small 720p H.264 (avoids GPU->CPU texture readback overhead on tiny frames).
+    """
+    probe = cv2.VideoCapture(video_path)
+    if not probe.isOpened():
+        raise RuntimeError(f"无法打开视频文件: {video_path}")
+    orig_w = int(probe.get(cv2.CAP_PROP_FRAME_WIDTH))
+    orig_h = int(probe.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fourcc_int = int(probe.get(cv2.CAP_PROP_FOURCC))
+    fourcc = "".join(chr((fourcc_int >> (8 * i)) & 0xFF) for i in range(4)).lower()
+    want_hw = (orig_w * orig_h >= 1920 * 1080) or any(tag in fourcc for tag in ("hevc", "hvc1", "hev1", "h265", "av01"))
+    if want_hw and hasattr(cv2, "CAP_PROP_HW_ACCELERATION") and hasattr(cv2, "VIDEO_ACCELERATION_D3D11"):
+        try:
+            hw_cap = cv2.VideoCapture(
+                video_path,
+                cv2.CAP_FFMPEG,
+                [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_D3D11],
+            )
+            if hw_cap.isOpened() and hw_cap.get(cv2.CAP_PROP_HW_ACCELERATION) > 0:
+                probe.release()
+                return hw_cap, True
+            hw_cap.release()
+        except Exception:
+            pass
+    return probe, False
+
+
 def _iter_input_frames(
     input_info: SurveyInputInfo,
     cfg: KVSlamConfig,
 ) -> Tuple[int, Tuple[int, int], Iterator[Tuple[int, float, np.ndarray]]]:
     """Yield (frame_idx, t_rel_ms, rgb_uint8_resized) from video or image sequence."""
     if input_info.video_path:
-        cap = cv2.VideoCapture(input_info.video_path)
-        if not cap.isOpened():
-            raise RuntimeError(f"无法打开视频文件: {input_info.video_path}")
+        cap, _hw_active = _open_video_capture_smart(input_info.video_path)
         orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         fps = float(cap.get(cv2.CAP_PROP_FPS) or input_info.video_fps or 30.0)
@@ -136,7 +164,7 @@ def _iter_input_frames(
         new_h, new_w = compute_resized_dims(orig_h, orig_w, cfg.pixel_budget, cfg.patch_size)
 
         def _gen():
-            q: "queue.Queue[Optional[Tuple[int, float, np.ndarray]]]" = queue.Queue(maxsize=4)
+            q: "queue.Queue[Optional[Tuple[int, float, np.ndarray]]]" = queue.Queue(maxsize=6)
             stop_ev = threading.Event()
 
             def _reader() -> None:
@@ -144,23 +172,28 @@ def _iter_input_frames(
                 yielded = 0
                 try:
                     while not stop_ev.is_set():
+                        # Use cap.grab() on skipped stride frames so we avoid decoding/copying 2/3 of frames!
+                        if raw_idx % stride != 0:
+                            if not cap.grab():
+                                break
+                            raw_idx += 1
+                            continue
                         ok, bgr = cap.read()
                         if not ok:
                             break
-                        if raw_idx % stride == 0:
-                            t_ms = (raw_idx / fps) * 1000.0
-                            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                            if rgb.shape[0] != new_h or rgb.shape[1] != new_w:
-                                rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
-                            while not stop_ev.is_set():
-                                try:
-                                    q.put((yielded, t_ms, rgb), timeout=0.2)
-                                    break
-                                except queue.Full:
-                                    continue
-                            yielded += 1
-                            if cfg.max_frames > 0 and yielded >= cfg.max_frames:
+                        t_ms = (raw_idx / fps) * 1000.0
+                        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                        if rgb.shape[0] != new_h or rgb.shape[1] != new_w:
+                            rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+                        while not stop_ev.is_set():
+                            try:
+                                q.put((yielded, t_ms, rgb), timeout=0.2)
                                 break
+                            except queue.Full:
+                                continue
+                        yielded += 1
+                        if cfg.max_frames > 0 and yielded >= cfg.max_frames:
+                            break
                         raw_idx += 1
                 finally:
                     cap.release()
@@ -249,6 +282,183 @@ def _encode_preview_jpeg(rgb_u8: np.ndarray, max_width: int = 440) -> Optional[s
     return None
 
 
+class _CpuPointmapFusionWorker:
+    """Dedicated CPU background worker for Eq. (7) ray-consistent historical pointmap fusion.
+
+    Runs 100% asynchronously on CPU cores while the discrete GPU immediately proceeds to
+    the next tracking frame (zero GPU stalls, zero CUDA multithreading hazards).
+    """
+
+    def __init__(self, fusion_depth_rel: float, fusion_ray_deg: float) -> None:
+        self._depth_rel = float(fusion_depth_rel)
+        self._cos2 = float(math.cos(math.radians(fusion_ray_deg)) ** 2)
+        self._q: "queue.Queue[Optional[Tuple[KeyframeRecord, torch.Tensor, torch.Tensor, float]]]" = queue.Queue(maxsize=64)
+        self._th = threading.Thread(target=self._run, daemon=True, name="kvslam-cpu-fusion")
+        self._th.start()
+
+    def submit(
+        self,
+        kf: KeyframeRecord,
+        new_pts_cpu: torch.Tensor,
+        new_conf_cpu: torch.Tensor,
+        scale_ratio: float,
+    ) -> None:
+        self._q.put((kf, new_pts_cpu, new_conf_cpu, float(scale_ratio)))
+
+    def close(self) -> None:
+        self._q.join()
+        self._q.put(None)
+        self._th.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                self._q.task_done()
+                break
+            try:
+                kf, new_pts_cpu, new_conf_cpu, s_i = item
+                self._fuse_one(kf, new_pts_cpu, new_conf_cpu, s_i)
+            except Exception:
+                pass
+            finally:
+                self._q.task_done()
+
+    def _fuse_one(
+        self,
+        kf: KeyframeRecord,
+        new_pts_cpu: torch.Tensor,
+        new_conf_cpu: torch.Tensor,
+        s_i: float,
+    ) -> None:
+        with kf.lock:
+            old_p = kf.pointmap.numpy().copy()
+            old_w = kf.confidence.numpy().copy()
+            W_acc = kf.weight_sum.numpy().copy()
+            obs_arr = kf.obs_count.numpy().copy()
+
+        new_p = new_pts_cpu.numpy()
+        new_w = new_conf_cpu.numpy()
+        z_old = old_p[..., 2]
+        z_new = new_p[..., 2]
+        valid = (
+            np.isfinite(z_old) & np.isfinite(z_new)
+            & (z_old > 1e-3) & (z_new > 1e-3)
+            & (old_w > 0) & (new_w > 0)
+        )
+        if not np.any(valid):
+            return
+
+        scaled_new = new_p * np.float32(s_i)
+        depth_ok = np.abs(scaled_new[..., 2] - z_old) <= np.float32(self._depth_rel) * np.maximum(z_old, np.float32(1e-4))
+        dot_p = np.sum(old_p * scaled_new, axis=-1)
+        sq_old = np.sum(old_p * old_p, axis=-1)
+        sq_new = np.sum(scaled_new * scaled_new, axis=-1)
+        ray_ok = (dot_p > 0.0) & (dot_p * dot_p >= np.float32(self._cos2) * sq_old * sq_new)
+
+        accept = valid & depth_ok & ray_ok
+        if not np.any(accept):
+            return
+
+        w_n = new_w[accept]
+        W_o = W_acc[accept]
+        W_new = W_o + w_n
+        cnt = obs_arr[accept].astype(np.float32)
+        old_p[accept] = (W_o[:, None] * old_p[accept] + w_n[:, None] * scaled_new[accept]) / np.maximum(W_new[:, None], 1e-6)
+        W_acc[accept] = W_new
+        old_w[accept] = (old_w[accept] * cnt + w_n) / (cnt + 1.0)
+        obs_arr[accept] = np.minimum(obs_arr[accept].astype(np.int32) + 1, 32000).astype(np.int16)
+
+        pts_t = torch.from_numpy(old_p)
+        conf_t = torch.from_numpy(old_w)
+        H, W = pts_t.shape[0], pts_t.shape[1]
+        ms = compute_match_stride(H, W)
+        match_cpu = (pts_t[::ms, ::ms].contiguous(), conf_t[::ms, ::ms].contiguous())
+
+        with kf.lock:
+            kf.pointmap = pts_t
+            kf.weight_sum = torch.from_numpy(W_acc)
+            kf.confidence = conf_t
+            kf.obs_count = torch.from_numpy(obs_arr)
+            kf.pending_match_cpu = match_cpu
+
+
+class _AsyncProgressDispatcher:
+    """Dedicated CPU background worker for JPEG preview encoding, point sampling & WebSocket emission.
+
+    Eliminates JPEG compression, NumPy point-batch sampling, and JSON callback latency from
+    the GPU inference loop while guaranteeing keyframes/cloud updates are never dropped.
+    """
+
+    def __init__(
+        self,
+        callback: Optional[Callable[[PipelineProgress], None]],
+        get_device_label: Callable[[], str],
+        tau_conf: float,
+    ) -> None:
+        self._cb = callback
+        self._get_device_label = get_device_label
+        self._tau_conf = float(tau_conf)
+        self._q: "queue.Queue[Optional[Tuple[PipelineProgress, Optional[np.ndarray], Optional[Tuple[str, object]]]]]" = queue.Queue(maxsize=48)
+        self._closed = False
+        self._th = threading.Thread(target=self._run, daemon=True, name="kvslam-preview-stream") if callback is not None else None
+        if self._th is not None:
+            self._th.start()
+
+    def emit(
+        self,
+        prog: PipelineProgress,
+        rgb_u8: Optional[np.ndarray] = None,
+        cloud_task: Optional[Tuple[str, object]] = None,
+    ) -> None:
+        if self._cb is None or self._closed:
+            return
+        if not prog.compute_device:
+            prog.compute_device = self._get_device_label()
+        # Coalesce pure-tracking previews if UI falls behind; NEVER drop keyframes, cloud updates, or stage transitions!
+        is_critical = (cloud_task is not None) or (prog.keyframe_pose is not None) or prog.replace_cloud or (prog.stage != "tracking")
+        if not is_critical and self._q.qsize() >= 6:
+            return
+        rgb_copy = rgb_u8.copy() if rgb_u8 is not None else None
+        self._q.put((prog, rgb_copy, cloud_task))
+
+    def close(self) -> None:
+        if self._th is not None and not self._closed:
+            self._closed = True
+            self._q.join()
+            self._q.put(None)
+            self._th.join(timeout=2.0)
+
+    def _run(self) -> None:
+        assert self._cb is not None
+        while True:
+            item = self._q.get()
+            if item is None:
+                self._q.task_done()
+                break
+            try:
+                prog, rgb_u8, cloud_task = item
+                if rgb_u8 is not None and prog.preview_frame_jpeg_b64 is None:
+                    prog.preview_frame_jpeg_b64 = _encode_preview_jpeg(rgb_u8)
+                if cloud_task is not None:
+                    kind, payload = cloud_task
+                    if kind == "kf_sample":
+                        kf, pose_w = payload  # type: ignore[misc]
+                        px, pr = KVSlamPipeline._sample_keyframe_preview_points(kf, pose_w, self._tau_conf)
+                        prog.point_batch_xyz = px
+                        prog.point_batch_rgb = pr
+                    elif kind == "full_snap":
+                        kf_ids, kf_map, wp_map = payload  # type: ignore[misc]
+                        px, pr = KVSlamPipeline._build_live_cloud_snapshot(kf_ids, kf_map, wp_map, self._tau_conf)
+                        prog.point_batch_xyz = px
+                        prog.point_batch_rgb = pr
+                self._cb(prog)
+            except Exception:
+                pass
+            finally:
+                self._q.task_done()
+
+
 def _frame_sharpness(rgb_u8: np.ndarray) -> float:
     """Fast Laplacian variance sharpness proxy to reject heavy whip-pan motion blur keyframes."""
     gray = cv2.cvtColor(rgb_u8[::2, ::2], cv2.COLOR_RGB2GRAY)
@@ -309,11 +519,14 @@ class KVSlamPipeline:
 
         for kid in active_ids:
             kf = keyframes[kid]
-            H_k, W_k = kf.pointmap.shape[0], kf.pointmap.shape[1]
+            with kf.lock:
+                kf_pm = kf.pointmap
+                kf_cf = kf.confidence
+            H_k, W_k = kf_pm.shape[0], kf_pm.shape[1]
             step = max(4, int(round(math.sqrt(max(float(H_k * W_k), 1.0) / 220.0))))
             p_loc = local_pointmaps[kid][::step, ::step].reshape(-1, 3).cpu().numpy().astype(np.float64)
-            p_sto = kf.pointmap[::step, ::step].reshape(-1, 3).cpu().numpy().astype(np.float64)
-            conf = kf.confidence[::step, ::step].reshape(-1).cpu().numpy().astype(np.float64)
+            p_sto = kf_pm[::step, ::step].reshape(-1, 3).cpu().numpy().astype(np.float64)
+            conf = kf_cf[::step, ::step].reshape(-1).cpu().numpy().astype(np.float64)
 
             z_loc = p_loc[:, 2]
             z_sto = p_sto[:, 2]
@@ -736,10 +949,13 @@ class KVSlamPipeline:
         max_pts: int = 2000,
     ) -> Tuple[List[float], List[int]]:
         """Sample clean resolution-independent preview points (~2k/KF) without flying depth edges."""
-        H, W = kf.pointmap.shape[0], kf.pointmap.shape[1]
+        with kf.lock:
+            pm = kf.pointmap
+            cf = kf.confidence
+        H, W = pm.shape[0], pm.shape[1]
         stride = max(2, int(round(math.sqrt(max(float(H * W), 1.0) / float(max_pts * 1.6)))))
-        pts_hw = kf.pointmap[::stride, ::stride].numpy()
-        conf_hw = kf.confidence[::stride, ::stride].numpy()
+        pts_hw = pm[::stride, ::stride].numpy()
+        conf_hw = cf[::stride, ::stride].numpy()
         rgb_hw = (kf.image_rgb_01[:, ::stride, ::stride].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
         mask = cls._clean_pointmap_mask(pts_hw, conf_hw, tau_conf)
         if not np.any(mask):
@@ -775,10 +991,13 @@ class KVSlamPipeline:
         for kid in sampled_kfs:
             kf = keyframes[kid]
             T_w = world_poses[kid]
-            H, W = kf.pointmap.shape[0], kf.pointmap.shape[1]
+            with kf.lock:
+                pm = kf.pointmap
+                cf = kf.confidence
+            H, W = pm.shape[0], pm.shape[1]
             stride = max(2, int(round(math.sqrt(max(float(H * W), 1.0) / float(per_kf * 1.6)))))
-            pts_hw = kf.pointmap[::stride, ::stride].numpy()
-            conf_hw = kf.confidence[::stride, ::stride].numpy()
+            pts_hw = pm[::stride, ::stride].numpy()
+            conf_hw = cf[::stride, ::stride].numpy()
             rgb_hw = (kf.image_rgb_01[:, ::stride, ::stride].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
             mask = cls._clean_pointmap_mask(pts_hw, conf_hw, tau_conf)
             if not np.any(mask):
@@ -806,11 +1025,49 @@ class KVSlamPipeline:
         self._cancel_requested = False
         t0 = time.perf_counter()
 
-        def _emit(prog: PipelineProgress) -> None:
-            if not prog.compute_device:
-                prog.compute_device = self.device_label
-            if progress_cb is not None:
-                progress_cb(prog)
+        progress_dispatcher = _AsyncProgressDispatcher(progress_cb, lambda: self.device_label, self.cfg.tau_conf)
+        fusion_worker = _CpuPointmapFusionWorker(self.cfg.fusion_depth_rel, self.cfg.fusion_ray_deg)
+
+        def _emit(
+            prog: PipelineProgress,
+            rgb_u8: Optional[np.ndarray] = None,
+            cloud_task: Optional[Tuple[str, object]] = None,
+        ) -> None:
+            progress_dispatcher.emit(prog, rgb_u8=rgb_u8, cloud_task=cloud_task)
+
+        def _sync_pending_match_caches() -> None:
+            """Non-blocking GPU upload of any refined strided match caches produced by CPU fusion thread."""
+            for kid in active_ids:
+                kf = keyframes[kid]
+                if kf.pending_match_cpu is not None:
+                    with kf.lock:
+                        pend = kf.pending_match_cpu
+                        kf.pending_match_cpu = None
+                    if pend is not None:
+                        p_cpu, c_cpu = pend
+                        kf.match_pts_dev = p_cpu.to(device=self.device, non_blocking=True)
+                        kf.match_conf_dev = c_cpu.to(device=self.device, non_blocking=True)
+                        all_match_pts[kid] = kf.match_pts_dev
+                        all_match_confs[kid] = kf.match_conf_dev
+
+        def _fast_depth_scale_ratio_gpu(kf: KeyframeRecord, new_pts_gpu: torch.Tensor) -> float:
+            """Compute Eq. (7) median depth ratio s_i in <0.15ms on GPU so CPU fusion runs fully async."""
+            try:
+                old_m = kf.match_pts_dev
+                old_c = kf.match_conf_dev
+                if old_m is not None and old_c is not None:
+                    H_n, W_n = new_pts_gpu.shape[0], new_pts_gpu.shape[1]
+                    ms = compute_match_stride(H_n, W_n)
+                    z_old = old_m[..., 2]
+                    z_new = new_pts_gpu[::ms, ::ms, 2].float()
+                    if z_old.shape == z_new.shape:
+                        valid = torch.isfinite(z_old) & torch.isfinite(z_new) & (z_old > 1e-3) & (z_new > 1e-3) & (old_c > 0)
+                        if int(valid.sum().item()) >= 16:
+                            med = torch.median(z_old[valid] / z_new[valid]).item()
+                            return float(np.clip(med, 0.1, 10.0))
+            except Exception:
+                pass
+            return 1.0
 
         _emit(PipelineProgress(
             stage="loading", frame_idx=0, total_frames=0, fps=0.0,
@@ -951,7 +1208,6 @@ class KVSlamPipeline:
                 recent_sharpness.append(_frame_sharpness(rgb_u8))
                 initialized = True
 
-                px, pr = self._sample_keyframe_preview_points(kf0, world_poses[0], self.cfg.tau_conf)
                 _emit(PipelineProgress(
                     stage="tracking", frame_idx=processed, total_frames=max(total_est, processed),
                     fps=0.0, vram_mb=self._vram_mb(), keyframe_count=len(all_kf_ids),
@@ -959,10 +1215,11 @@ class KVSlamPipeline:
                     tracking_status="INIT", message="已完成首帧 KV-Cache 初始化",
                     latest_pose=world_poses[0][:3, 3].tolist(),
                     keyframe_pose=world_poses[0][:3, 3].tolist(),
-                    point_batch_xyz=px, point_batch_rgb=pr,
-                    preview_frame_jpeg_b64=_encode_preview_jpeg(rgb_u8),
-                ))
+                ), rgb_u8=rgb_u8, cloud_task=("kf_sample", (kf0, world_poses[0].copy())))
                 continue
+
+            # Upload any refined strided match caches finished on the CPU async fusion thread (<0.05ms)
+            _sync_pending_match_caches()
 
             # --- Sec. 3.2 Local KV Tracking ---
             assert kv_cache is not None
@@ -989,8 +1246,7 @@ class KVSlamPipeline:
             )
 
             status = "TRACKING"
-            pt_batch_xyz: Optional[List[float]] = None
-            pt_batch_rgb: Optional[List[int]] = None
+            cloud_task: Optional[Tuple[str, object]] = None
             new_kf_pose_list: Optional[List[float]] = None
             replace_cloud = False
             all_kfs_snap: Optional[List[List[float]]] = None
@@ -1056,10 +1312,8 @@ class KVSlamPipeline:
                     )
                     active_ids = new_active
                     status = "INIT"
-                    # Refresh live cloud cleanly so Frame 0's mono preview is replaced by the aligned joint map
-                    pt_batch_xyz, pt_batch_rgb = self._build_live_cloud_snapshot(
-                        all_kf_ids, keyframes, world_poses, self.cfg.tau_conf
-                    )
+                    # Refresh live cloud asynchronously on CPU preview thread so Frame 0's mono preview is replaced cleanly
+                    cloud_task = ("full_snap", (list(all_kf_ids), keyframes, {k: world_poses[k].copy() for k in all_kf_ids}))
                     replace_cloud = True
                     all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
                     all_traj_snap = list(all_kfs_snap)
@@ -1238,15 +1492,18 @@ class KVSlamPipeline:
                             cur_pose_world = cand_pose_world
                             world_poses[new_kid] = cur_pose_world.copy()
 
-                            # Pointmap fusion (Eq. 7) & scale-consistent gamma_wi for pose graph
+                            # Asynchronous CPU Pointmap Fusion (Eq. 7): compute fast scale ratio on GPU (<0.15ms),
+                            # then offload heavy full-res ray-consistent pointmap fusion to CPU worker thread!
                             s_wl, _, _ = sim3_to_sRt(T_world_local)
                             gammas: Dict[int, float] = {}
                             for idx_h, k in enumerate(H_t):
-                                g_depth = self._fuse_historical_pointmap(
-                                    keyframes[k], m_res.pointmaps[idx_h].cpu(), m_res.confidences[idx_h].cpu()
+                                g_depth = _fast_depth_scale_ratio_gpu(keyframes[k], m_res.pointmaps[idx_h])
+                                fusion_worker.submit(
+                                    keyframes[k],
+                                    m_res.pointmaps[idx_h].detach().float().cpu(),
+                                    m_res.confidences[idx_h].detach().float().cpu(),
+                                    g_depth,
                                 )
-                                all_match_pts[k] = keyframes[k].match_pts_dev
-                                all_match_confs[k] = keyframes[k].match_conf_dev
                                 s_k, _, _ = sim3_to_sRt(world_poses[k])
                                 g_pose = float(np.clip(s_wl / max(s_k, 1e-6), 0.4, 2.5))
                                 # Keep edge scale consistent with T_world_local (prevents PGO scale shocks!)
@@ -1392,17 +1649,13 @@ class KVSlamPipeline:
                             _maybe_defrag_vram()
 
                             if did_global_pgo:
-                                pt_batch_xyz, pt_batch_rgb = self._build_live_cloud_snapshot(
-                                    all_kf_ids, keyframes, world_poses, self.cfg.tau_conf
-                                )
+                                cloud_task = ("full_snap", (list(all_kf_ids), keyframes, {k: world_poses[k].copy() for k in all_kf_ids}))
                                 replace_cloud = True
                                 all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
                                 all_traj_snap = list(all_kfs_snap)
                             else:
                                 new_kf_pose_list = cur_pose_world[:3, 3].tolist()
-                                pt_batch_xyz, pt_batch_rgb = self._sample_keyframe_preview_points(
-                                    kf_new, cur_pose_world, self.cfg.tau_conf
-                                )
+                                cloud_task = ("kf_sample", (kf_new, cur_pose_world.copy()))
 
             if status != "LOST":
                 last_valid_pose = cur_pose_world.copy()
@@ -1411,7 +1664,7 @@ class KVSlamPipeline:
 
             elapsed = max(time.perf_counter() - t_track_start, 1e-4)
             fps = processed / elapsed
-            if pt_batch_xyz is not None or processed % 2 == 0:
+            if cloud_task is not None or processed % 2 == 0:
                 _emit(PipelineProgress(
                     stage="mapping" if status == "LOCAL_MAP" else "tracking",
                     frame_idx=processed,
@@ -1426,16 +1679,14 @@ class KVSlamPipeline:
                     message=f"帧 {processed}/{max(total_est, processed)} · {len(all_kf_ids)} 关键帧 · 复用 {map_reuse_count} · 闭环 {loop_closure_count}",
                     latest_pose=cur_pose_world[:3, 3].tolist(),
                     keyframe_pose=new_kf_pose_list,
-                    point_batch_xyz=pt_batch_xyz,
-                    point_batch_rgb=pt_batch_rgb,
                     replace_cloud=replace_cloud,
                     all_keyframes=all_kfs_snap,
                     all_trajectory=all_traj_snap,
-                    preview_frame_jpeg_b64=_encode_preview_jpeg(rgb_u8),
-                ))
+                ), rgb_u8=rgb_u8, cloud_task=cloud_task)
         finally:
             if hasattr(frame_iter, "close"):
                 frame_iter.close()
+            fusion_worker.close()
         t_slam_end = time.perf_counter()
 
         # --- Final Global Optimisation at sequence end ONLY when loops exist (or O(1) window refine) ---
@@ -1586,6 +1837,7 @@ class KVSlamPipeline:
             loop_closure_count=loop_closure_count, tracking_status="TRACKING",
             message=f"重建完成：{len(pts_clean):,} 点 · {len(all_kf_ids)} 关键帧 · {georef.message}",
         ))
+        progress_dispatcher.close()
 
         return PipelineResult(
             session_name=input_info.session_name,

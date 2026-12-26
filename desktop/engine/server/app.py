@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -308,7 +308,11 @@ def api_start_job(req: StartJobRequest) -> dict:
             info = inspect_and_load_input(req.source_path, slam_capture_name=req.slam_capture_name)
 
             def _on_prog(p: "PipelineProgress"):
-                _broadcast(job, {"type": "progress", "job_id": job_id, **asdict(p)})
+                # Shallow dataclass -> dict (avoids dataclasses.asdict recursive deepcopy on 24k-element point lists!)
+                payload = {"type": "progress", "job_id": job_id}
+                for f in fields(p):
+                    payload[f.name] = getattr(p, f.name)
+                _broadcast(job, payload)
 
             res = job.pipeline.run(info, progress_cb=_on_prog)
             job.result = res
