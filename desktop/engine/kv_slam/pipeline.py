@@ -2182,13 +2182,21 @@ class KVSlamPipeline:
                                 all_kf_mats_snap = [_pose_to_mat12(world_poses[k]) for k in all_kf_ids]
                                 all_traj_snap = list(all_kfs_snap)
 
-                        # Lockout-free 3-tier recovery:
-                        # - Tier 2 (2 <= consec_rejected <= 5 or tracking_outlier): freeze healthy map & try throttled global reloc
-                        # - Tier 3 (consec_rejected >= 6): fall through to Guided Local-Map Re-Entry (never lock out forever!)
+                        # Strict, explosion-free recovery:
+                        # - Never invent fake unscaled positions or relax rotation/scale/alignment gates!
+                        # - On consec_rejected % 3 == 2 (or initial tracking_outlier): try throttled 2-cand global reloc.
+                        # - On alternate non-blurred frames: allow STRICT multi-view Local Mapping (H_t + cur) so clean
+                        #   frames recover smoothly without locking out, while bad frames stay safely frozen!
                         tried_reloc_branch = False
-                        if status != "ROLLBACK" and ((2 <= consec_rejected <= 5) or (tracking_outlier and consec_rejected < 6)):
-                            tried_reloc_branch = True
-                            if not is_blurred and (consec_rejected in (2, 4) or (tracking_outlier and consec_rejected <= 2)):
+                        if status != "ROLLBACK" and (consec_rejected >= 2 or tracking_outlier):
+                            if is_blurred:
+                                tried_reloc_branch = True
+                                consec_rejected += 1
+                                status = "LOST"
+                                cur_pose_world = last_valid_pose.copy()
+                                status_note = "跳过运动模糊帧（冻结健康地图防爆点云）"
+                            elif (consec_rejected % 3 == 2) or (tracking_outlier and consec_rejected <= 2):
+                                tried_reloc_branch = True
                                 reloc_res = _attempt_relocalization(
                                     img_cpu,
                                     q_batch[b_idx].descriptor,
@@ -2196,7 +2204,7 @@ class KVSlamPipeline:
                                     f_idx,
                                     sharp,
                                     max_cands=2,
-                                    min_score=0.18 if consec_rejected >= 3 else 0.20,
+                                    min_score=0.22,
                                 )
                                 if reloc_res is not None:
                                     kf_reloc, reloc_pose_w = reloc_res
@@ -2212,66 +2220,15 @@ class KVSlamPipeline:
                                     status = "LOST"
                                     cur_pose_world = last_valid_pose.copy()
                                     if not status_note:
-                                        status_note = f"已拦截异常帧，等待重定位({consec_rejected})"
-                            else:
+                                        status_note = f"防爆点云已冻结健康地图，等待重定位({consec_rejected}) · 可暂停回溯"
+                            elif consec_rejected % 2 == 0:
+                                # Throttle strict local-map probe to every 2nd frame while lost so GPU stays fast
+                                tried_reloc_branch = True
                                 consec_rejected += 1
                                 status = "LOST"
                                 cur_pose_world = last_valid_pose.copy()
                                 if not status_note:
-                                    status_note = "跳过运动模糊帧" if is_blurred else f"冻结健康地图等待恢复({consec_rejected})"
-                        elif status != "ROLLBACK" and consec_rejected >= 14 and (not is_blurred):
-                            # Hard escape hatch after prolonged blind turn/occlusion (>=14 consecutive lost frames):
-                            # Re-anchor a clean local sub-window smoothly from last_valid_pose (with IMU orientation if calibrated)
-                            # so live point cloud mapping NEVER freezes permanently on long walking videos!
-                            tried_reloc_branch = True
-                            ref_kid = all_kf_ids[-1]
-                            s_ref, R_ref_w, prev_pos = sim3_to_sRt(world_poses[ref_kid])
-                            R_anchor = R_ref_w
-                            if imu_attitude is not None and imu_attitude.calibrated:
-                                dR_rec = imu_attitude.query_relative_rot(keyframes[ref_kid].timestamp_ms, t_ms)
-                                if dR_rec is not None and abs(t_ms - keyframes[ref_kid].timestamp_ms) <= 12000.0:
-                                    R_anchor = R_ref_w @ dR_rec
-                                else:
-                                    R_iw = imu_attitude.query_world_rot(t_ms)
-                                    if R_iw is not None:
-                                        R_anchor = R_iw
-                            img_cur_b = img_cpu.unsqueeze(0)
-                            res_rec = self.backbone.build_cache(torch.cat([img_cur_b, img_cur_b], dim=0))
-                            p0_rec = res_rec.poses_c2w[0].detach().float().cpu().numpy().astype(np.float64)
-                            pts_rec_cpu = res_rec.pointmaps[0].detach().float().cpu()
-                            conf_rec_cpu = res_rec.confidences[0].detach().float().cpu()
-                            intr_rec_np = res_rec.intrinsics[0].detach().float().cpu().numpy() if res_rec.intrinsics is not None else None
-                            # Small forward continuity offset along camera +Z to avoid exact zero-distance overlap
-                            fwd_step = float(np.median(recent_kf_steps[-12:])) if len(recent_kf_steps) >= 3 else 0.15
-                            rec_pos = prev_pos + R_anchor @ np.array([0.0, 0.0, min(fwd_step, 0.25)], dtype=np.float64)
-                            rec_pose_w = sim3_from_sRt(s_ref, R_anchor, rec_pos)
-                            new_kid = _alloc_kf_id()
-                            prev_active_snap = list(active_ids)
-                            kv_cache = res_rec.kv_cache
-                            T_world_local = rec_pose_w @ sim3_inv(p0_rec)
-                            cur_pose_world = rec_pose_w
-                            world_poses[new_kid] = rec_pose_w.copy()
-                            kf_rec = _add_kf_record(
-                                new_kid, f_idx, t_ms, img_cpu, res_rec.pointmaps[0], res_rec.confidences[0],
-                                None, res_rec.descriptors[0],
-                                pts_cpu=pts_rec_cpu, conf_cpu=conf_rec_cpu, intr_np=intr_rec_np,
-                            )
-                            active_ids = [new_kid]
-                            active_local_poses = {new_kid: p0_rec}
-                            active_local_pts = {new_kid: pts_rec_cpu}
-                            active_gpu_dirty = True
-                            cache_changed = True
-                            consec_rejected = 0
-                            reloc_count += 1
-                            last_kf_ckpt = {"committed_kid": new_kid, "prev_active_ids": prev_active_snap}
-                            frames_after_last_kf = 0
-                            post_kf_bad_streak = 0
-                            pose_graph.add_keyframe(new_kid, world_poses[new_kid])
-                            status = "RELOC"
-                            status_note = f"长失锁平滑续建(#{reloc_count})，已恢复实时建图"
-                            new_kf_pose_list = cur_pose_world[:3, 3].tolist()
-                            new_kf_mat12 = _pose_to_mat12(cur_pose_world)
-                            cloud_task = ("kf_sample", (kf_rec, cur_pose_world.copy()))
+                                    status_note = f"防爆点云已冻结健康地图({consec_rejected}) · 可暂停回溯"
 
                         if status != "ROLLBACK" and not tried_reloc_branch:
                             # --- Sec. 3.3 Historical Support View Selection ---
@@ -2384,32 +2341,20 @@ class KVSlamPipeline:
                                 dt_kf_ms = max(t_ms - ref_t_ms, 1.0)
                                 vis_rot_deg = math.degrees(float(np.linalg.norm(so3_log(R_ref_w.T @ R_cand_w))))
 
-                                recovery_mode = consec_rejected >= 6
-                                bad_align = align_err > (0.58 if recovery_mode else 0.45)
-                                step_mult = min(3.0, 1.0 + dt_kf_ms / 1500.0) if recovery_mode else 1.0
-                                wild_jump = (len(recent_kf_steps) >= 4) and (cand_step > max(med_kf_s * 6.5 * step_mult, 0.90 * step_mult))
-                                scale_shock = not ((0.55 if recovery_mode else 0.60) <= scale_ratio <= (1.80 if recovery_mode else 1.65))
-                                wild_vis_rot = (not recovery_mode) and (dt_kf_ms < 600.0) and (vis_rot_deg > 68.0)
+                                # Strict anti-explosion hard gates (NEVER relaxed even after consecutive lost frames!)
+                                bad_align = align_err > 0.40
+                                wild_jump = (len(recent_kf_steps) >= 4) and (cand_step > max(med_kf_s * 5.5, 0.85))
+                                scale_shock = not (0.68 <= scale_ratio <= 1.48)
+                                wild_vis_rot = ((dt_kf_ms < 600.0) and (vis_rot_deg > 58.0)) or (vis_rot_deg > 115.0)
 
                                 # 3-axis IMU horizontal (Yaw) + vertical (Pitch/Roll) hard gate!
                                 ok_imu_dir, imu_disc, imu_msg = _check_imu_3axis_gate(
                                     ref_pose_w, ref_t_ms, cand_pose_world, t_ms,
-                                    yaw_limit_deg=26.0 if recovery_mode else 22.0,
-                                    tilt_limit_deg=20.0 if recovery_mode else 16.0,
-                                    total_limit_deg=30.0 if recovery_mode else 26.0,
-                                    abs_grav_limit_deg=22.0 if recovery_mode else 18.0,
-                                    check_abs_grav=(not recovery_mode),
+                                    yaw_limit_deg=22.0,
+                                    tilt_limit_deg=16.0,
+                                    total_limit_deg=26.0,
+                                    abs_grav_limit_deg=18.0,
                                 )
-                                if (not ok_imu_dir) and recovery_mode and (not bad_align) and (not scale_shock) and imu_attitude is not None:
-                                    # Guided IMU-locked recovery: snap candidate 3-axis rotation to exact IMU delta so we recover without flipping!
-                                    dR_imu_rec = imu_attitude.query_relative_rot(ref_t_ms, t_ms)
-                                    if dR_imu_rec is not None and abs(t_ms - ref_t_ms) <= 10000.0:
-                                        R_corr = R_ref_w @ dR_imu_rec
-                                        s_safe = float(np.clip(s_cand, 0.78 * s_ref, 1.28 * s_ref))
-                                        cand_pose_world = sim3_from_sRt(s_safe, R_corr, cand_pos)
-                                        R_cand_w = R_corr
-                                        ok_imu_dir = True
-                                        status_note = "IMU三轴锁定恢复"
                                 if ok_imu_dir and imu_disc is not None and (not bad_align):
                                     # Active stabilization: for moderate visual drift (8..26 deg, e.g. blank wall/glass),
                                     # steer candidate pose rotation 70% toward exact short-baseline IMU delta!

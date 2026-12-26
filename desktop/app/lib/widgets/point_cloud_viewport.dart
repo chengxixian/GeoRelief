@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -6,6 +7,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/slam_models.dart';
+import '../services/d3d11_point_cloud_bridge.dart';
 import '../theme/georelief_theme.dart';
 
 enum PointColorMode {
@@ -215,12 +217,14 @@ class PointCloudViewport extends StatefulWidget {
   final PointCloudBuffer cloud;
   final bool compact;
   final bool isRunning;
+  final String renderBackendMode; // 'igpu' | 'dgpu' | 'cpu'
 
   const PointCloudViewport({
     super.key,
     required this.cloud,
     this.compact = false,
     this.isRunning = false,
+    this.renderBackendMode = 'igpu',
   });
 
   @override
@@ -318,7 +322,10 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
   Size _viewportSize = const Size(800, 600);
   double _pointSize = 2.4;
   PointColorMode _colorMode = PointColorMode.rgb;
-  OrbitControlMode _orbitMode = OrbitControlMode.trackball;
+  OrbitControlMode _orbitMode = OrbitControlMode.turntable;
+  String? _pinnedAxisLock; // User-toggled 'X' | 'Y' | 'Z' single-axis constraint for main viewport drag
+  String? _activeGizmoAxis; // Temporarily locked 'X' | 'Y' | 'Z' while dragging an axis bubble on the gizmo
+  double _lockedAxisDeltaDeg = 0.0;
   bool _isOrtho = false;
   bool _showTrajectory = true;
   bool _showCameras = true;
@@ -343,6 +350,28 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
 
   final FocusNode _focusNode = FocusNode();
 
+  // Native Direct3D 11 hardware renderer (iGPU preferred -> automatic dGPU fallback -> CPU Canvas fallback)
+  D3D11RendererHandle? _d3dHandle;
+  PointCloudBuffer? _d3dUploadedCloud;
+  ({double meanX, double meanY, double meanZ, double radius, double minElev, double maxElev})? _cachedBounds;
+  PointCloudBuffer? _cachedBoundsCloud;
+  bool _d3dRenderInFlight = false;
+  bool _d3dDirty = false;
+  int _d3dInitEpoch = 0;
+  int _lastD3DRenderKey = 0;
+
+  bool get _useD3D => _d3dHandle != null && widget.renderBackendMode != 'cpu';
+
+  ({double meanX, double meanY, double meanZ, double radius, double minElev, double maxElev}) _getBounds(
+      PointCloudBuffer cloud) {
+    if (_cachedBounds != null && identical(_cachedBoundsCloud, cloud)) {
+      return _cachedBounds!;
+    }
+    _cachedBoundsCloud = cloud;
+    _cachedBounds = _computeSceneBounds(cloud);
+    return _cachedBounds!;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -361,12 +390,120 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
             _targetZ = _animStartTZ + (_animEndTZ - _animStartTZ) * t;
           }
         });
+        _scheduleD3DRender();
       });
+    _initD3DRenderer();
+  }
+
+  Future<void> _initD3DRenderer() async {
+    final epoch = ++_d3dInitEpoch;
+    final prev = _d3dHandle;
+    if (prev != null) {
+      _d3dHandle = null;
+      _d3dUploadedCloud = null;
+      await D3D11PointCloudBridge.disposeRenderer(prev.textureId);
+    }
+    if (widget.renderBackendMode == 'cpu') {
+      if (mounted) setState(() {});
+      return;
+    }
+    final handle = await D3D11PointCloudBridge.createRenderer(preferMode: widget.renderBackendMode);
+    if (!mounted || epoch != _d3dInitEpoch) {
+      if (handle != null) {
+        await D3D11PointCloudBridge.disposeRenderer(handle.textureId);
+      }
+      return;
+    }
+    setState(() {
+      _d3dHandle = handle;
+      _d3dUploadedCloud = null;
+    });
+    if (handle != null) {
+      _scheduleD3DRender();
+    }
+  }
+
+  void _scheduleD3DRender() {
+    if (!_useD3D) return;
+    _d3dDirty = true;
+    if (_d3dRenderInFlight) return;
+    unawaited(_flushD3DRender());
+  }
+
+  Future<void> _flushD3DRender() async {
+    if (_d3dRenderInFlight) return;
+    _d3dRenderInFlight = true;
+    try {
+      while (_d3dDirty && mounted && _useD3D) {
+        _d3dDirty = false;
+        final handle = _d3dHandle;
+        if (handle == null) break;
+        final cloud = widget.cloud;
+
+        if (!identical(_d3dUploadedCloud, cloud)) {
+          _d3dUploadedCloud = cloud;
+          await D3D11PointCloudBridge.setPointCloud(handle.textureId, cloud.xyz, cloud.rgb, cloud.count);
+        }
+        if (!mounted || !_useD3D) break;
+
+        final w = _viewportSize.width.round().clamp(64, 2560);
+        final h = _viewportSize.height.round().clamp(64, 1440);
+        if (cloud.count == 0) {
+          _lastD3DRenderKey = 0;
+          break;
+        }
+        final renderKey = Object.hash(
+          handle.textureId,
+          identityHashCode(cloud),
+          cloud.count,
+          w,
+          h,
+          _rot,
+          _zoom,
+          _isOrtho,
+          _targetX,
+          _targetY,
+          _targetZ,
+          _pointSize,
+          _colorMode,
+        );
+        if (renderKey == _lastD3DRenderKey) break;
+        _lastD3DRenderKey = renderKey;
+
+        final bounds = _getBounds(cloud);
+        final m = _rot.toMatrix3();
+        await D3D11PointCloudBridge.renderFrame(
+          textureId: handle.textureId,
+          width: w,
+          height: h,
+          rotMat3: m,
+          meanX: bounds.meanX,
+          meanY: bounds.meanY,
+          meanZ: bounds.meanZ,
+          radius: bounds.radius,
+          minElev: bounds.minElev,
+          maxElev: bounds.maxElev,
+          targetX: _targetX,
+          targetY: _targetY,
+          targetZ: _targetZ,
+          zoom: _zoom,
+          pointSize: _pointSize,
+          isOrtho: _isOrtho,
+          zIsUp: cloud.georefAligned,
+          colorMode: _colorMode.index,
+        );
+      }
+    } finally {
+      _d3dRenderInFlight = false;
+    }
   }
 
   @override
   void didUpdateWidget(covariant PointCloudViewport oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.renderBackendMode != widget.renderBackendMode) {
+      unawaited(_initD3DRenderer());
+    }
     if (!oldWidget.isRunning && widget.isRunning) {
       // Auto-lock 3D camera onto the live video perspective whenever reconstruction starts!
       _followCamera = true;
@@ -377,6 +514,9 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
       _followCamera = false;
     } else if (_followCamera && widget.cloud.currentPoseMat != oldWidget.cloud.currentPoseMat) {
       _syncFollowCamera(smooth: true);
+    }
+    if (!identical(oldWidget.cloud, widget.cloud) || oldWidget.isRunning != widget.isRunning) {
+      _scheduleD3DRender();
     }
   }
 
@@ -434,6 +574,12 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
 
   @override
   void dispose() {
+    ++_d3dInitEpoch;
+    final h = _d3dHandle;
+    _d3dHandle = null;
+    if (h != null) {
+      unawaited(D3D11PointCloudBridge.disposeRenderer(h.textureId));
+    }
     _animCtrl.dispose();
     _focusNode.dispose();
     super.dispose();
@@ -456,7 +602,57 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
   }
 
   void _resetCamera() {
+    setState(() {
+      _pinnedAxisLock = null;
+      _activeGizmoAxis = null;
+      _lockedAxisDeltaDeg = 0.0;
+    });
     _animateTo(_Quat.viewDefault, targetZoom: 1.0, resetTarget: true);
+  }
+
+  /// Rotate strictly around ONE single world axis ('X', 'Y', or 'Z') — the locked world axis
+  /// stays 100% stationary on screen while the other two axes revolve purely around it!
+  void _applySingleAxisDrag(String axis, Offset delta) {
+    if (delta == Offset.zero) return;
+    if (_animCtrl.isAnimating) _animCtrl.stop();
+    const double sens = 0.0075;
+    final double ux = axis == 'X' ? 1.0 : 0.0;
+    final double uy = axis == 'Y' ? 1.0 : 0.0;
+    final double uz = axis == 'Z' ? 1.0 : 0.0;
+
+    // Project world axis into camera space to find natural screen-perpendicular drag direction
+    final m = _rot.toMatrix3();
+    final vx = m[0] * ux + m[1] * uy + m[2] * uz;
+    final vy = m[3] * ux + m[4] * uy + m[5] * uz;
+    final vz = m[6] * ux + m[7] * uy + m[8] * uz;
+    final projLen = math.sqrt(vx * vx + vy * vy);
+    double signedPx;
+    if (projLen > 0.25) {
+      // Screen direction of +axis is (vx, -vy); perpendicular is (vy, vx)
+      // e.g. for +Z pointing up (0, 1): perp = (1, 0) -> horizontal dx spins cleanly around Z!
+      // e.g. for +X pointing right (1, 0): perp = (0, 1) -> vertical dy pitches cleanly around X!
+      signedPx = (delta.dx * vy + delta.dy * vx) / projLen;
+    } else {
+      // Viewing almost straight down the axis: horizontal drag spins smoothly around it
+      signedPx = delta.dx * (vz >= 0.0 ? 1.0 : -1.0);
+    }
+
+    final dRad = signedPx * sens;
+    setState(() {
+      _followCamera = false;
+      _rot = _rot * _Quat.fromAxisAngle(ux, uy, uz, dRad);
+      _lockedAxisDeltaDeg += dRad * (180.0 / math.pi);
+    });
+  }
+
+  String? _effectiveAxisLock() {
+    if (_activeGizmoAxis != null) return _activeGizmoAxis;
+    if (_pinnedAxisLock != null) return _pinnedAxisLock;
+    final pressed = HardwareKeyboard.instance.logicalKeysPressed;
+    if (pressed.contains(LogicalKeyboardKey.keyX)) return 'X';
+    if (pressed.contains(LogicalKeyboardKey.keyY)) return 'Y';
+    if (pressed.contains(LogicalKeyboardKey.keyZ)) return 'Z';
+    return null;
   }
 
   void _snapToAxis(_AxisSnap axis) {
@@ -589,6 +785,13 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
       });
       return KeyEventResult.handled;
     }
+    if (key == LogicalKeyboardKey.escape && _pinnedAxisLock != null) {
+      setState(() {
+        _pinnedAxisLock = null;
+        _lockedAxisDeltaDeg = 0.0;
+      });
+      return KeyEventResult.handled;
+    }
     return KeyEventResult.ignored;
   }
 
@@ -664,7 +867,12 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                       _applyRollFromPointer(prevPos, event.localPosition);
                     } else if (_isOrbiting || (event.buttons & kPrimaryMouseButton) != 0) {
                       if (!_isOrbiting) setState(() => _isOrbiting = true);
-                      _applyOrbitDelta(event.delta);
+                      final locked = _effectiveAxisLock();
+                      if (locked != null) {
+                        _applySingleAxisDrag(locked, event.delta);
+                      } else {
+                        _applyOrbitDelta(event.delta);
+                      }
                     }
                   },
                   onPointerUp: (event) {
@@ -676,6 +884,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                           _isPanning = false;
                           _isOrbiting = false;
                           _isRolling = false;
+                          _lockedAxisDeltaDeg = 0.0;
                         });
                       }
                     }
@@ -707,7 +916,77 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                     onSecondaryTapDown: (_) {},
                     child: LayoutBuilder(
                       builder: (context, constraints) {
-                        _viewportSize = Size(constraints.maxWidth, constraints.maxHeight);
+                        final nextSize = Size(constraints.maxWidth, constraints.maxHeight);
+                        final sizeChanged = (nextSize.width - _viewportSize.width).abs() > 1.0 ||
+                            (nextSize.height - _viewportSize.height).abs() > 1.0;
+                        _viewportSize = nextSize;
+                        if (_useD3D) {
+                          if (widget.cloud.count > 0 && (sizeChanged || !_d3dRenderInFlight)) {
+                            WidgetsBinding.instance.addPostFrameCallback((_) => _scheduleD3DRender());
+                          }
+                          return Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              // Layer 1: Floor XYZ grid behind the hardware point cloud
+                              if (_showGrid)
+                                RepaintBoundary(
+                                  child: CustomPaint(
+                                    size: Size.infinite,
+                                    painter: _PointCloudPainter(
+                                      cloud: widget.cloud,
+                                      rot: _rot,
+                                      zoom: _zoom,
+                                      isOrtho: _isOrtho,
+                                      targetX: _targetX,
+                                      targetY: _targetY,
+                                      targetZ: _targetZ,
+                                      pointSize: _pointSize,
+                                      colorMode: _colorMode,
+                                      showTrajectory: false,
+                                      showCameras: false,
+                                      showGrid: true,
+                                      showPivotCrosshair: false,
+                                      drawPoints: false,
+                                      isStreaming: widget.isRunning,
+                                      accentColor: cs.primary,
+                                      tertiaryColor: cs.tertiary,
+                                    ),
+                                  ),
+                                ),
+                              // Layer 2: Native Direct3D 11 Hardware Point Cloud Texture (iGPU preferred!)
+                              if (widget.cloud.count > 0)
+                                Texture(
+                                  textureId: _d3dHandle!.textureId,
+                                  filterQuality: FilterQuality.low,
+                                ),
+                              // Layer 3: Trajectory, 3D camera frustums, survey diamonds & pivot crosshair on top
+                              RepaintBoundary(
+                                child: CustomPaint(
+                                  size: Size.infinite,
+                                  painter: _PointCloudPainter(
+                                    cloud: widget.cloud,
+                                    rot: _rot,
+                                    zoom: _zoom,
+                                    isOrtho: _isOrtho,
+                                    targetX: _targetX,
+                                    targetY: _targetY,
+                                    targetZ: _targetZ,
+                                    pointSize: _pointSize,
+                                    colorMode: _colorMode,
+                                    showTrajectory: _showTrajectory,
+                                    showCameras: _showCameras,
+                                    showGrid: false,
+                                    showPivotCrosshair: isInteracting,
+                                    drawPoints: false,
+                                    isStreaming: widget.isRunning,
+                                    accentColor: cs.primary,
+                                    tertiaryColor: cs.tertiary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        }
                         return RepaintBoundary(
                           child: CustomPaint(
                             size: Size.infinite,
@@ -725,6 +1004,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                               showCameras: _showCameras,
                               showGrid: _showGrid,
                               showPivotCrosshair: isInteracting,
+                              drawPoints: true,
                               isStreaming: widget.isRunning,
                               accentColor: cs.primary,
                               tertiaryColor: cs.tertiary,
@@ -784,7 +1064,8 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                         Text(
                           '${widget.cloud.count} 显示点 / ${widget.cloud.totalOriginalPoints} 总点 · '
                           '${widget.cloud.georefAligned ? "ENU 米制" : "视觉局部"} · '
-                          '${_isOrtho ? "正交" : "透视"}',
+                          '${_isOrtho ? "正交" : "透视"} · '
+                          '${_useD3D ? _d3dHandle!.shortBadge : "Canvas 兼容"}',
                           style: GeoReliefTheme.monoMetric.copyWith(color: Colors.white, fontSize: 11),
                         ),
                       ],
@@ -792,6 +1073,50 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                   ),
                 ),
               ),
+
+              // Active single-axis lock indicator pill (top-center)
+              if (_activeGizmoAxis != null || _pinnedAxisLock != null)
+                Positioned(
+                  top: 12,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    child: Center(
+                      child: Builder(builder: (_) {
+                        final ax = _activeGizmoAxis ?? _pinnedAxisLock!;
+                        final col = ax == 'X'
+                            ? const Color(0xFFE84A5F)
+                            : (ax == 'Y' ? const Color(0xFF5FD35F) : const Color(0xFF4A9EFF));
+                        final degTxt = _lockedAxisDeltaDeg.abs() >= 0.05
+                            ? ' (${_lockedAxisDeltaDeg >= 0 ? "+" : ""}${_lockedAxisDeltaDeg.toStringAsFixed(1)}°)'
+                            : '';
+                        return Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(18),
+                            border: Border.all(color: col.withValues(alpha: 0.9), width: 1.4),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 8,
+                                height: 8,
+                                decoration: BoxDecoration(color: col, shape: BoxShape.circle),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                '单轴锁定 $ax 轴旋转$degTxt · 其余两轴不动',
+                                style: GeoReliefTheme.monoMetric.copyWith(color: Colors.white, fontSize: 11),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                    ),
+                  ),
+                ),
 
               // Top-right Blender Interactive XYZ 3-Axis Navigation Gizmo + compact quick buttons
               Positioned(
@@ -863,11 +1188,81 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                           ],
                         ),
                       ),
-                    _BlenderAxisGizmo(
-                      size: gizmoSize,
-                      rot: _rot,
-                      onAxisSnap: _snapToAxis,
-                      onOrbitDelta: (delta) => _applyOrbitDelta(delta, forceMode: _orbitMode),
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        _BlenderAxisGizmo(
+                          size: gizmoSize,
+                          rot: _rot,
+                          lockedAxis: _activeGizmoAxis ?? _pinnedAxisLock,
+                          onAxisSnap: _snapToAxis,
+                          onSingleAxisDragStart: (ax) => setState(() {
+                            _activeGizmoAxis = ax;
+                            _lockedAxisDeltaDeg = 0.0;
+                          }),
+                          onSingleAxisDragEnd: () => setState(() {
+                            _activeGizmoAxis = null;
+                            _lockedAxisDeltaDeg = 0.0;
+                          }),
+                          onSingleAxisDrag: (ax, delta) => _applySingleAxisDrag(ax, delta * 1.25),
+                          onOrbitDelta: (delta) => _applyOrbitDelta(delta, forceMode: _orbitMode),
+                        ),
+                        if (!widget.compact) ...[
+                          const SizedBox(height: 4),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.62),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                for (final item in const [
+                                  ('X', Color(0xFFE84A5F)),
+                                  ('Y', Color(0xFF5FD35F)),
+                                  ('Z', Color(0xFF4A9EFF)),
+                                ])
+                                  Tooltip(
+                                    message: _pinnedAxisLock == item.$1
+                                        ? '点击解除 ${item.$1} 轴锁定'
+                                        : '锁定仅绕 ${item.$1} 轴单轴旋转（拖动视口其余两轴不动）',
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(10),
+                                      onTap: () => setState(() {
+                                        _pinnedAxisLock = _pinnedAxisLock == item.$1 ? null : item.$1;
+                                        _lockedAxisDeltaDeg = 0.0;
+                                      }),
+                                      child: Container(
+                                        margin: const EdgeInsets.symmetric(horizontal: 2),
+                                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                        decoration: BoxDecoration(
+                                          color: _pinnedAxisLock == item.$1
+                                              ? item.$2.withValues(alpha: 0.90)
+                                              : Colors.transparent,
+                                          borderRadius: BorderRadius.circular(10),
+                                          border: Border.all(
+                                            color: item.$2.withValues(alpha: _pinnedAxisLock == item.$1 ? 1.0 : 0.45),
+                                          ),
+                                        ),
+                                        child: Text(
+                                          '锁${item.$1}',
+                                          style: TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 10,
+                                            fontWeight: _pinnedAxisLock == item.$1 ? FontWeight.w800 : FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ],
                 ),
@@ -1022,19 +1417,27 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
 }
 
 /// Interactive Blender-style XYZ 3-Axis Navigation Gizmo:
-/// - Displays live 3D-sorted +X/-X (Red), +Y/-Y (Green), +Z/-Z (Blue) axis handles.
-/// - Click any axis bubble to smoothly SLERP-snap to that orthogonal view (re-click flips opposite!).
-/// - Drag anywhere on the gizmo sphere to smoothly 3-axis orbit the model in real time!
+/// - Click any X/Y/Z axis bubble to smoothly SLERP-snap to that orthogonal view (re-click flips opposite!).
+/// - Drag directly on an X, Y, or Z axis bubble to lock rotation STRICTLY to that single axis!
+/// - Drag on the empty gizmo sphere to smoothly orbit with the current orbit mode.
 class _BlenderAxisGizmo extends StatefulWidget {
   final double size;
   final _Quat rot;
+  final String? lockedAxis;
   final ValueChanged<_AxisSnap> onAxisSnap;
+  final ValueChanged<String> onSingleAxisDragStart;
+  final VoidCallback onSingleAxisDragEnd;
+  final void Function(String axis, Offset delta) onSingleAxisDrag;
   final ValueChanged<Offset> onOrbitDelta;
 
   const _BlenderAxisGizmo({
     required this.size,
     required this.rot,
+    this.lockedAxis,
     required this.onAxisSnap,
+    required this.onSingleAxisDragStart,
+    required this.onSingleAxisDragEnd,
+    required this.onSingleAxisDrag,
     required this.onOrbitDelta,
   });
 
@@ -1046,8 +1449,15 @@ class _BlenderAxisGizmoState extends State<_BlenderAxisGizmo> {
   bool _hovered = false;
   bool _dragging = false;
   _AxisSnap? _hoveredAxis;
+  String? _dragAxisLock; // 'X' | 'Y' | 'Z' when drag started on a specific axis handle!
   Offset? _downPos;
   double _dragDist = 0.0;
+
+  static String _axisGroup(_AxisSnap ax) => switch (ax) {
+        _AxisSnap.posX || _AxisSnap.negX => 'X',
+        _AxisSnap.posY || _AxisSnap.negY => 'Y',
+        _AxisSnap.posZ || _AxisSnap.negZ => 'Z',
+      };
 
   List<({ _AxisSnap axis, Offset pos, double depth })> _projectedHandles() {
     final c = widget.size * 0.5;
@@ -1066,7 +1476,7 @@ class _BlenderAxisGizmoState extends State<_BlenderAxisGizmo> {
 
   _AxisSnap? _hitTestAxis(Offset localPos) {
     final handles = _projectedHandles();
-    final hitRadius = widget.size * 0.145;
+    final hitRadius = widget.size * 0.155;
     // Test front-most handle first!
     for (int i = handles.length - 1; i >= 0; i--) {
       if ((handles[i].pos - localPos).distance <= hitRadius) {
@@ -1079,8 +1489,8 @@ class _BlenderAxisGizmoState extends State<_BlenderAxisGizmo> {
   @override
   Widget build(BuildContext context) {
     final tooltipText = _hoveredAxis != null
-        ? '点击切换：${_hoveredAxis!.tooltip}（再次点击反转）· 拖动球体自由旋转'
-        : 'Blender XYZ 三轴导航球：点击 X/Y/Z 切视角，拖动直接旋转';
+        ? '单击：${_hoveredAxis!.tooltip}（再点反转）· 按住此轴拖动：仅绕 ${_axisGroup(_hoveredAxis!)} 轴单轴旋转'
+        : 'XYZ 导航球：按住红X/绿Y/蓝Z拖动单轴精调，拖动空白处旋转，点击切正交视角';
 
     return Tooltip(
       message: tooltipText,
@@ -1106,26 +1516,40 @@ class _BlenderAxisGizmoState extends State<_BlenderAxisGizmo> {
             if ((event.buttons & kPrimaryMouseButton) != 0) {
               _downPos = event.localPosition;
               _dragDist = 0.0;
+              final hit = _hitTestAxis(event.localPosition);
+              _dragAxisLock = hit != null ? _axisGroup(hit) : null;
               setState(() => _dragging = true);
             }
           },
           onPointerMove: (event) {
             if (!_dragging) return;
+            final prevDist = _dragDist;
             _dragDist += event.delta.distance;
             if (_dragDist > 3.5) {
-              widget.onOrbitDelta(event.delta * 1.35);
+              if (_dragAxisLock != null) {
+                if (prevDist <= 3.5) {
+                  widget.onSingleAxisDragStart(_dragAxisLock!);
+                }
+                widget.onSingleAxisDrag(_dragAxisLock!, event.delta);
+              } else {
+                widget.onOrbitDelta(event.delta * 1.25);
+              }
             }
           },
           onPointerUp: (event) {
             if (!_dragging) return;
             final wasClick = _dragDist <= 4.0 && _downPos != null;
+            final hadAxisDrag = _dragDist > 3.5 && _dragAxisLock != null;
             final upPos = event.localPosition;
             setState(() {
               _dragging = false;
               _downPos = null;
               _dragDist = 0.0;
+              _dragAxisLock = null;
             });
-            if (wasClick) {
+            if (hadAxisDrag) {
+              widget.onSingleAxisDragEnd();
+            } else if (wasClick) {
               final hit = _hitTestAxis(upPos);
               if (hit != null) {
                 widget.onAxisSnap(hit);
@@ -1133,11 +1557,16 @@ class _BlenderAxisGizmoState extends State<_BlenderAxisGizmo> {
             }
           },
           onPointerCancel: (_) {
+            final hadAxisDrag = _dragDist > 3.5 && _dragAxisLock != null;
             setState(() {
               _dragging = false;
               _downPos = null;
               _dragDist = 0.0;
+              _dragAxisLock = null;
             });
+            if (hadAxisDrag) {
+              widget.onSingleAxisDragEnd();
+            }
           },
           child: SizedBox(
             width: widget.size,
@@ -1148,6 +1577,7 @@ class _BlenderAxisGizmoState extends State<_BlenderAxisGizmo> {
                 handles: _projectedHandles(),
                 hovered: _hovered || _dragging,
                 hoveredAxis: _hoveredAxis,
+                lockedAxis: _dragAxisLock ?? widget.lockedAxis,
               ),
             ),
           ),
@@ -1162,13 +1592,21 @@ class _BlenderAxisGizmoPainter extends CustomPainter {
   final List<({ _AxisSnap axis, Offset pos, double depth })> handles;
   final bool hovered;
   final _AxisSnap? hoveredAxis;
+  final String? lockedAxis;
 
   _BlenderAxisGizmoPainter({
     required this.rot,
     required this.handles,
     required this.hovered,
     required this.hoveredAxis,
+    this.lockedAxis,
   });
+
+  static String _group(_AxisSnap ax) => switch (ax) {
+        _AxisSnap.posX || _AxisSnap.negX => 'X',
+        _AxisSnap.posY || _AxisSnap.negY => 'Y',
+        _AxisSnap.posZ || _AxisSnap.negZ => 'Z',
+      };
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1198,8 +1636,11 @@ class _BlenderAxisGizmoPainter extends CustomPainter {
     // Paint all 6 axes back-to-front by Z depth
     for (final h in handles) {
       final ax = h.axis;
-      final isHover = hoveredAxis == ax;
-      final depthFade = (0.55 + 0.45 * ((h.depth + 1.0) * 0.5)).clamp(0.45, 1.0);
+      final isLocked = lockedAxis != null && _group(ax) == lockedAxis;
+      final isDimmed = lockedAxis != null && !isLocked;
+      final isHover = hoveredAxis == ax || isLocked;
+      final baseFade = (0.55 + 0.45 * ((h.depth + 1.0) * 0.5)).clamp(0.45, 1.0);
+      final depthFade = isDimmed ? baseFade * 0.30 : baseFade;
       final bubbleR = ax.isPositive ? posBubbleR : negBubbleR;
 
       // Positive axes draw solid colored rod from center to handle edge
@@ -1213,7 +1654,7 @@ class _BlenderAxisGizmoPainter extends CustomPainter {
             rodEnd,
             Paint()
               ..color = ax.color.withValues(alpha: isHover ? 1.0 : depthFade * 0.92)
-              ..strokeWidth = isHover ? 2.8 : 2.2
+              ..strokeWidth = isLocked ? 3.2 : (isHover ? 2.8 : 2.2)
               ..strokeCap = StrokeCap.round,
           );
         }
@@ -1230,7 +1671,7 @@ class _BlenderAxisGizmoPainter extends CustomPainter {
         canvas.drawCircle(
           h.pos,
           bubbleR,
-          Paint()..color = Color.lerp(Colors.black, ax.color, isHover ? 0.55 : 0.25)!.withValues(alpha: 0.85),
+          Paint()..color = Color.lerp(Colors.black, ax.color, isHover ? 0.55 : 0.25)!.withValues(alpha: isDimmed ? 0.45 : 0.85),
         );
         canvas.drawCircle(
           h.pos,
@@ -1247,9 +1688,9 @@ class _BlenderAxisGizmoPainter extends CustomPainter {
           h.pos,
           bubbleR + 2.2,
           Paint()
-            ..color = Colors.white.withValues(alpha: 0.9)
+            ..color = Colors.white.withValues(alpha: isLocked ? 0.98 : 0.9)
             ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.6,
+            ..strokeWidth = isLocked ? 2.0 : 1.6,
         );
       }
 
@@ -1261,7 +1702,7 @@ class _BlenderAxisGizmoPainter extends CustomPainter {
           text: TextSpan(
             text: text,
             style: TextStyle(
-              color: Colors.white.withValues(alpha: isHover ? 1.0 : (ax.isPositive ? 0.96 : 0.86)),
+              color: Colors.white.withValues(alpha: isDimmed ? 0.35 : (isHover ? 1.0 : (ax.isPositive ? 0.96 : 0.86))),
               fontSize: ax.isPositive ? (size.width * 0.115) : (size.width * 0.088),
               fontWeight: FontWeight.w800,
               height: 1.0,
@@ -1276,7 +1717,7 @@ class _BlenderAxisGizmoPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _BlenderAxisGizmoPainter old) =>
-      old.rot != rot || old.hovered != hovered || old.hoveredAxis != hoveredAxis;
+      old.rot != rot || old.hovered != hovered || old.hoveredAxis != hoveredAxis || old.lockedAxis != lockedAxis;
 }
 
 class _PointCloudPainter extends CustomPainter {
@@ -1293,6 +1734,7 @@ class _PointCloudPainter extends CustomPainter {
   final bool showCameras;
   final bool showGrid;
   final bool showPivotCrosshair;
+  final bool drawPoints;
   final bool isStreaming;
   final Color accentColor;
   final Color tertiaryColor;
@@ -1311,6 +1753,7 @@ class _PointCloudPainter extends CustomPainter {
     required this.showCameras,
     required this.showGrid,
     required this.showPivotCrosshair,
+    this.drawPoints = true,
     required this.isStreaming,
     required this.accentColor,
     required this.tertiaryColor,
@@ -1434,7 +1877,7 @@ class _PointCloudPainter extends CustomPainter {
     // O(N) back-to-front depth-bucketed rendering (Painter's algorithm):
     // While streaming: lean 8-bin + 4-bit RGB (<=50k live points, ~20x fewer heap allocations -> low RAM, 60 FPS).
     // When paused/finished: full 24-bin + 5-bit RGB (up to 120k crisp points).
-    if (n > 0) {
+    if (drawPoints && n > 0) {
       final elevSpan = math.max(maxElev - minElev, 1e-4);
       final int maxDrawPts = isStreaming ? 50000 : 120000;
       final drawStep = math.max(1, n ~/ maxDrawPts);
@@ -1745,5 +2188,6 @@ class _PointCloudPainter extends CustomPainter {
       old.showCameras != showCameras ||
       old.showGrid != showGrid ||
       old.showPivotCrosshair != showPivotCrosshair ||
+      old.drawPoints != drawPoints ||
       old.isStreaming != isStreaming;
 }

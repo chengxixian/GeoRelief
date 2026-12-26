@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../models/slam_models.dart';
+import '../services/d3d11_point_cloud_bridge.dart';
 import '../services/engine_manager.dart';
 import '../services/slam_api_client.dart';
 import '../services/windows_native_bridge.dart';
@@ -17,6 +18,12 @@ class AppController extends ChangeNotifier {
 
   GeoThemeMode themeMode = GeoThemeMode.system;
   GeoPalette palette = GeoPalette.forestTeal;
+
+  /// Point cloud 3D renderer backend: 'igpu' (D3D11 prefer iGPU -> auto dGPU fallback),
+  /// 'dgpu' (D3D11 discrete GPU), or 'cpu' (Dart Canvas fallback).
+  String renderBackendMode = 'igpu';
+  GpuAdapterReport gpuAdapters = const GpuAdapterReport();
+  String windowsGpuPreference = 'auto'; // 'igpu' | 'auto' | 'dgpu' (Plan 1 retained!)
 
   SystemInfo? systemInfo;
   List<ModelInfo> models = const [];
@@ -56,7 +63,23 @@ class AppController extends ChangeNotifier {
 
   Future<void> init() async {
     await _loadPrefs();
+    unawaited(_initGpuAdapters());
     await engine.initialize();
+  }
+
+  Future<void> _initGpuAdapters() async {
+    final report = await D3D11PointCloudBridge.listAdapters();
+    gpuAdapters = report;
+    windowsGpuPreference = report.windowsGpuPreference;
+    // Plan 1 retained automatically ONLY on hybrid machines that actually have an iGPU!
+    // Desktops without an iGPU stay cleanly untouched ('auto') unless user explicitly changes it.
+    final sp = await WindowsNativeBridge.loadSettings();
+    final hasExplicitPref = sp.containsKey('win_gpu_pref');
+    if (report.hasIgpu && !hasExplicitPref && windowsGpuPreference == 'auto') {
+      windowsGpuPreference = await D3D11PointCloudBridge.setWindowsGpuPreference('igpu');
+      await WindowsNativeBridge.saveSettings({'win_gpu_pref': windowsGpuPreference});
+    }
+    notifyListeners();
   }
 
   void _onEngineChanged() {
@@ -91,6 +114,10 @@ class AppController extends ChangeNotifier {
       if (venv != null && venv.trim().isNotEmpty) {
         engine.customVenvDir = venv.trim();
       }
+      final rb = sp['render_backend']?.toString();
+      if (rb == 'igpu' || rb == 'dgpu' || rb == 'cpu') {
+        renderBackendMode = rb!;
+      }
       notifyListeners();
     } catch (_) {}
   }
@@ -111,6 +138,21 @@ class AppController extends ChangeNotifier {
     jobConfig.hfMirror = mirror;
     notifyListeners();
     await WindowsNativeBridge.saveSettings({'hf_mirror': mirror});
+  }
+
+  Future<void> setRenderBackendMode(String mode) async {
+    if (mode != 'igpu' && mode != 'dgpu' && mode != 'cpu') return;
+    renderBackendMode = mode;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'render_backend': mode});
+  }
+
+  Future<void> setWindowsGpuPreference(String mode) async {
+    if (mode != 'igpu' && mode != 'auto' && mode != 'dgpu') return;
+    windowsGpuPreference = await D3D11PointCloudBridge.setWindowsGpuPreference(mode);
+    await WindowsNativeBridge.saveSettings({'win_gpu_pref': windowsGpuPreference});
+    bannerMessage = '已更新 Windows 窗口合成 GPU 偏好（${mode == "igpu" ? "核显节能" : (mode == "dgpu" ? "独显高性能" : "系统默认")}），下次重启桌面端后生效';
+    notifyListeners();
   }
 
   bool get engineReady => engine.status == EngineLifecycle.ready;

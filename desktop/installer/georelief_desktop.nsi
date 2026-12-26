@@ -157,6 +157,7 @@ Section "Uninstall"
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "Software\Classes\.kvmap"
   DeleteRegKey HKCU "Software\Classes\GeoRelief.KVMap"
+  DeleteRegValue HKCU "Software\Microsoft\DirectX\UserGpuPreferences" "$INSTDIR\${APP_EXE}"
 
   ; Safely remove only GeoRelief-owned files/folders (preserves any unrelated user files in the folder)
   Delete "$INSTDIR\${APP_EXE}"

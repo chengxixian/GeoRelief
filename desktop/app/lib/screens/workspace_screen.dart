@@ -569,11 +569,19 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                           const SizedBox(width: 12),
                           Expanded(
                             flex: 6,
-                            child: PointCloudViewport(cloud: c.pointCloud, isRunning: c.isRunning),
+                            child: PointCloudViewport(
+                              cloud: c.pointCloud,
+                              isRunning: c.isRunning,
+                              renderBackendMode: c.renderBackendMode,
+                            ),
                           ),
                         ],
                       )
-                    : PointCloudViewport(cloud: c.pointCloud, isRunning: c.isRunning),
+                    : PointCloudViewport(
+                        cloud: c.pointCloud,
+                        isRunning: c.isRunning,
+                        renderBackendMode: c.renderBackendMode,
+                      ),
               ),
             ],
           ),

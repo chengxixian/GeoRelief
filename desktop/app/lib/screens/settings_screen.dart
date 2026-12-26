@@ -201,6 +201,103 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 16),
 
+        // 3D Point Cloud Hardware Renderer (Plan 2: D3D11 iGPU) + Windows GPU Preference (Plan 1 retained)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(22),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.view_in_ar_rounded, color: cs.primary, size: 22),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '三维点云渲染后端与核显分流',
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    Chip(
+                      label: Text(
+                        c.gpuAdapters.hasIgpu ? '已检测到核显' : '单显卡环境',
+                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                      ),
+                      backgroundColor: c.gpuAdapters.hasIgpu ? cs.primaryContainer : cs.secondaryContainer,
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '原生 Direct3D 11 硬件点云引擎优先在核显（如 AMD Radeon 780M / Intel 核显）上完成 3D 投影与硬件 Z-Buffer 渲染，将 NVIDIA 独显 100% 留给 KV-SLAM AI 推理；无核显台式机自动回退至可用独显，老旧显卡可切回软件兼容模式。',
+                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12, height: 1.45),
+                ),
+                const SizedBox(height: 14),
+                Text('点云 3D 渲染器（立即生效）', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
+                const SizedBox(height: 8),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(
+                      value: 'igpu',
+                      icon: Icon(Icons.bolt_rounded, size: 16),
+                      label: Text('D3D11 优先核显'),
+                    ),
+                    ButtonSegment(
+                      value: 'dgpu',
+                      icon: Icon(Icons.memory_rounded, size: 16),
+                      label: Text('D3D11 独显'),
+                    ),
+                    ButtonSegment(
+                      value: 'cpu',
+                      icon: Icon(Icons.layers_rounded, size: 16),
+                      label: Text('Canvas 兼容'),
+                    ),
+                  ],
+                  selected: {c.renderBackendMode},
+                  onSelectionChanged: (s) => c.setRenderBackendMode(s.first),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Windows 窗口 UI 合成 GPU 偏好（方案 1 保留 · 下次重启软件生效）',
+                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12),
+                ),
+                const SizedBox(height: 8),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(
+                      value: 'igpu',
+                      icon: Icon(Icons.eco_rounded, size: 16),
+                      label: Text('核显节能'),
+                    ),
+                    ButtonSegment(
+                      value: 'auto',
+                      icon: Icon(Icons.auto_mode_rounded, size: 16),
+                      label: Text('系统默认'),
+                    ),
+                    ButtonSegment(
+                      value: 'dgpu',
+                      icon: Icon(Icons.speed_rounded, size: 16),
+                      label: Text('独显高性能'),
+                    ),
+                  ],
+                  selected: {c.windowsGpuPreference},
+                  onSelectionChanged: (s) => c.setWindowsGpuPreference(s.first),
+                ),
+                if (c.gpuAdapters.adapters.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  for (final adp in c.gpuAdapters.adapters)
+                    _diagRow(
+                      adp.isIgpu ? '检测到核显 (iGPU)' : '检测到独显 (dGPU)',
+                      '${adp.name}（独立显存 ${adp.dedicatedMb} MB / 共享 ${adp.sharedMb} MB）',
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+
         // PyTorch & KV-SLAM Runtime Install / Switch Card
         Card(
           child: Padding(
