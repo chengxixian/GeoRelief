@@ -17,14 +17,26 @@ _CACHED_BACKBONE_OBJ: Optional["GeometryBackbone"] = None
 
 def clear_backbone_cache() -> None:
     global _CACHED_BACKBONE_KEY, _CACHED_BACKBONE_OBJ
+    old_bb: Optional["GeometryBackbone"] = None
     with _BACKBONE_LOCK:
+        old_bb = _CACHED_BACKBONE_OBJ
         _CACHED_BACKBONE_KEY = None
         _CACHED_BACKBONE_OBJ = None
+    if old_bb is not None:
+        try:
+            old_bb.unload()
+        except Exception:
+            pass
+        del old_bb
+    gc.collect()
     gc.collect()
     try:
         import torch
         if torch.cuda.is_available():
+            torch.cuda.synchronize()
             torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
     except Exception:
         pass
 
@@ -317,16 +329,28 @@ def create_backbone(
         dtype = torch.float32
 
     cache_key = (model_id, str(device), str(dtype))
+    old_bb: Optional["GeometryBackbone"] = None
     with _BACKBONE_LOCK:
         if _CACHED_BACKBONE_KEY == cache_key and _CACHED_BACKBONE_OBJ is not None:
             return _CACHED_BACKBONE_OBJ
-        # Switching model or device: release old GPU weights cleanly before loading new ones
+        # Switching model or device: explicitly unload & destroy old GPU weights + CUDA Graphs first!
         if _CACHED_BACKBONE_OBJ is not None:
+            old_bb = _CACHED_BACKBONE_OBJ
             _CACHED_BACKBONE_KEY = None
             _CACHED_BACKBONE_OBJ = None
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+    if old_bb is not None:
+        try:
+            old_bb.unload()
+        except Exception:
+            pass
+        del old_bb
+        gc.collect()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
 
     if not is_model_downloaded(model_id):
         download_model(

@@ -169,8 +169,6 @@ class DA3KVBackbone(GeometryBackbone):
         self._cg_kv_slots: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
         self._cg_pool: "OrderedDict[Tuple[int, int, int, int], Dict[str, Any]]" = OrderedDict()
         self._cg_hits: Dict[Tuple[int, int, int, int], int] = {}
-        self._build_cg_pool: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
-        self._build_cg_hits: Dict[Tuple[int, int, int], int] = {}
         self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if self._device.type == "cuda" else None
         self._cg_disabled: bool = False
         self._install_fast_rope()
@@ -461,68 +459,8 @@ class DA3KVBackbone(GeometryBackbone):
         if self._device.type == "cuda" and self._dtype in (torch.bfloat16, torch.float16):
             x_norm = x_norm.to(dtype=self._dtype)
 
-        vit = self.vit
-        alt_start = vit.alt_start
-        # Shared-pool CUDA Graph for steady-state multi-view build_cache (N >= 5, <=308^2)
-        if (
-            self._device.type == "cuda"
-            and not self._cg_disabled
-            and N >= 5
-            and H * W <= 140_000
-            and alt_start > 0
-            and alt_start <= min(self.out_layers)
-        ):
-            x_pre_alt = self._resolve_pre_alt_tokens(x_norm, frame_keys)
-            b_key = (H, W, N)
-            bhits = self._build_cg_hits.get(b_key, 0) + 1
-            self._build_cg_hits[b_key] = bhits
-            b_entry = self._build_cg_pool.get(b_key)
-            if b_entry is None and bhits >= 2:
-                try:
-                    while len(self._build_cg_pool) >= 4:
-                        self._build_cg_pool.popitem(last=False)
-                    s_pre = x_pre_alt.clone()
-                    cap_s = torch.cuda.Stream()
-                    cap_s.wait_stream(torch.cuda.current_stream())
-                    with torch.cuda.stream(cap_s):
-                        _ = self._run_build_from_pre_alt(s_pre, H, W)
-                    torch.cuda.current_stream().wait_stream(cap_s)
-                    torch.cuda.synchronize()
-                    g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, pool=self._cg_mem_pool, stream=cap_s):
-                        s_out = self._run_build_from_pre_alt(s_pre, H, W)
-                    b_entry = {"graph": g, "s_pre": s_pre, "s_out": s_out}
-                    self._build_cg_pool[b_key] = b_entry
-                except Exception:
-                    b_entry = None
-
-            if b_entry is not None:
-                self._build_cg_pool.move_to_end(b_key)
-                b_entry["s_pre"].copy_(x_pre_alt, non_blocking=True)
-                b_entry["graph"].replay()
-                p_o, pm_o, c_o, d_o, k_o, kv_o = b_entry["s_out"]
-                kv_cloned = {lid: (kt.clone(), vt.clone()) for lid, (kt, vt) in kv_o.items()}
-                cache = KVCache(layers=kv_cloned, num_ref_views=N, image_size=(H, W), extra={})
-                return BackboneCacheResult(
-                    poses_c2w=p_o.clone(),
-                    pointmaps=pm_o.clone(),
-                    confidences=c_o.clone(),
-                    descriptors=d_o.clone(),
-                    intrinsics=k_o.clone(),
-                    kv_cache=cache,
-                )
-
-            poses_c2w, pointmaps, conf, descriptors, intrinsics, kv_map = self._run_build_from_pre_alt(x_pre_alt, H, W)
-            cache = KVCache(layers=kv_map, num_ref_views=N, image_size=(H, W), extra={})
-            return BackboneCacheResult(
-                poses_c2w=poses_c2w,
-                pointmaps=pointmaps,
-                confidences=conf,
-                descriptors=descriptors,
-                intrinsics=intrinsics,
-                kv_cache=cache,
-            )
-
+        # Keep build_cache eager (with 64-slot GPU pre_alt token cache) so multi-view activations are
+        # released immediately instead of pinning ~2.5 GB in a private CUDA Graph pool on 8 GB GPUs.
         with torch.autocast(device_type=self._device.type, dtype=self._dtype, enabled=(self._device.type == "cuda")):
             feats, descriptors, kv_map, _ = self._run_vit_kv(
                 x_norm, kv_in=None, capture_kv=True, frame_keys=frame_keys
@@ -676,3 +614,44 @@ class DA3KVBackbone(GeometryBackbone):
     def infer_pair(self, img_a: torch.Tensor, img_b: torch.Tensor) -> BackboneCacheResult:
         pair = torch.cat([img_a, img_b], dim=0)
         return self.build_cache(pair)
+
+    def unload(self) -> None:
+        import gc
+
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize(self._device)
+            except Exception:
+                pass
+        for entry in list(self._cg_pool.values()):
+            g = entry.get("graph") if isinstance(entry, dict) else None
+            if g is not None and hasattr(g, "reset"):
+                try:
+                    g.reset()
+                except Exception:
+                    pass
+        self._cg_pool.clear()
+        self._cg_kv_slots.clear()
+        self._cg_hits.clear()
+        self._cg_mem_pool = None
+        self._pre_alt_cache.clear()
+        self._pos_cache.clear()
+        self._rope_cos_sin_cache.clear()
+        # Break monkey-patch closures on vit/rope so Python GC reclaims everything immediately
+        vit = getattr(self, "vit", None)
+        if vit is not None:
+            for attr in ("_prepare_rope",):
+                if attr in getattr(vit, "__dict__", {}):
+                    delattr(vit, attr)
+            rope_mod = getattr(vit, "rope", None)
+            if rope_mod is not None and "forward" in getattr(rope_mod, "__dict__", {}):
+                delattr(rope_mod, "forward")
+        for attr in ("net", "dino_wrapper", "vit", "_norm_mean", "_norm_std"):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+        gc.collect()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()

@@ -183,3 +183,19 @@ class Pi3XKVBackbone(GeometryBackbone):
     @torch.no_grad()
     def infer_pair(self, img_a: torch.Tensor, img_b: torch.Tensor) -> BackboneCacheResult:
         return self.build_cache(torch.cat([img_a, img_b], dim=0))
+
+    def unload(self) -> None:
+        import gc
+
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize(self._device)
+            except Exception:
+                pass
+        self.model = None  # type: ignore[assignment]
+        gc.collect()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()

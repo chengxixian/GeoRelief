@@ -772,3 +772,39 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
     @torch.no_grad()
     def infer_pair(self, img_a: torch.Tensor, img_b: torch.Tensor) -> BackboneCacheResult:
         return self.build_cache(torch.cat([img_a, img_b], dim=0))
+
+    def unload(self) -> None:
+        import gc
+
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize(self._device)
+            except Exception:
+                pass
+        for entry in list(self._cg_pool.values()):
+            g = entry.get("graph") if isinstance(entry, dict) else None
+            if g is not None and hasattr(g, "reset"):
+                try:
+                    g.reset()
+                except Exception:
+                    pass
+        self._cg_pool.clear()
+        self._cg_kv_slots.clear()
+        self._cg_hits.clear()
+        self._cg_mem_pool = None
+        self._patch_cache.clear()
+        self._frame_rope_cache.clear()
+        self._dense_pos_cache.clear()
+        self._fp8_layers.clear()
+        model = getattr(self, "model", None)
+        if model is not None:
+            dh = getattr(model, "dense_head", None)
+            if dh is not None and "_apply_pos_embed" in getattr(dh, "__dict__", {}):
+                delattr(dh, "_apply_pos_embed")
+        self.model = None  # type: ignore[assignment]
+        gc.collect()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()

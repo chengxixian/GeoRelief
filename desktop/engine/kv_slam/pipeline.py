@@ -1236,6 +1236,7 @@ class KVSlamPipeline:
             message=f"正在加载几何基础模型 {self.cfg.backbone}（{self.device_label}）...",
         ))
 
+        borrowed_backbone = self.backbone is not None
         if self.backbone is None:
             self.backbone = create_backbone(
                 model_id=self.cfg.backbone,
@@ -1949,6 +1950,27 @@ class KVSlamPipeline:
             if hasattr(frame_iter, "close"):
                 frame_iter.close()
             fusion_worker.close()
+            # Release per-run GPU caches (KV tensors, active stacks, per-KF match caches, SALAD) immediately
+            # so switching models or finishing a job never leaks GPU VRAM!
+            kv_cache = None
+            active_ref_poses_gpu64 = None
+            active_ref_pts_stack = None
+            active_ref_conf_stack = None
+            T_wl_gpu64 = None
+            all_match_pts.clear()
+            all_match_confs.clear()
+            for kf_rec in keyframes.values():
+                kf_rec.match_pts_dev = None
+                kf_rec.match_conf_dev = None
+                kf_rec.pending_match_cpu = None
+            if getattr(loop_detector, "_salad_model", None) is not None:
+                loop_detector._salad_model = None
+            if not borrowed_backbone:
+                # Registry singleton remains the sole owner of the cached backbone;
+                # never keep a dangling strong ref on KVSlamPipeline across jobs!
+                self.backbone = None
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
         t_slam_end = time.perf_counter()
 
         # --- Final Global Optimisation at sequence end ONLY when loops exist (or O(1) window refine) ---
@@ -2117,6 +2139,8 @@ class KVSlamPipeline:
             else:
                 pts_clean = np.zeros((0, 3), dtype=np.float32)
                 rgb_clean = np.zeros((0, 3), dtype=np.uint8)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         else:
             for kid in all_kf_ids:
                 kf = keyframes[kid]

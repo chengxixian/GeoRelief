@@ -34,6 +34,7 @@ from pydantic import BaseModel
 from kv_slam import __version__
 from kv_slam.backbones.registry import (
     MODEL_CATALOG,
+    clear_backbone_cache,
     delete_model,
     download_model,
     get_hf_cache_dir,
@@ -103,6 +104,8 @@ class JobState:
 
 
 _JOBS: Dict[str, JobState] = {}
+_JOB_ORDER: List[str] = []
+_JOB_EXEC_LOCK = threading.Lock()
 _DOWNLOAD_STATE: Dict[str, dict] = {}
 _EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
 
@@ -216,6 +219,16 @@ def api_delete_model(model_id: str) -> dict:
     return {"deleted": ok, "model_id": model_id}
 
 
+@app.post("/api/models/unload")
+def api_unload_models() -> dict:
+    """Explicitly unload the cached GPU backbone and release VRAM."""
+    with _JOB_EXEC_LOCK:
+        for old_job in _JOBS.values():
+            old_job.pipeline.backbone = None
+        clear_backbone_cache()
+    return {"status": "unloaded"}
+
+
 @app.post("/api/inspect")
 def api_inspect_input(req: InspectRequest) -> dict:
     from kv_slam.georef import inspect_and_load_input
@@ -298,35 +311,52 @@ def api_start_job(req: StartJobRequest) -> dict:
     )
     job_id = uuid.uuid4().hex[:12]
     job = JobState(job_id=job_id, cfg=cfg, source_path=req.source_path)
+
+    # Request cancellation of any still-running prior job so two models NEVER share 8 GB VRAM at once,
+    # and release heavy RAM from older completed jobs (keeping the latest 2 finished results for export).
+    for old_id, old_job in list(_JOBS.items()):
+        if old_job.status in ("queued", "running"):
+            old_job.pipeline.request_cancel()
     _JOBS[job_id] = job
+    _JOB_ORDER.append(job_id)
+    finished_ids = [jid for jid in _JOB_ORDER if jid != job_id and jid in _JOBS and _JOBS[jid].status in ("done", "cancelled", "error")]
+    for stale_id in finished_ids[:-2]:
+        stale_job = _JOBS.get(stale_id)
+        if stale_job is not None:
+            stale_job.pipeline.backbone = None
+            stale_job.result = None
 
     def _run_worker():
         from kv_slam.georef import inspect_and_load_input
 
-        job.status = "running"
-        try:
-            info = inspect_and_load_input(req.source_path, slam_capture_name=req.slam_capture_name)
+        with _JOB_EXEC_LOCK:
+            job.status = "running"
+            try:
+                info = inspect_and_load_input(req.source_path, slam_capture_name=req.slam_capture_name)
 
-            def _on_prog(p: "PipelineProgress"):
-                # Shallow dataclass -> dict (avoids dataclasses.asdict recursive deepcopy on 24k-element point lists!)
-                payload = {"type": "progress", "job_id": job_id}
-                for f in fields(p):
-                    payload[f.name] = getattr(p, f.name)
-                _broadcast(job, payload)
+                def _on_prog(p: "PipelineProgress"):
+                    # Shallow dataclass -> dict (avoids dataclasses.asdict recursive deepcopy on 24k-element point lists!)
+                    payload = {"type": "progress", "job_id": job_id}
+                    for f in fields(p):
+                        payload[f.name] = getattr(p, f.name)
+                    _broadcast(job, payload)
 
-            res = job.pipeline.run(info, progress_cb=_on_prog)
-            job.result = res
-            job.status = "cancelled" if job.pipeline._cancel_requested else "done"
-            _broadcast(job, {
-                "type": "completed",
-                "job_id": job_id,
-                "status": job.status,
-                "summary": _summarize_result(res),
-            })
-        except Exception as exc:
-            job.error = str(exc)
-            job.status = "error"
-            _broadcast(job, {"type": "error", "job_id": job_id, "message": str(exc)})
+                res = job.pipeline.run(info, progress_cb=_on_prog)
+                job.result = res
+                job.status = "cancelled" if job.pipeline._cancel_requested else "done"
+                _broadcast(job, {
+                    "type": "completed",
+                    "job_id": job_id,
+                    "status": job.status,
+                    "summary": _summarize_result(res),
+                })
+            except Exception as exc:
+                job.error = str(exc)
+                job.status = "error"
+                _broadcast(job, {"type": "error", "job_id": job_id, "message": str(exc)})
+            finally:
+                # Never keep a strong reference to the cached backbone on JobState!
+                job.pipeline.backbone = None
 
     threading.Thread(target=_run_worker, daemon=True).start()
     return {"job_id": job_id, "status": "started"}
