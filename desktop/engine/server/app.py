@@ -27,9 +27,10 @@ if _VENDOR_DIR.is_dir() and str(_VENDOR_DIR) not in sys.path:
     sys.path.insert(0, str(_VENDOR_DIR))
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from fastapi.responses import StreamingResponse
 
 from kv_slam import __version__
 from kv_slam.backbones.registry import (
@@ -63,19 +64,33 @@ class StartJobRequest(BaseModel):
     source_path: str
     slam_capture_name: Optional[str] = None
     backbone: str = "da3-base"
-    device: str = "auto"  # auto | cuda | cpu
+    device: str = "auto"  # auto | cuda | rocm | cpu
     pixel_budget: int = 308
     target_fps: float = 10.0
     max_frames: int = 0
+    refine_poses: bool = True
+    cache_frames: int = Field(default=0, ge=0, le=24)
     video_rotation_deg: int = 0  # 0 (auto) | 90 | 180 | 270 CW
     enable_map_reuse: bool = True
     enable_loop_closure: bool = True
     vpr_backend: str = "dinov2-gem"
     enable_georef: bool = True
     enable_tsdf_mesh: bool = True
+    enable_auto_bake: bool = True
+    bake_method: str = "tsdf"  # tsdf | neural_sdf
+    bake_texture_size: int = 2048
+    bake_target_triangles: int = 260_000
     dem_cell_size_m: float = 0.25
     hf_endpoint: Optional[str] = None
     allow_noncommercial_models: bool = False
+    enable_loop_vggt: bool = False
+    loop_vggt_k: int = 0
+
+
+class BakeJobRequest(BaseModel):
+    method: str = "tsdf"  # tsdf | neural_sdf
+    texture_size: int = 2048
+    target_triangles: int = 260_000
 
 
 class DownloadModelRequest(BaseModel):
@@ -91,7 +106,8 @@ class ExportRequest(BaseModel):
 
 class RewindRequest(BaseModel):
     target_kf_id: int
-    skip_frames: int = 0
+    skip_frames: int = Field(default=0, ge=0)
+    dense_seconds: int = Field(default=0, ge=0, le=20)
 
 
 class JobState:
@@ -106,6 +122,10 @@ class JobState:
         self.latest_progress: Optional[dict] = None
         self.result: Optional["PipelineResult"] = None
         self.error: Optional[str] = None
+        self.bake_status: str = "idle"      # idle | baking | done | error
+        self.bake_progress: float = 0.0
+        self.bake_message: str = ""
+        self.bake_error: Optional[str] = None
         self.subscribers: List[asyncio.Queue] = []
 
 
@@ -130,7 +150,9 @@ def _detect_gpu_info() -> dict:
         "cpu_cores": os.cpu_count() or 1,
         "torch_installed": False,
         "cuda_available": False,
-        "gpu_name": "CPU (未检测到 CUDA)",
+        "gpu_name": "CPU",
+        "rocm_available": False,
+        "gpu_backend": "cpu",
         "vram_total_gb": 0.0,
         "da3_installed": False,
         "open3d_installed": False,
@@ -141,21 +163,10 @@ def _detect_gpu_info() -> dict:
 
         info["torch_installed"] = True
         info["torch_version"] = torch.__version__
-        info["cuda_available"] = bool(torch.cuda.is_available())
-        if torch.cuda.is_available():
-            props = torch.cuda.get_device_properties(0)
-            info["gpu_name"] = props.name
-            info["vram_total_gb"] = round(props.total_memory / (1024 ** 3), 2)
-            # Verify PyTorch CUDA kernels actually execute on this GPU (e.g., catches RTX 50xx sm_120 on cu126,
-            # while properly allowing RTX 40xx sm_89 running on sm_86/sm_90 kernels!)
-            try:
-                _ = (torch.zeros(1, device="cuda") + 1.0).item()
-            except Exception:
-                cap = f"sm_{props.major}{props.minor}"
-                info["cuda_available"] = False
-                info["gpu_name"] = f"{props.name} (当前 PyTorch 不支持 {cap}，请在设置中重装 CUDA 12.8 版)"
-    except Exception:
-        pass
+        from kv_slam.compute import probe
+        info.update(probe())
+    except Exception as exc:
+        info["gpu_error"] = str(exc)[:300]
     try:
         import depth_anything_3  # noqa: F401
         info["da3_installed"] = True
@@ -257,6 +268,7 @@ def api_inspect_input(req: InspectRequest) -> dict:
         "origin_lon": info.origin_lon,
         "video_width": info.video_width,
         "video_height": info.video_height,
+        "video_pixel_aspect": info.video_pixel_aspect or 1.0,
         "video_fps": info.video_fps,
         "video_frame_count": info.video_frame_count,
         "video_rotation_override_deg": info.video_rotation_override_deg,
@@ -267,7 +279,7 @@ def api_inspect_input(req: InspectRequest) -> dict:
 
 def _is_critical_ws_payload(item: dict) -> bool:
     t = item.get("type")
-    if t in ("completed", "error"):
+    if t in ("completed", "error", "bake_progress", "bake_completed", "bake_error"):
         return True
     return bool(
         item.get("point_batch_xyz")
@@ -319,15 +331,11 @@ def _broadcast(job: JobState, payload: dict) -> None:
 @app.post("/api/jobs/start")
 def api_start_job(req: StartJobRequest) -> dict:
     dev = (req.device or "auto").strip().lower()
-    if dev not in ("auto", "cuda", "cpu"):
-        raise HTTPException(status_code=400, detail=f"无效的计算设备选项: {req.device}（可选 auto / cuda / cpu）")
-    if dev == "cuda":
-        import torch
-        if not torch.cuda.is_available():
-            raise HTTPException(
-                status_code=400,
-                detail="当前环境未检测到可用的 NVIDIA CUDA GPU，请切换为 CPU 或自动模式。",
-            )
+    from kv_slam.compute import resolve_compute_device
+    try:
+        resolve_compute_device(dev)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     cfg = KVSlamConfig(
         backbone=req.backbone,  # type: ignore[arg-type]
@@ -335,15 +343,23 @@ def api_start_job(req: StartJobRequest) -> dict:
         pixel_budget=req.pixel_budget,
         target_fps=req.target_fps,
         max_frames=req.max_frames,
+        refine_poses=req.refine_poses,
+        cache_frames=req.cache_frames,
         video_rotation_deg=int(req.video_rotation_deg or 0) % 360,
         enable_map_reuse=req.enable_map_reuse,
         enable_loop_closure=req.enable_loop_closure,
         vpr_backend=req.vpr_backend,
         enable_georef=req.enable_georef,
         enable_tsdf_mesh=req.enable_tsdf_mesh,
+        enable_auto_bake=req.enable_auto_bake,
+        bake_method=(req.bake_method or "tsdf"),
+        bake_texture_size=int(req.bake_texture_size or 2048),
+        bake_target_triangles=int(req.bake_target_triangles or 260_000),
         dem_cell_size_m=req.dem_cell_size_m,
         hf_endpoint=req.hf_endpoint,
         allow_noncommercial_models=req.allow_noncommercial_models,
+        enable_loop_vggt=bool(req.enable_loop_vggt),
+        loop_vggt_k=int(req.loop_vggt_k or 0),
     )
     job_id = uuid.uuid4().hex[:12]
     job = JobState(job_id=job_id, cfg=cfg, source_path=req.source_path)
@@ -380,12 +396,30 @@ def api_start_job(req: StartJobRequest) -> dict:
                 res = job.pipeline.run(info, progress_cb=_on_prog)
                 job.result = res
                 job.status = "cancelled" if job.pipeline._cancel_requested else "done"
+                auto_bake_pending = bool(
+                    cfg.enable_auto_bake
+                    and job.status == "done"
+                    and len(res.points_xyz) >= 64
+                )
+                if auto_bake_pending:
+                    job.bake_status = "baking"
+                    job.bake_progress = 0.02
+                    job.bake_message = "重建完成，正在启动自动烘焙..."
                 _broadcast(job, {
                     "type": "completed",
                     "job_id": job_id,
                     "status": job.status,
+                    "auto_bake_pending": auto_bake_pending,
                     "summary": _summarize_result(res),
                 })
+
+                if auto_bake_pending:
+                    _execute_bake_for_job(
+                        job,
+                        texture_size=cfg.bake_texture_size,
+                        target_triangles=cfg.bake_target_triangles,
+                        method=cfg.bake_method,
+                    )
             except Exception as exc:
                 job.error = str(exc)
                 job.status = "error"
@@ -396,6 +430,103 @@ def api_start_job(req: StartJobRequest) -> dict:
 
     threading.Thread(target=_run_worker, daemon=True).start()
     return {"job_id": job_id, "status": "started"}
+
+
+def _execute_bake_for_job(
+    job: JobState,
+    texture_size: int = 2048,
+    target_triangles: int = 260_000,
+    method: str = "tsdf",
+) -> None:
+    """Run UV-unwrapped multi-view textured mesh baking for a completed job and broadcast progress."""
+    from kv_slam.baker import bake_textured_mesh
+
+    res = job.result
+    if res is None or len(res.points_xyz) < 64:
+        job.bake_status = "error"
+        job.bake_error = "暂无足够点云可用于烘焙"
+        _broadcast(job, {"type": "bake_error", "job_id": job.job_id, "message": job.bake_error})
+        return
+
+    job.bake_status = "baking"
+    job.bake_progress = 0.05
+    job.bake_message = "正在准备自动烘焙三维贴图模型..."
+    job.bake_error = None
+    _broadcast(job, {
+        "type": "bake_progress",
+        "job_id": job.job_id,
+        "progress": job.bake_progress,
+        "message": job.bake_message,
+    })
+
+    try:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+        def _on_bake_prog(frac: float, msg: str) -> None:
+            job.bake_progress = float(frac)
+            job.bake_message = msg
+            _broadcast(job, {
+                "type": "bake_progress",
+                "job_id": job.job_id,
+                "progress": round(float(frac), 3),
+                "message": msg,
+            })
+
+        baked = bake_textured_mesh(
+            points_xyz=res.points_xyz,
+            colors_rgb=res.colors_rgb,
+            keyframes=res.keyframes,
+            keyframe_poses_world=res.keyframe_poses_world,
+            image_size=res.image_size,
+            georef_aligned=res.georef.aligned,
+            texture_size=texture_size,
+            target_triangles=target_triangles,
+            poisson_depth=9,
+            method=method,
+            projection=getattr(res, "projection", "pinhole"),
+            source_video_path=res.source_video_path,
+            source_image_paths=res.source_image_paths,
+            video_rotation_deg=res.effective_video_rotation_deg,
+            video_frame_times_ms=res.video_frame_times_ms,
+            video_stride=res.video_stride,
+            video_auto_orientation=res.video_auto_orientation,
+            progress_cb=_on_bake_prog,
+        )
+        res.baked_mesh = baked
+        job.bake_status = "done"
+        job.bake_progress = 1.0
+        geom_tag = (
+            f" · 几何套合 {baked.snapped_planes}平面/{baked.snapped_cylinders}柱体"
+            if (baked.snapped_planes or baked.snapped_cylinders)
+            else ""
+        )
+        algorithm = {"tsdf": "TSDF", "neural_sdf": "神经 SDF", "poisson_hi": "泊松"}.get(baked.method, baked.method)
+        if method != baked.method:
+            algorithm = f"已回退至 {algorithm}"
+        job.bake_message = (
+            f"烘焙完成：{algorithm} · {baked.triangle_count:,} 面 · {baked.tex_size}² 贴图"
+            f"{geom_tag}（耗时 {baked.elapsed_sec:.1f}s）"
+        )
+        _broadcast(job, {
+            "type": "bake_completed",
+            "job_id": job.job_id,
+            "bake_summary": baked.summary_dict(),
+            "message": job.bake_message,
+        })
+    except Exception as exc:
+        job.bake_status = "error"
+        job.bake_error = str(exc)
+        job.bake_message = f"自动烘焙失败: {exc}"
+        _broadcast(job, {
+            "type": "bake_error",
+            "job_id": job.job_id,
+            "message": str(exc),
+        })
 
 
 def _summarize_result(res: "PipelineResult") -> dict:
@@ -409,6 +540,12 @@ def _summarize_result(res: "PipelineResult") -> dict:
         "map_reuse_count": res.map_reuse_count,
         "loop_closure_count": res.loop_closure_count,
         "point_count": int(len(res.points_xyz)),
+        "projection": getattr(res, "projection", "pinhole"),
+        "refinement": res.refinement_stats,
+        "raw_point_count": res.raw_point_count,
+        "valid_point_count": res.valid_point_count,
+        "dense_extra_frames": res.dense_extra_frames,
+        "cache_limit": res.cache_limit,
         "compute_device": res.compute_device,
         "georef": {
             "aligned": res.georef.aligned,
@@ -421,6 +558,8 @@ def _summarize_result(res: "PipelineResult") -> dict:
             "message": res.georef.message,
         },
         "has_dem": res.dem is not None,
+        "has_baked_mesh": res.baked_mesh is not None,
+        "bake_summary": res.baked_mesh.summary_dict() if res.baked_mesh is not None else None,
     }
 
 
@@ -456,8 +595,10 @@ def api_rewind_job(job_id: str, req: RewindRequest) -> dict:
     job = _JOBS.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="任务不存在")
-    job.pipeline.request_rewind(req.target_kf_id, skip_frames=req.skip_frames)
-    return {"job_id": job_id, "rewinding": True, "target_kf_id": req.target_kf_id, "skip_frames": req.skip_frames}
+    if job.result is not None or not any(c["kf_id"] == req.target_kf_id for c in job.pipeline.get_checkpoints()):
+        raise HTTPException(status_code=409, detail="检查点已失效，请刷新后重新选择。")
+    job.pipeline.request_rewind(req.target_kf_id, skip_frames=req.skip_frames, dense_seconds=req.dense_seconds)
+    return {"job_id": job_id, "rewinding": True, "target_kf_id": req.target_kf_id, "skip_frames": req.skip_frames, "dense_seconds": req.dense_seconds}
 
 
 @app.get("/api/jobs/{job_id}/checkpoints")
@@ -539,6 +680,58 @@ def api_get_pointcloud(job_id: str, max_points: int = 120_000) -> dict:
     }
 
 
+@app.get("/api/jobs/{job_id}/pointcloud_bin")
+def api_get_pointcloud_bin(job_id: str, max_points: int = 0) -> Response:
+    """Full binary XYZ/RGB by default. A positive limit explicitly requests a preview."""
+    import struct
+    from kv_slam.pipeline import _pose_to_mat12
+    from kv_slam.postprocess import sample_cloud_uniformly
+
+    job = _JOBS.get(job_id)
+    if not job or not job.result:
+        raise HTTPException(status_code=404, detail="暂无重建结果")
+    res = job.result
+    pts = res.points_xyz
+    cols = res.colors_rgb
+    if max_points < 0:
+        raise HTTPException(status_code=422, detail="max_points 必须为非负数，0 表示全部点。")
+    pts_sub, cols_sub = sample_cloud_uniformly(pts, cols, max_points) if max_points else (pts, cols)
+    pts_f32 = np.ascontiguousarray(pts_sub, dtype="<f4")
+    cols_u8 = np.ascontiguousarray(cols_sub, dtype=np.uint8)
+
+    traj = [[round(float(x), 4) for x in T[:3, 3]] for T in res.frame_poses_world]
+    sorted_kfs = sorted(res.keyframe_poses_world.keys())
+    kf_pos = [[round(float(x), 4) for x in res.keyframe_poses_world[k][:3, 3]] for k in sorted_kfs]
+    kf_mats = [_pose_to_mat12(res.keyframe_poses_world[k]) for k in sorted_kfs]
+    latest_mat = _pose_to_mat12(res.frame_poses_world[-1]) if res.frame_poses_world else (kf_mats[-1] if kf_mats else None)
+
+    meta = {
+        "point_count": int(len(pts_f32)),
+        "total_point_count": int(len(pts)),
+        "georef_aligned": bool(res.georef.aligned),
+        "trajectory": traj,
+        "keyframes": kf_pos,
+        "keyframe_mats": kf_mats,
+        "latest_pose_mat": latest_mat,
+        "survey_points": res.survey_points_enu if res.georef.aligned else [],
+    }
+    meta_bytes = json.dumps(meta, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    pad_len = (4 - (len(meta_bytes) % 4)) % 4
+    header = b"GRPC" + struct.pack("<I", len(meta_bytes)) + meta_bytes + b"\x00" * pad_len
+
+    def iter_cloud():
+        yield header
+        for arr in (pts_f32, cols_u8):
+            if arr.size:
+                data = memoryview(arr).cast("B")
+                for i in range(0, len(data), 2**20):
+                    yield data[i:i+2**20].tobytes()
+
+    length = len(header) + pts_f32.nbytes + cols_u8.nbytes
+    return StreamingResponse(iter_cloud(), media_type="application/octet-stream",
+                             headers={"Content-Length": str(length)})
+
+
 @app.get("/api/jobs/{job_id}/dem")
 def api_get_dem(job_id: str) -> dict:
     job = _JOBS.get(job_id)
@@ -558,6 +751,59 @@ def api_get_dem(job_id: str) -> dict:
     }
 
 
+@app.post("/api/jobs/{job_id}/bake")
+def api_trigger_bake(job_id: str, req: BakeJobRequest) -> dict:
+    job = _JOBS.get(job_id)
+    if not job or not job.result:
+        raise HTTPException(status_code=404, detail="暂无可烘焙的重建结果")
+    if job.bake_status == "baking":
+        return {"job_id": job_id, "status": "baking", "progress": job.bake_progress, "message": job.bake_message}
+
+    job.bake_status = "baking"
+    job.bake_progress = 0.02
+    job.bake_message = "正在启动自动烘焙..."
+
+    def _bg():
+        with _JOB_EXEC_LOCK:
+            _execute_bake_for_job(
+                job,
+                texture_size=int(req.texture_size or 2048),
+                target_triangles=int(req.target_triangles or 260_000),
+                method=(req.method or job.cfg.bake_method or "tsdf"),
+            )
+
+    threading.Thread(target=_bg, daemon=True).start()
+    return {"job_id": job_id, "status": "baking"}
+
+
+@app.get("/api/jobs/{job_id}/bake/status")
+def api_bake_status(job_id: str) -> dict:
+    job = _JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    baked = job.result.baked_mesh if job.result else None
+    return {
+        "job_id": job_id,
+        "status": job.bake_status,
+        "progress": round(float(job.bake_progress), 3),
+        "message": job.bake_message,
+        "error": job.bake_error,
+        "has_baked_mesh": baked is not None,
+        "bake_summary": baked.summary_dict() if baked is not None else None,
+    }
+
+
+@app.get("/api/jobs/{job_id}/baked_mesh")
+def api_get_baked_mesh(job_id: str) -> Response:
+    from kv_slam.baker import serialize_baked_mesh_binary
+
+    job = _JOBS.get(job_id)
+    if not job or not job.result or job.result.baked_mesh is None:
+        raise HTTPException(status_code=404, detail="暂无已烘焙的三维贴图模型")
+    payload = serialize_baked_mesh_binary(job.result.baked_mesh)
+    return Response(content=payload, media_type="application/octet-stream")
+
+
 @app.post("/api/jobs/{job_id}/export")
 def api_export_job(job_id: str, req: ExportRequest) -> dict:
     from kv_slam.postprocess import (
@@ -565,6 +811,7 @@ def api_export_job(job_id: str, req: ExportRequest) -> dict:
         export_esri_asc_dem,
         export_mesh_obj_glb,
         export_ply,
+        export_raw_ply,
         export_trajectory_geojson,
         export_trajectory_tum,
         export_xyz,
@@ -581,18 +828,58 @@ def api_export_job(job_id: str, req: ExportRequest) -> dict:
     files: Dict[str, str] = {}
 
     fmts = {f.lower() for f in req.formats}
+    if fmts.intersection({"glb", "obj"}):
+        if job.bake_status == "baking":
+            raise HTTPException(status_code=409, detail="正在烘焙，请在完成后导出最新模型。")
+        if job.bake_status == "error":
+            raise HTTPException(status_code=409, detail=job.bake_error or "烘焙失败，请重新烘焙后导出。")
+    if "raw_ply" in fmts:
+        files["raw_ply"] = str(export_raw_ply(out_dir / f"{safe}_keyframes_raw.ply", res))
     if "ply" in fmts:
         files["ply"] = str(export_ply(out_dir / f"{safe}_cloud.ply", res.points_xyz, res.colors_rgb))
     if "xyz" in fmts:
         files["xyz"] = str(export_xyz(out_dir / f"{safe}_cloud.xyz", res.points_xyz, res.colors_rgb))
     if "obj" in fmts or "glb" in fmts:
-        mesh_out = export_mesh_obj_glb(
-            res.points_xyz,
-            res.colors_rgb,
-            out_obj=(out_dir / f"{safe}_mesh.obj") if "obj" in fmts else None,
-            out_glb=(out_dir / f"{safe}_mesh.glb") if "glb" in fmts else None,
-        )
-        files.update(mesh_out)
+        from kv_slam.baker import bake_textured_mesh, export_baked_glb, export_baked_obj
+
+        baked = res.baked_mesh
+        if baked is None and len(res.points_xyz) >= 64:
+            try:
+                baked = bake_textured_mesh(
+                    points_xyz=res.points_xyz,
+                    colors_rgb=res.colors_rgb,
+                    keyframes=res.keyframes,
+                    keyframe_poses_world=res.keyframe_poses_world,
+                    image_size=res.image_size,
+                    georef_aligned=res.georef.aligned,
+                    texture_size=job.cfg.bake_texture_size,
+                    target_triangles=job.cfg.bake_target_triangles,
+                    method=job.cfg.bake_method,
+                    projection=getattr(res, "projection", "pinhole"),
+                    source_video_path=res.source_video_path,
+                    source_image_paths=res.source_image_paths,
+                    video_rotation_deg=res.effective_video_rotation_deg,
+                    video_frame_times_ms=res.video_frame_times_ms,
+                    video_stride=res.video_stride,
+                    video_auto_orientation=res.video_auto_orientation,
+                )
+                res.baked_mesh = baked
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"贴图烘焙失败，未生成模型。{exc}") from exc
+
+        if baked is not None:
+            if "glb" in fmts:
+                files["glb"] = str(export_baked_glb(baked, out_dir / f"{safe}_baked.glb"))
+            if "obj" in fmts:
+                files.update(export_baked_obj(baked, out_dir / f"{safe}_baked.obj"))
+        else:
+            mesh_out = export_mesh_obj_glb(
+                res.points_xyz,
+                res.colors_rgb,
+                out_obj=(out_dir / f"{safe}_mesh.obj") if "obj" in fmts else None,
+                out_glb=(out_dir / f"{safe}_mesh.glb") if "glb" in fmts else None,
+            )
+            files.update(mesh_out)
     if "asc" in fmts and res.dem is not None:
         files["asc"] = str(
             export_esri_asc_dem(
@@ -621,6 +908,7 @@ def api_export_job(job_id: str, req: ExportRequest) -> dict:
                 res.image_size,
                 res.points_xyz,
                 res.colors_rgb,
+                projection=getattr(res, "projection", "pinhole"),
             )
         )
     if "kvmap" in fmts:
@@ -654,7 +942,10 @@ async def ws_job_stream(websocket: WebSocket, job_id: str) -> None:
         while True:
             msg = await q.get()
             await websocket.send_json(msg)
-            if msg.get("type") in ("completed", "error"):
+            mtype = msg.get("type")
+            if mtype in ("error", "bake_completed", "bake_error"):
+                break
+            if mtype == "completed" and not msg.get("auto_bake_pending"):
                 break
     except WebSocketDisconnect:
         pass
@@ -673,13 +964,18 @@ def _start_parent_watchdog(parent_pid: int) -> None:
             SYNCHRONIZE = 0x00100000
             INFINITE = 0xFFFFFFFF
             kernel32 = ctypes.windll.kernel32
+            from ctypes import wintypes
+            kernel32.OpenProcess.restype = wintypes.HANDLE
             handle = kernel32.OpenProcess(SYNCHRONIZE, False, parent_pid)
-            if handle:
-                try:
-                    kernel32.WaitForSingleObject(handle, INFINITE)
-                finally:
-                    kernel32.CloseHandle(handle)
+            if not handle:
+                return  # os.kill(pid, 0) is not a safe liveness probe on Windows.
+            try:
+                signalled = kernel32.WaitForSingleObject(wintypes.HANDLE(handle), INFINITE) == 0
+            finally:
+                kernel32.CloseHandle(wintypes.HANDLE(handle))
+            if signalled:
                 os._exit(0)
+            return
         while True:
             time.sleep(2.0)
             try:
@@ -701,6 +997,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.parent_pid > 0:
         _start_parent_watchdog(args.parent_pid)
+        # Flutter may own a Windows venv launcher. A runtime switch closes only
+        # the launcher while the desktop process itself remains alive.
+        if os.name == "nt" and os.getppid() != args.parent_pid:
+            _start_parent_watchdog(os.getppid())
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

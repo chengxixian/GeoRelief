@@ -126,19 +126,77 @@ class D3D11PointCloudBridge {
     } catch (_) {}
   }
 
+  // A method channel copies its arguments. Keep each message below 8 MiB
+  // even for a 20M-point scan, and never convert coordinates or colors.
+  static const _pointsPerPage = 1 << 19;
+
   static Future<bool> setPointCloud(int textureId, Float32List xyz, Uint8List rgb, int count) async {
+    if (count < 0 || xyz.length < count * 3 || rgb.length < count * 3) return false;
     try {
-      final xyzBytes = count > 0
-          ? Uint8List.view(xyz.buffer, xyz.offsetInBytes, count * 3 * 4)
+      var offset = 0;
+      do {
+        final length = (count - offset).clamp(0, _pointsPerPage);
+        final ok = await _ch.invokeMethod<bool>(
+          count > _pointsPerPage ? 'setPointCloudPage' : 'setPointCloud',
+          {
+            'textureId': textureId,
+            'xyz': Uint8List.view(xyz.buffer, xyz.offsetInBytes + offset * 12, length * 12),
+            'rgb': Uint8List.view(rgb.buffer, rgb.offsetInBytes + offset * 3, length * 3),
+            'offset': offset,
+            'count': length,
+            'total': count,
+          },
+        );
+        if (ok != true) return false;
+        offset += length;
+      } while (offset < count);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> setBakedMesh({
+    required int textureId,
+    required Float32List vertices,
+    required Float32List normals,
+    required Float32List uvs,
+    required Uint8List vcolors,
+    required Uint32List indices,
+    required Uint8List? texRgba,
+    required int texW,
+    required int texH,
+    required int vertCount,
+    required int triCount,
+  }) async {
+    try {
+      final vBytes = vertCount > 0
+          ? Uint8List.view(vertices.buffer, vertices.offsetInBytes, vertCount * 3 * 4)
           : Uint8List(0);
-      final rgbBytes = count > 0
-          ? Uint8List.view(rgb.buffer, rgb.offsetInBytes, count * 3)
+      final nBytes = vertCount > 0 && normals.length >= vertCount * 3
+          ? Uint8List.view(normals.buffer, normals.offsetInBytes, vertCount * 3 * 4)
           : Uint8List(0);
-      final ok = await _ch.invokeMethod<bool>('setPointCloud', {
+      final uvBytes = vertCount > 0 && uvs.length >= vertCount * 2
+          ? Uint8List.view(uvs.buffer, uvs.offsetInBytes, vertCount * 2 * 4)
+          : Uint8List(0);
+      final vcBytes = vertCount > 0 && vcolors.length >= vertCount * 3
+          ? Uint8List.view(vcolors.buffer, vcolors.offsetInBytes, vertCount * 3)
+          : Uint8List(0);
+      final idxBytes = triCount > 0
+          ? Uint8List.view(indices.buffer, indices.offsetInBytes, triCount * 3 * 4)
+          : Uint8List(0);
+      final ok = await _ch.invokeMethod<bool>('setBakedMesh', {
         'textureId': textureId,
-        'xyz': xyzBytes,
-        'rgb': rgbBytes,
-        'count': count,
+        'vertices': vBytes,
+        'normals': nBytes,
+        'uvs': uvBytes,
+        'vcolors': vcBytes,
+        'indices': idxBytes,
+        'texRgba': texRgba ?? Uint8List(0),
+        'texW': texW,
+        'texH': texH,
+        'vertCount': vertCount,
+        'triCount': triCount,
       });
       return ok == true;
     } catch (_) {
@@ -161,10 +219,17 @@ class D3D11PointCloudBridge {
     required double targetY,
     required double targetZ,
     required double zoom,
+    double? focal,
     required double pointSize,
     required bool isOrtho,
     required bool zIsUp,
     required int colorMode,
+    int pointStride = 1,
+    int revealMode = 0, // 0=cloudOnly, 1=radialMorph, 2=meshOnly
+    double revealProgress = 0.0,
+    double maxSceneRadius = 2.0,
+    double revealBandWidth = 0.25,
+    double timeSec = 0.0,
   }) async {
     try {
       final ok = await _ch.invokeMethod<bool>('renderFrame', {
@@ -190,10 +255,17 @@ class D3D11PointCloudBridge {
         'targetY': targetY,
         'targetZ': targetZ,
         'zoom': zoom,
+        if (focal != null) 'focal': focal,
         'pointSize': pointSize,
         'isOrtho': isOrtho ? 1 : 0,
         'zIsUp': zIsUp ? 1 : 0,
         'colorMode': colorMode,
+        'pointStride': pointStride,
+        'revealMode': revealMode,
+        'revealProgress': revealProgress,
+        'maxSceneRadius': maxSceneRadius,
+        'revealBandWidth': revealBandWidth,
+        'timeSec': timeSec,
       });
       return ok == true;
     } catch (_) {

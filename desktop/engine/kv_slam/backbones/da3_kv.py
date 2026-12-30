@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+from ..compute import nvidia
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -22,6 +23,7 @@ from safetensors.torch import load_file as safetensors_load
 
 from ..geometry import backproject_depth_to_pointmap
 from .base import BackboneCacheResult, BackboneQueryResult, GeometryBackbone, KVCache
+from .loop_vggt import LoopVGGTConfig, damped_euler_loop
 
 
 def _img_fingerprint(img_chw: torch.Tensor) -> bytes:
@@ -144,7 +146,7 @@ class DA3KVBackbone(GeometryBackbone):
             raise RuntimeError(f"DA3 checkpoint mismatch: {len(missing)} missing keys (e.g. {missing[:3]})")
 
         # Enable TF32 Tensor Cores & cuDNN FlashAttention SDPA (keep cudnn.benchmark=False since batch S varies!)
-        if self._device.type == "cuda":
+        if nvidia(self._device):
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
             torch.backends.cudnn.benchmark = False
@@ -169,8 +171,9 @@ class DA3KVBackbone(GeometryBackbone):
         self._cg_kv_slots: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
         self._cg_pool: "OrderedDict[Tuple[int, int, int, int], Dict[str, Any]]" = OrderedDict()
         self._cg_hits: Dict[Tuple[int, int, int, int], int] = {}
-        self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if self._device.type == "cuda" else None
-        self._cg_disabled: bool = False
+        self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if nvidia(self._device) else None
+        self._cg_disabled: bool = not nvidia(self._device)
+        self._loop_cfg: LoopVGGTConfig = LoopVGGTConfig()
         self._install_fast_rope()
 
     def _install_fast_rope(self) -> None:
@@ -222,6 +225,71 @@ class DA3KVBackbone(GeometryBackbone):
     @property
     def device(self) -> torch.device:
         return self._device
+
+    def set_loop_config(self, cfg: Optional[LoopVGGTConfig]) -> None:
+        new_cfg = cfg if cfg is not None else LoopVGGTConfig()
+        if new_cfg == self._loop_cfg:
+            return
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize(self._device)
+            except Exception:
+                pass
+        for entry in list(self._cg_pool.values()):
+            g = entry.get("graph") if isinstance(entry, dict) else None
+            if g is not None and hasattr(g, "reset"):
+                try:
+                    g.reset()
+                except Exception:
+                    pass
+        self._cg_pool.clear()
+        self._cg_kv_slots.clear()
+        self._cg_hits.clear()
+        self._pre_alt_cache.clear()
+        self._loop_cfg = new_cfg
+
+    def _run_early_local_blocks(
+        self,
+        x: torch.Tensor,
+        pos_local: Optional[torch.Tensor],
+        alt_start: int,
+    ) -> torch.Tensor:
+        """Run DA3 single-view early blocks 0..alt_start-1 with optional LoopVGGT damped-Euler loop."""
+        vit = self.vit
+        loop = self._loop_cfg
+        can_loop = loop.active and loop.unit == "block" and loop.end < alt_start
+        i = 0
+        while i < alt_start:
+            if can_loop and i == loop.start:
+                x0 = x
+                anchor = x0
+                for j in range(loop.start, loop.end + 1):
+                    lp = None if (j < vit.rope_start or vit.rope is None) else pos_local
+                    anchor = vit.process_attention(anchor, vit.blocks[j], "local", pos=lp)
+
+                def _replay_da3(h: torch.Tensor, _is_last: bool) -> torch.Tensor:
+                    cur = h
+                    for j in range(loop.start, loop.end + 1):
+                        lp = None if (j < vit.rope_start or vit.rope is None) else pos_local
+                        cur = vit.process_attention(cur, vit.blocks[j], "local", pos=lp)
+                    return cur
+
+                x = damped_euler_loop(
+                    x0,
+                    anchor,
+                    _replay_da3,
+                    loop.stages,
+                    token_scope=loop.token_scope,
+                    anchor_beta=loop.anchor_beta,
+                    patch_token_start=1 + vit.num_register_tokens,
+                )
+                i = loop.end + 1
+                continue
+
+            lp = None if (i < vit.rope_start or vit.rope is None) else pos_local
+            x = vit.process_attention(x, vit.blocks[i], "local", pos=lp)
+            i += 1
+        return x
 
     def _run_vit_kv(
         self,
@@ -284,9 +352,7 @@ class DA3KVBackbone(GeometryBackbone):
                 x_miss = x_norm[:, miss_indices]
                 xm = vit.prepare_tokens_with_masks(x_miss)
                 pos_m, _ = vit._prepare_rope(1, len(miss_indices), H, W, x_norm.device)
-                for i in range(alt_start):
-                    l_pos_m = None if (i < vit.rope_start or vit.rope is None) else pos_m
-                    xm = vit.process_attention(xm, vit.blocks[i], "local", pos=l_pos_m)
+                xm = self._run_early_local_blocks(xm, pos_m, alt_start)
                 for local_j, idx_s in enumerate(miss_indices):
                     tok_j = xm[:, local_j : local_j + 1]
                     cached_toks[idx_s] = tok_j
@@ -300,6 +366,9 @@ class DA3KVBackbone(GeometryBackbone):
             start_blk = alt_start
         else:
             x = vit.prepare_tokens_with_masks(x_norm)
+            if alt_start > 0 and alt_start <= min(self.out_layers):
+                x = self._run_early_local_blocks(x, pos, alt_start)
+                start_blk = alt_start
             local_x = x
 
         outputs = []
@@ -425,9 +494,7 @@ class DA3KVBackbone(GeometryBackbone):
                 x_miss = x_norm[:, miss_indices]
                 xm = vit.prepare_tokens_with_masks(x_miss)
                 pos_m, _ = vit._prepare_rope(1, len(miss_indices), H, W, x_norm.device)
-                for i in range(alt_start):
-                    l_pos_m = None if (i < vit.rope_start or vit.rope is None) else pos_m
-                    xm = vit.process_attention(xm, vit.blocks[i], "local", pos=l_pos_m)
+                xm = self._run_early_local_blocks(xm, pos_m, alt_start)
             for local_j, idx_s in enumerate(miss_indices):
                 tok_j = xm[:, local_j : local_j + 1]
                 cached_toks[idx_s] = tok_j
@@ -653,5 +720,5 @@ class DA3KVBackbone(GeometryBackbone):
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-            if hasattr(torch.cuda, "ipc_collect"):
+            if not torch.version.hip and hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()

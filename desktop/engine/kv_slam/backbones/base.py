@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
     import torch
+    from .loop_vggt import LoopVGGTConfig
 
 
 @dataclass
@@ -84,6 +85,14 @@ class GeometryBackbone(ABC):
     @abstractmethod
     def infer_pair(self, img_a: torch.Tensor, img_b: torch.Tensor) -> BackboneCacheResult:
         """Two-view bidirectional inference for loop closure geometric verification (Sec. 3.6)."""
+
+    def set_loop_config(self, cfg: Optional["LoopVGGTConfig"]) -> None:
+        """Configure optional training-free LoopVGGT damped-Euler block refinement."""
+        self._loop_cfg = cfg
+
+    @property
+    def loop_config(self) -> Optional["LoopVGGTConfig"]:
+        return getattr(self, "_loop_cfg", None)
 
     def unload(self) -> None:
         import torch

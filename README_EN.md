@@ -11,18 +11,19 @@
 </p>
 
 <p align="center">
-  <strong>Open-Source End-to-End Mobile Terrain Surveying × Real-Time KV-SLAM 3D Reconstruction Suite</strong><br />
-  Unified multi-sensor field acquisition, <code>O(1)</code> long-sequence &amp; hardware-FP8 real-time reconstruction, metric georeferencing, and 9-format GIS / 3D / 3DGS export
+  <strong>Open-Source End-to-End Mobile Terrain Surveying × Real-Time KV-SLAM / PanoVGGT 360° / LoopVGGT 3D Reconstruction Suite</strong><br />
+  Unified multi-sensor field acquisition, <code>O(1)</code> long-sequence &amp; hardware-FP8 / LoopVGGT / 360° panorama reconstruction, automatic 4K TSDF texture baking, and 10-format GIS / 3D / 3DGS export
 </p>
 
 <p align="center">
-  <a href="https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.4"><img src="https://img.shields.io/badge/Release-v1.7.4-0F766E?style=flat-square&logo=github" alt="Release v1.7.4" /></a>
+  <a href="https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.9"><img src="https://img.shields.io/badge/Release-v1.7.9-0F766E?style=flat-square&logo=github" alt="Release v1.7.9" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-0D9488?style=flat-square&logo=gnu&logoColor=white" alt="License GPL-3.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Windows-x64-0284C7?style=flat-square" alt="Windows x64" /></a>
   <a href="#architecture"><img src="https://img.shields.io/badge/Flutter-M3E-02569B?style=flat-square&logo=flutter&logoColor=white" alt="Flutter M3E" /></a>
-  <a href="#benchmarks"><img src="https://img.shields.io/badge/PyTorch-CUDA%20%2F%20FP8-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch CUDA/FP8" /></a>
-  <a href="https://arxiv.org/abs/2612.00050"><img src="https://img.shields.io/badge/arXiv-2612.00050-B31B1B?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv:2612.00050" /></a>
+  <a href="#benchmarks"><img src="https://img.shields.io/badge/PyTorch-CUDA%20%2F%20ROCm%20%2F%20FP8-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch CUDA/ROCm/FP8" /></a>
+  <a href="https://arxiv.org/abs/2612.00050"><img src="https://img.shields.io/badge/KV--SLAM-arXiv:2612.00050-B31B1B?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv:2612.00050" /></a>
+  <a href="https://arxiv.org/abs/2611.38227"><img src="https://img.shields.io/badge/LoopVGGT-arXiv:2611.38227-1E3A8A?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv:2611.38227" /></a>
 </p>
 
 <p align="center">
@@ -37,7 +38,7 @@
 
 ---
 
-**GeoRelief (智绘地形)** is a **GNU GPL v3.0** open-source suite bridging **multi-sensor Android field surveying** (Kotlin + Jetpack Compose M3E + Camera2 + OpenGL ES 2.0) and **real-time desktop 3D reconstruction** (Flutter M3E + training-free KV-SLAM engine). Capture multi-constellation GNSS, orthometric elevation, barometer, IMU pose, and EIS-free 30fps SLAM scans on a smartphone, then reconstruct true-metric point clouds, Screened Poisson meshes, high-resolution DEMs, and 3D Gaussian Splatting COLMAP datasets on an 8 GB consumer GPU—or CPU-only hardware.
+**GeoRelief (智绘地形)** is a **GNU GPL v3.0** open-source suite bridging **multi-sensor Android field surveying** (Kotlin + Jetpack Compose M3E + Camera2 + OpenGL ES 2.0) and **real-time desktop 3D reconstruction** (Flutter M3E + native Direct3D 11 rendering + training-free KV-SLAM, **PanoVGGT 360° panorama**, and **LoopVGGT looped-transformer refinement**). Capture synchronized GNSS/barometer/IMU SLAM scans on a smartphone—or stitched `2:1` 360° panoramas—and reconstruct 1.2M-point metric clouds, automatic 4K UV-textured TSDF meshes, high-resolution DEMs, and 3DGS COLMAP datasets on NVIDIA CUDA, AMD ROCm, or CPU hardware.
 
 ---
 
@@ -54,29 +55,29 @@
       </ul>
     </td>
     <td width="50%" valign="top">
-      <strong>2. Training-Free KV-SLAM Engine (<code>O(1)</code> + Hardware FP8)</strong><br /><br />
+      <strong>2. KV-SLAM + PanoVGGT 360° + LoopVGGT Core Engine</strong><br /><br />
       <ul>
-        <li><strong>Alternating Global-Attention KV Caching</strong>: Full engineering implementation of <a href="https://arxiv.org/abs/2612.00050">KV-SLAM (arXiv:2612.00050)</a> featuring zero-sync batched GPU pointmap matching, greedy submodular historical view selection, Map Reuse verification, and unbiased symmetric-scale Huber IRLS <code>Sim(3)</code> alignment.</li>
-        <li><strong>Constant-VRAM Long-Sequence Stability</strong>: <code>O(1)</code> 36-keyframe sliding-window local PGO + loop-triggered global PGO with scale/jump rollback protection—achieving <code>8.94 → 9.74 FPS</code>, flat <code>514–681 MB</code> VRAM, and <code>0</code> jumps across 1,500 frames.</li>
-        <li><strong>Native RTX 40/50 Hardware FP8</strong>: Auto-enables <code>float8_e4m3fn</code> (<code>torch._scaled_mm</code>) on <code>SM ≥ 8.9</code> GPUs, compressing 1.26B <code>VGGT-1B</code> weights to <strong>1.28 GB</strong> (<code>-48%</code>) so <code>224² / 308² / 512²</code> run cleanly inside 8 GB VRAM.</li>
+        <li><strong>Flexible KV Caching &amp; Dynamic VRAM Budget</strong>: Implements <a href="https://arxiv.org/abs/2612.00050">KV-SLAM (arXiv:2612.00050)</a> with VRAM-adaptive <code>CacheWindow</code> (up to 24 frames), local full-rate dense replay, cross-checked RGB-D pose refinement, and <code>O(1)</code> sliding-window PGO (<code>9.53 FPS</code>, <code>0</code> jumps across 1,500 frames).</li>
+        <li><strong>PanoVGGT 360° Equirectangular Reconstruction (MIT)</strong>: Native support for stitched <code>2:1</code> panoramic videos &amp; image sequences (including non-square pixel SAR detection &amp; 64-frame trial mode), overlapping sliding-window <code>Sim(3)</code> stitching, spherical de-ghosting, and 6-face cube-map <code>VoxelBlockGrid</code> TSDF + spherical Z-buffer texture baking.</li>
+        <li><strong>LoopVGGT Training-Free Looped Inference (MIT)</strong>: Implements <a href="https://arxiv.org/abs/2611.38227">LoopVGGT (arXiv:2611.38227)</a> with <strong>zero extra weights</strong>—one toggle replays damped-Euler transformer block windows across <code>DA3</code>, <code>VGGT-1B FP8</code>, <code>VGGT-Ω FP8</code>, <code>π³X</code>, and <code>PanoVGGT</code>, fully compatible with KV caching and CUDA Graphs.</li>
       </ul>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>3. Flutter M3E Desktop Workstation (Windows x64)</strong><br /><br />
+      <strong>3. Flutter M3E Workstation &amp; Native D3D11 Renderer</strong><br /><br />
       <ul>
-        <li><strong>Unified Material 3 Expressive Design</strong>: 5 NavigationRail views (Workspace, 3D Cloud, 2D DEM, Models &amp; Export, Settings) sharing all 4 topographic palettes with Android (Forest Teal, Alpine Blue, Canyon Amber, Twilight Violet) plus Light/Dark/System modes.</li>
-        <li><strong>Zero-Friction Device &amp; PyTorch Control</strong>: Live-synced <code>Auto / GPU CUDA / CPU</code> compute switcher across Workspace and Settings; built-in first-launch Setup Wizard and Settings installer for <strong>CUDA 12.6 GPU</strong> or lightweight <strong>CPU-only</strong> PyTorch with custom venv picker and optional mirror acceleration.</li>
-        <li><strong>60 FPS Live Interactive Visualization</strong>: Local FastAPI + WebSocket sidecar (<code>127.0.0.1:18765</code>) streaming live 3D point clouds (RGB / Elevation Heatmap / Contour Bands) alongside a 12-band contour 2D DEM viewer.</li>
+        <li><strong>Unified Material 3 Expressive Design</strong>: 5 NavigationRail views sharing all 4 Android topographic palettes, powered by a native <strong>Direct3D 11 iGPU-first renderer</strong> supporting <strong>1M-point <code>GRPC</code> binary streaming</strong> and center-outward radial morphing from point clouds into baked textured meshes.</li>
+        <li><strong>NVIDIA CUDA / AMD ROCm / CPU Dual-Runtime Manager</strong>: Live <code>Auto / CUDA / ROCm / CPU</code> switching with isolated side-by-side virtual environments (Windows 11 AMD 780M auto-selects <code>gfx1103</code>), existing-venv attach, and mirror acceleration.</li>
+        <li><strong>Time-Travel Rewind &amp; Synced Split View</strong>: Side-by-side live source video sync, manual pause/rewind to any keyframe with optional dense local replay, and Blender-style XYZ orbit gizmo with single-axis locks.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <strong>4. Metric Georeferencing &amp; 9-Format Export Ecosystem</strong><br /><br />
+      <strong>4. Automatic 4K Texture Baking &amp; 10-Format Export</strong><br /><br />
       <ul>
-        <li><strong>RANSAC-Umeyama Metric Alignment</strong>: Accuracy-weighted <code>Sim(3)</code> registration automatically maps visual reconstructions into true-metric GeoRelief ENU, WGS84 geodetic coordinates, and orthometric MSL elevation.</li>
-        <li><strong>9 Industry-Standard Formats</strong>: One-click export to <code>PLY</code> / <code>XYZ</code> dense clouds, <code>OBJ</code> / <code>GLB</code> de-ghosted Poisson meshes, <code>0.25 m</code> ESRI <code>ASC</code> DEMs, <code>GeoJSON</code> / <code>TUM</code> trajectories, <strong>COLMAP sparse reconstructions for 3D Gaussian Splatting</strong>, and <code>.kvmap</code> project archives.</li>
-        <li><strong>Overwrite-Safe Non-Admin Installer</strong>: 100% open-source NSIS 3 per-user setup (~18.45 MB) that cleanly stops running app/sidecar processes during upgrades while preserving preferences, model caches, and Python runtimes.</li>
+        <li><strong>One-Click Textured Mesh Auto-Baking</strong>: Sparse <code>VoxelBlockGrid</code> TSDF (<code>8³</code> blocks; tiled 6-face cube-map fusion for 360° panoramas), optional pure-PyTorch <code>NeuralSDF</code> hole-filling, plane/cylinder regularization, Open3D UVAtlas, and <strong>1K / 2K / 4K</strong> multi-view HD texture projection.</li>
+        <li><strong>10 Industry-Standard Formats</strong>: One-click export to UV-textured <code>GLB</code> / <code>OBJ+MTL+PNG</code>, de-ghosted 1.2M-pt <code>PLY</code> / <code>XYZ</code>, raw per-keyframe <code>raw_ply</code>, <code>0.25 m</code> ESRI <code>ASC</code> DEMs, <code>GeoJSON</code> / <code>TUM</code> trajectories, <strong>COLMAP 3DGS</strong>, and <code>.kvmap</code> archives.</li>
+        <li><strong>Overwrite-Safe Non-Admin Installer</strong>: Open-source NSIS 3 per-user setup (~19 MB) that cleanly stops running app/sidecar processes during upgrades while preserving preferences, model caches, and Python runtimes.</li>
       </ul>
     </td>
   </tr>
@@ -139,18 +140,27 @@ All numbers below are directly measured end-to-end on real handheld field video 
 
 <sup>†</sup> `VGGT-1B FP8 @ 512²` reconstructs 139,873 points with median scale `1.000`, fitting cleanly inside 8 GB VRAM with zero host-memory spill.
 
+### 3. LoopVGGT Looped Inference & PanoVGGT 360° Benchmarks (RTX 4070 8 GB)
+
+| Backbone | LoopVGGT Preset (Paper Default) | Raw → Loop Query / Window Time | Peak VRAM (Raw → Loop) | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| **`DA3-Base`** | Single-view block `[2, 2] × K=3` | **`13 ms → 12 ms`** | `754 MB → 809 MB` | Pre-alt token cache + CUDA Graph: effectively zero overhead |
+| **`VGGT-1B` (FP8)** | Pair window `[5, 8] × K=4` | **`36 ms → 46 ms`** | `1,898 MB → 2,197 MB` | Paper HiRoom F1 `+6.64`; instant hot-toggle with no reload |
+| **`VGGT-Ω` (FP8)** | Pair window `[8, 9] × K=4` (Patch, `β=0.125`) | **`24 ms → 27 ms`** | `1,624 MB → 1,814 MB` | Only **+3 ms** with CUDA Graph; camera/register tokens anchored |
+| **`PanoVGGT`** (`308×616`) | Spherical pairs `[4, 8] × K=3` (4-frame win) | **`332 ms → 440 ms`** | `1,912 MB → 1,962 MB` | 6-frame E2E: `1.12M` pts + 6-face TSDF bake in `9.1s` (**`90.5%`** HD texture) |
+
 ---
 
 ## Quick Start
 
 ### One-Click Prebuilt Releases (Recommended)
 
-Download ready-to-use binaries from **[GitHub Releases v1.7.4](https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.4)**:
+Download ready-to-use binaries from **[GitHub Releases v1.7.9](https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.9)**:
 
 | Platform | Direct Download | Size | Highlights |
 | :--- | :--- | :---: | :--- |
-| **Android Field App**<br />(Android 8.0+, API 26+) | [**`GeoRelief-v1.7.3-release.apk`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.4/GeoRelief-v1.7.3-release.apk) | `13.26 MiB` | V2+V3 release-signed (`versionCode = 10`, cert SHA-256 `599491f8…8eab`); adds **100 Hz magnetometer-free 6-axis IMU (`imu.jsonl`)**, **Camera2 per-frame hardware timestamps (`video_frames.jsonl`)**, **30 Hz telemetry & locked 30 FPS recording** |
-| **Windows Workstation**<br />(Windows 10/11 x64) | [**`GeoRelief-Desktop-Setup-x64.exe`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.4/GeoRelief-Desktop-Setup-x64.exe) | `18.83 MiB` | Open-source NSIS 3 per-user installer (**no admin UAC**); **overwrite-safe upgrades** into existing folders (auto-stops app & `:18765` sidecar; preserves settings, models, and venv) |
+| **Android Field App**<br />(Android 8.0+, API 26+) | [**`GeoRelief-v1.7.3-release.apk`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.9/GeoRelief-v1.7.3-release.apk) | `13.26 MiB` | V2+V3 release-signed (`versionCode = 10`, cert SHA-256 `599491f8…8eab`); **100 Hz magnetometer-free 6-axis IMU (`imu.jsonl`)**, **Camera2 per-frame hardware timestamps (`video_frames.jsonl`)**, **30 Hz telemetry & locked 30 FPS recording** |
+| **Windows Workstation**<br />(Windows 10/11 x64) | [**`GeoRelief-Desktop-Setup-x64.exe`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.9/GeoRelief-Desktop-Setup-x64.exe) | `19.01 MiB` | **`v1.7.9`** open-source NSIS 3 per-user installer (**no admin UAC**); includes **LoopVGGT**, **PanoVGGT 360°**, **4K TSDF auto-baking**, and **CUDA/ROCm dual-runtime**; overwrite-safe upgrades |
 
 **3-Step Field-to-3D Workflow:**
 1. **Capture on Android**: Open GeoRelief Camera, toggle **SLAM Scan**, walk smoothly around your site, and export a **Survey ZIP v2** from the Records tab (standard handheld MP4/MOV clips are also supported).
@@ -234,9 +244,13 @@ powershell -ExecutionPolicy Bypass -File desktop/installer/build_installer.ps1 -
 </details>
 
 <details>
-<summary><strong>Android Surveying Highlights &amp; Release History (v1.4.0 – v1.7.4)</strong></summary>
+<summary><strong>Platform Highlights &amp; Release History (v1.4.0 – v1.7.9)</strong></summary>
 
-- **v1.7.4** improves desktop point cloud fusion. Live previews and exports now use the same multi-view checks. Reprocess the original survey ZIP or video to update an existing scan.
+- **v1.7.9**: Added **LoopVGGT (`arXiv:2611.38227`, MIT) training-free looped inference** — zero extra model weights, one-click Workspace toggle replaying damped-Euler transformer block windows across `DA3-Small/Base`, `VGGT-1B FP8`, `VGGT-Ω FP8` (`patch` scope + `β=0.125` anchor), `π³X`, and `PanoVGGT`, fully compatible with KV-Cache and CUDA Graph replay.
+- **v1.7.8**: Full **PanoVGGT (MIT) 360° equirectangular panorama 3D reconstruction** — `2:1` aspect & non-square SAR validation, 64-frame trial mode, VRAM-adaptive overlapping sliding-window `Sim(3)` stitching with exact window-scale `gamma_w` PGO edges, spherical de-ghosting, tiled 6-face cube-map `VoxelBlockGrid` TSDF meshing, and spherical Z-buffer 360° HD texture projection (preserving full `z ≤ 0` back hemisphere).
+- **v1.7.7**: Fixed legacy 15 Hz Euler gimbal-lock compass 180° flips; unlocked **1.2M-point dense clouds + 1M-point `GRPC` binary D3D11 streaming**; upgraded sparse `VoxelBlockGrid` TSDF (`8³` blocks, 260k tris, 4K atlas) + optional pure-PyTorch `NeuralSDF`; integrated **AMD ROCm side-by-side runtime**, **VRAM-adaptive `CacheWindow`**, **dense local frame replay**, and **cross-checked RGB-D pose refinement**.
+- **v1.7.5 / v1.7.6**: Launched **automatic UV-textured 3D mesh baking** (debris pruning + plane/cylinder fitting + Open3D UVAtlas + native HD multi-view texture projection + center-outward D3D11 radial morph) and raw per-keyframe `raw_ply` export.
+- **v1.7.4**: Improved desktop point cloud fusion so live previews and exports share identical multi-view consistency checks.
 - **v1.7.3**: **End-to-End Android + Desktop VIO Precision Upgrade** — Android adds `SlamImuRecorder` (**100 Hz magnetometer-free 6-axis `TYPE_GAME_ROTATION_VECTOR` quaternions + raw gyro/linear accel in `imu.jsonl`**), Camera2 `onCaptureStarted` **per-frame hardware exposure timestamps (`video_frames.jsonl`, `< 1 ms` shared-clock sync)**, **30 Hz telemetry matching locked 30 FPS video**, and GNSS freshness metadata; Desktop consumes `100 Hz` IMU + true container PTS (eliminating VFR drift and `15 Hz` frame-rate mismatch), adding **VIO complementary fusion + `±4.5°` bounded-rotation 3D pointmap ICP refinement + 5 ms online clock refinement + in-graph barometer altitude & fresh GNSS position priors**.
 - **v1.7.2**: Upgraded to **Sensor-Authoritative KV-SLAM** — 3D camera orientation and gravity level are driven directly by recorded 15 Hz GeoRelief telemetry (`0.00°` median gravity error, `< 1°` heading error) with **Known-Rotation 3D Pointmap Translation Alignment (`SENSOR_LOCK`)** and **barometer/GNSS/velocity anti-lockout bridging (`SENSOR_BRIDGE`)**, permanently eliminating both AI direction drift explosions and freeze-on-LOST point cloud stalls; refactored responsive HUD layouts across the 3D viewport, workspace progress/rewind strips, DEM bar, and export cards to eliminate overlapping controls on split/compact windows.
 - **v1.7.1**: Added **manual video orientation override with live preview thumbnail** (`Auto / +90° / 180° / 270°`), IMU-verified upright override for stale MP4 rotation metadata, startup button-tap swing skipping & IMU calibration self-healing; added **native Direct3D 11 iGPU hardware 3D point cloud renderer** (with automatic dGPU/Canvas fallback + Windows GPU preference retention); added **single-axis X/Y/Z rotation lock** (`Lock X/Y/Z` + single-axis gizmo handle drag) and strict anti-explosion gating.
@@ -257,6 +271,8 @@ GeoRelief maintains strict **GNU GPL v3.0 license separation**: **zero non-comme
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`DA3-Small`** | `depth-anything/DA3-SMALL` | `Apache-2.0` | Yes | Opt-in DL | `~131 MB` / ≥ 4 GB | Ultra-fast preview, 100% GPL v3 compatible, ideal for 4–8 GB GPUs or rapid screening |
 | **`DA3-Base`** (**Default**) | `depth-anything/DA3-BASE` | `Apache-2.0` | Yes | Opt-in DL | `~516 MB` / ≥ 6 GB | **Default balanced model**: GPL v3 compatible, `9.53 FPS` at `~0.67 GB` VRAM on 8 GB GPUs |
+| **`PanoVGGT`** (**360° Panorama**) | `YijingGuo/PanoVGGT` | `MIT / Apache-2.0` | Yes | Opt-in DL | `~3.76 GB` / ≥ 6 GB | **360° equirectangular specialist**: GPL v3 compatible; stitched `2:1` panoramas + 6-face TSDF baking |
+| **`LoopVGGT`** (**Looped Refine**) | `Visionary-Laboratory/LoopVGGT` | `MIT` | Yes | Built-in | **`0 MB` (training-free)** | Damped-Euler inference-time block looping across all 6 backbones with zero extra weights |
 | **`VGGT-Ω`** (`vggt-omega`) | `wincentIsMe/VGGT-Omega` | `FAIR-Noncommercial-v1` | **No** | **No** | `~4.58 GB` DL / ≥ 6 GB | Next-gen `patch_size=16` + Register Attention + dynamic scenes; **auto FP8 on RTX 40/50 (`1.22 GB` weights)**; consent-gated pull |
 | **`VGGT-1B`** | `facebook/VGGT-1B` | `Meta VGGT-License` | No (AUP) | **No** | `~4.8 GB` DL / ≥ 6 GB | 1.26B 72-layer ViT-L; **auto FP8 on RTX 40/50 (`SM ≥ 8.9`, `1.28 GB` weights)**; consent-gated on-demand pull |
 | **`π³X`** (`pi3x`) | `yyfz233/Pi3X` | `CC-BY-NC-4.0` | **No** | **No** | `~5.19 GB` / ≥ 8 GB | Paper-original SOTA backbone; strictly non-commercial, consent-gated user download from HF |
@@ -266,19 +282,20 @@ GeoRelief maintains strict **GNU GPL v3.0 license separation**: **zero non-comme
 
 ## Export Ecosystem
 
-Reconstruct once and export to **9 standard GIS, 3D modeling, SLAM evaluation, and neural rendering formats** from the desktop **Models & Export** tab:
+Reconstruct once and export to **10 standard GIS, 3D modeling, SLAM evaluation, and neural rendering formats** from the desktop **Models & Export** tab:
 
 | # | Format | Output Pattern | Specification & Payload | Downstream Ecosystem |
 | :-: | :--- | :--- | :--- | :--- |
-| 1 | **PLY** | `*_cloud.ply` | Binary little-endian RGB dense point cloud (Open3D voxel + statistical outlier filtering) | CloudCompare · MeshLab · Blender |
-| 2 | **XYZ** | `*_cloud.xyz` | Plain-text metric ENU `X Y Z R G B` coordinate table | GIS pipelines · CAD · Python/R scripts |
-| 3 | **OBJ** | `*_mesh.obj` | Open3D Screened Poisson (`depth=8`, 5% density trim) de-ghosted mesh with vertex colors | Blender · MeshLab · Engineering CAD |
-| 4 | **GLB** | `*_mesh.glb` | Single-file glTF 2.0 binary 3D mesh via Trimesh | Web 3D · Mobile viewers · Presentations |
-| 5 | **ASC DEM** | `*_dem.asc` | ESRI ASCII Grid high-resolution DEM (`0.25 m` default cell, up to `320×320`) | QGIS · ArcGIS · Global Mapper |
-| 6 | **GeoJSON** | `*_trajectory.geojson` | WGS84 3D `LineString` trajectory with georeferencing RMSE metadata | GeoRelief Android · QGIS · WebGIS |
-| 7 | **TUM** | `*_trajectory.tum` | Standard TUM camera trajectory (`timestamp tx ty tz qx qy qz qw`) | `evo` evaluation · SLAM benchmarks |
-| 8 | **COLMAP 3DGS** | `*_colmap/{cameras,images,points3D}.txt` | Standard COLMAP sparse reconstruction (up to 200k points) | **3D Gaussian Splatting** · Nerfstudio |
-| 9 | **`.kvmap`** | `*.kvmap` | Compressed project archive (`manifest.json`, `keyframe_poses.json`, `cloud.npz`; Windows file association) | GeoRelief Desktop reload & archival |
+| 1 | **GLB (Auto-Baked)** | `*_baked.glb` | Single-file glTF 2.0 binary with embedded **1K/2K/4K HD UV photo atlas** (TSDF / 6-face pano TSDF / NeuralSDF) | Windows 3D Viewer · Blender · Web 3D |
+| 2 | **OBJ + Texture Pack** | `*_baked.{obj,mtl,png}` | Regularized high-res triangle mesh + complete UV diffuse texture bundle | Blender · MeshLab · Engineering CAD |
+| 3 | **PLY (Dense Fused)** | `*_cloud.ply` | Binary little-endian full de-ghosted RGB point cloud (up to 1.2M pts, unclipped) | CloudCompare · MeshLab · Blender |
+| 4 | **Raw PLY** | `*_raw_cloud.ply` | Unfiltered per-keyframe valid depth points (preserves full `z ≤ 0` back hemisphere for panoramas) | Research eval · Raw depth analysis |
+| 5 | **XYZ** | `*_cloud.xyz` | Plain-text metric ENU `X Y Z R G B` coordinate table | GIS pipelines · CAD · Python/R scripts |
+| 6 | **ASC DEM** | `*_dem.asc` | ESRI ASCII Grid high-resolution DEM (`0.25 m` default cell) | QGIS · ArcGIS · Global Mapper |
+| 7 | **GeoJSON** | `*_trajectory.geojson` | WGS84 3D `LineString` trajectory with georeferencing RMSE metadata | GeoRelief Android · QGIS · WebGIS |
+| 8 | **TUM** | `*_trajectory.tum` | Standard TUM camera trajectory (`timestamp tx ty tz qx qy qz qw`) | `evo` evaluation · SLAM benchmarks |
+| 9 | **COLMAP 3DGS** | `*_colmap/{cameras,images,points3D}.txt` | Standard COLMAP sparse reconstruction (equirectangular header notes for 360° scans) | **3D Gaussian Splatting** · Nerfstudio |
+| 10 | **`.kvmap`** | `*.kvmap` | Compressed project archive (`manifest.json`, `keyframe_poses.json`, `cloud.npz`; Windows file association) | GeoRelief Desktop reload & archival |
 
 ---
 
@@ -322,11 +339,11 @@ GeoRelief/
 ## License
 
 - **Core Source Code**: All original and integrated source code in this repository (Android field client, Flutter Windows workstation, KV-SLAM reconstruction engine, and NSIS packaging scripts) is released under the **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**.
-- **Third-Party Model Compliance**: `DA3-Small` / `DA3-Base` are licensed under ByteDance Seed's `Apache-2.0`; `VGGT-1B` is subject to Meta's `VGGT-License`; `π³X` weights are licensed under `CC-BY-NC-4.0` (non-commercial). Third-party weights and restricted upstream model packages remain strictly separated and are never bundled with this GPL v3 repository or its installers.
+- **Third-Party Model Compliance**: `DA3-Small` / `DA3-Base` are licensed under ByteDance Seed's `Apache-2.0`; `PanoVGGT` and `LoopVGGT` are released under `MIT / Apache-2.0` (GPL-3.0 compatible); `VGGT-Ω` is subject to `FAIR-Noncommercial-v1`; `VGGT-1B` is subject to Meta's `VGGT-License`; `π³X` weights are licensed under `CC-BY-NC-4.0` (non-commercial). Third-party weights and restricted upstream model packages remain strictly separated and are never bundled with this GPL v3 repository or its installers.
 
 ### Citation
 
-If GeoRelief or its KV-SLAM engineering stack assists your research or field deployments, please cite the original KV-SLAM paper and GeoRelief:
+If GeoRelief or its KV-SLAM / LoopVGGT engineering stack assists your research or field deployments, please cite the relevant papers and GeoRelief:
 
 ```bibtex
 @article{zhang2026kvslam,
@@ -340,10 +357,21 @@ If GeoRelief or its KV-SLAM engineering stack assists your research or field dep
   url           = {https://arxiv.org/abs/2612.00050}
 }
 
+@article{loopvggt2026,
+  title         = {Training-Free Looped Vision Geometry Transformers},
+  author        = {Visionary Laboratory},
+  journal       = {arXiv preprint arXiv:2611.38227},
+  eprint        = {2611.38227},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV},
+  year          = {2026},
+  url           = {https://github.com/Visionary-Laboratory/LoopVGGT}
+}
+
 @software{georelief_suite,
   title   = {GeoRelief: Open-Source Mobile Multi-Sensor Terrain Surveying and Real-Time KV-SLAM 3D Reconstruction Suite},
   author  = {GeoRelief Contributors},
-  version = {1.7.4},
+  version = {1.7.9},
   year    = {2026},
   license = {GPL-3.0},
   url     = {https://github.com/chengxixian/GeoRelief}

@@ -91,6 +91,28 @@ class MultiViewTests(unittest.TestCase):
         for i in views:
             self.assert_visibility(views, i, i >= 2)
 
+    def test_batched_votes_match_individual_views_including_last_short_batch(self):
+        views = {i: plane(i, 2 + .06 * (i % 4), .80) for i in range(15)}
+        poses = {k: np.eye(4) for k in views}
+        check = MultiViewFilter(list(views), views, poses, .10, torch.device("cpu"))
+        neighbors = check._neighbors(0)
+        kf = views[0]
+        args = (0, kf.pointmap.reshape(-1, 3).double(), kf.confidence.flatten(),
+                kf.obs_count.flatten(), neighbors)
+        ref = check._vote(*args, 1)
+        for batch in (2, 5, 11, 12):
+            self.assertTrue(torch.equal(check._vote(*args, batch), ref))
+
+    def test_oom_retries_same_neighbors_with_smaller_batches(self):
+        views = {i: plane(i, 2, .80) for i in range(6)}
+        check = MultiViewFilter(list(views), views, {k: np.eye(4) for k in views}, .10, torch.device("cuda"))
+        with patch.object(check, "_vote", side_effect=[torch.cuda.OutOfMemoryError(), True, True]) as vote, \
+                patch.object(torch.cuda, "empty_cache"):
+            for _ in range(2):
+                self.assertTrue(check.keep(0, np.zeros((128,3)), None, None))
+        self.assertEqual([c.args[-1] for c in vote.call_args_list], [5,2,2])
+        self.assertEqual(vote.call_args_list[0].args[-2], vote.call_args_list[1].args[-2])
+
     def test_occlusion_unobserved_and_unreliable_depth(self):
         views = {0: plane(0, 3, 0.8), 1: plane(1, 1.5, 0.8)}
         self.assert_visibility(views, 0, True)
@@ -110,7 +132,7 @@ class MultiViewTests(unittest.TestCase):
         x, c = KVSlamPipeline._build_live_cloud_snapshot(list(views), views, poses, 0.1)
         clouds = [(np.reshape(x, (-1, 3)), np.reshape(c, (-1, 3)))]
         with patch.dict(sys.modules, {"open3d": None}):
-            for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            for device in (["cpu", "auto"] if torch.cuda.is_available() else ["cpu"]):
                 pipe = KVSlamPipeline(KVSlamConfig(device=device))
                 clouds.append(pipe._fuse_dense_cloud(list(views), views, poses))
         for xyz, rgb in clouds:

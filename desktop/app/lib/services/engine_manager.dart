@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'slam_api_client.dart';
+import 'windows_native_bridge.dart';
 
 enum EngineLifecycle {
   probing,
@@ -91,6 +92,24 @@ class EngineManager extends ChangeNotifier {
       return p.join(installRuntime, 'venv');
     }
     return p.join(safeAsciiDataDir, 'venv');
+  }
+
+  String targetFor(String backend) {
+    final current = defaultTargetVenv;
+    final base = current.replaceFirst(RegExp(r'-rocm$', caseSensitive: false), '');
+    return backend == 'rocm' ? '$base-rocm' : base;
+  }
+
+  bool hasTorchRuntime(String path, String backend) {
+    final torchDir = Directory(p.join(path, 'Lib', 'site-packages', 'torch'));
+    if (!torchDir.existsSync()) return false;
+    final version = File(p.join(torchDir.path, 'version.py'));
+    try {
+      final data = version.readAsStringSync();
+      return backend == 'rocm' ? data.contains('+rocm') : backend == 'cuda' && data.contains('+cu');
+    } on FileSystemException {
+      return false;
+    }
   }
 
   bool get hasLocalRuntime => resolvedEngineDir != null && resolvedPython != null;
@@ -272,7 +291,7 @@ class EngineManager extends ChangeNotifier {
       }));
 
       // Fast 150ms polling with immediate early-exit detection so a crashed sidecar never hangs on "启动中"
-      for (int i = 0; i < 160; i++) {
+      for (int i = 0; i < 320; i++) {
         if (exitedCode != null) {
           await Future.delayed(const Duration(milliseconds: 120));
           final tailErr = logs.isNotEmpty ? logs.last : '无错误输出';
@@ -302,6 +321,8 @@ class EngineManager extends ChangeNotifier {
   /// Guided first-run & in-settings PyTorch / KV-SLAM runtime installer or switcher.
   Future<void> runGuidedRuntimeSetup({
     required bool useCuda,
+    bool useRocm = false,
+    bool existingOnly = false,
     required bool useChinaMirror,
     bool forceReinstallTorch = false,
     String? targetVenvDir,
@@ -314,72 +335,95 @@ class EngineManager extends ChangeNotifier {
       return;
     }
 
+    final backend = useRocm ? 'rocm' : (useCuda ? 'cuda' : 'cpu');
+    final targetVenv = (targetVenvDir != null && targetVenvDir.trim().isNotEmpty)
+        ? targetVenvDir.trim()
+        : targetFor(backend);
+    final venvPy = p.join(targetVenv, 'Scripts', 'python.exe');
+    final targetPython = File(venvPy).existsSync() ? venvPy : p.join(targetVenv, 'python.exe');
+    final previousPython = resolvedPython;
+    final wasRunning = status == EngineLifecycle.ready;
     status = EngineLifecycle.settingUp;
-    statusMessage = '正在${forceReinstallTorch ? "重装/切换" : "安装"} PyTorch (${useCuda ? "CUDA GPU 自动适配" : "纯 CPU"}) 与 KV-SLAM 运行时...';
+    statusMessage = existingOnly ? '正在验证已有运行时...' : '正在配置 PyTorch ($backend) 与 KV-SLAM 运行时...';
     logs.clear();
     notifyListeners();
 
     try {
-      // Release any running local sidecar so PyTorch DLLs are unlocked during reinstall/switch
-      await shutdown();
-      try {
-        await Process.run('powershell.exe', [
+      // A side-by-side install or a custom runtime check leaves the current engine available.
+      final replaceInPlace = !existingOnly && previousPython != null && p.equals(targetPython, previousPython);
+      if (replaceInPlace) await shutdown();
+      if (existingOnly) {
+        if (!File(targetPython).existsSync()) throw Exception('目录中未找到 Python');
+        final check = await Process.run(targetPython, [
+          '-c',
+          "import server.app, torch, torchvision, cv2, open3d, depth_anything_3; "
+          "from kv_slam.compute import resolve_compute_device; resolve_compute_device('$backend')",
+        ], workingDirectory: eng, environment: {'PYTHONUTF8': '1', 'PYTHONPATH': eng},
+            stdoutEncoding: const Utf8Codec(allowMalformed: true),
+            stderrEncoding: const Utf8Codec(allowMalformed: true));
+        if (check.exitCode != 0) throw Exception('运行时自检失败 ${check.stderr}');
+      } else {
+        final setupScript = p.join(eng, 'setup_runtime.ps1');
+        if (!File(setupScript).existsSync()) {
+          throw Exception('缺少初始化脚本: $setupScript');
+        }
+        final args = [
           '-NoProfile',
-          '-NonInteractive',
-          '-WindowStyle',
-          'Hidden',
-          '-Command',
-          r"Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and ($_.CommandLine -like '*server.app*18765*' -or $_.CommandLine -like '*server\app.py*18765*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
-        ]).timeout(const Duration(seconds: 5));
-      } catch (_) {}
-      await Future.delayed(const Duration(milliseconds: 500));
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          setupScript,
+          '-TargetVenv',
+          targetVenv,
+          if (useRocm) '-UseRocm' else if (useCuda) '-UseCuda',
+          if (useChinaMirror) '-UseChinaMirror',
+          if (forceReinstallTorch) '-ForceReinstallTorch',
+        ];
+        _appendLog('> powershell ${args.join(' ')}');
 
-      final setupScript = p.join(eng, 'setup_runtime.ps1');
-      if (!File(setupScript).existsSync()) {
-        throw Exception('缺少初始化脚本: $setupScript');
+        final procEnv = Map<String, String>.from(Platform.environment);
+        procEnv['PYTHONUTF8'] = '1';
+        procEnv['PYTHONIOENCODING'] = 'utf-8';
+        final proc = await Process.start('powershell.exe', args, environment: procEnv);
+        proc.stdout
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .transform(const LineSplitter())
+            .listen(_appendLog);
+        proc.stderr
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .transform(const LineSplitter())
+            .listen(_appendLog);
+        final code = await proc.exitCode;
+        if (code != 0) {
+          final tailErr = logs.isNotEmpty ? logs.last : '退出码 $code';
+          throw Exception('环境配置失败 (退出码 $code): $tailErr');
+        }
       }
-      final targetVenv = (targetVenvDir != null && targetVenvDir.trim().isNotEmpty)
-          ? targetVenvDir.trim()
-          : defaultTargetVenv;
-      customVenvDir = targetVenv;
-
-      final args = [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        setupScript,
-        '-TargetVenv',
-        targetVenv,
-        if (useCuda) '-UseCuda',
-        if (useChinaMirror) '-UseChinaMirror',
-        if (forceReinstallTorch) '-ForceReinstallTorch',
-      ];
-      _appendLog('> powershell ${args.join(' ')}');
-
-      final procEnv = Map<String, String>.from(Platform.environment);
-      procEnv['PYTHONUTF8'] = '1';
-      procEnv['PYTHONIOENCODING'] = 'utf-8';
-      final proc = await Process.start('powershell.exe', args, environment: procEnv);
-      proc.stdout
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(_appendLog);
-      proc.stderr
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(_appendLog);
-      final code = await proc.exitCode;
-      if (code != 0) {
-        final tailErr = logs.isNotEmpty ? logs.last : '退出码 $code';
-        throw Exception('环境配置失败 (退出码 $code): $tailErr');
-      }
-
+      if (!replaceInPlace) await shutdown();
       resolvedEngineDir = eng;
-      final venvPy = p.join(targetVenv, 'Scripts', 'python.exe');
       resolvedPython = File(venvPy).existsSync() ? venvPy : p.join(targetVenv, 'python.exe');
       await startSidecar();
+      if (status != EngineLifecycle.ready) throw Exception(statusMessage);
+      final actual = await api.getSystemInfo();
+      if ((backend == 'rocm' && !actual.rocmAvailable) || (backend == 'cuda' && !actual.cudaAvailable) ||
+          (backend == 'cpu' && actual.gpuBackend != 'cpu')) {
+        throw Exception('运行时切换未生效 ${actual.gpuError}');
+      }
+      customVenvDir = targetVenv;
+      await WindowsNativeBridge.saveSettings({'custom_venv_dir': targetVenv});
     } catch (e) {
+      _appendLog(e.toString());
+      if (wasRunning && previousPython != null) {
+        if (resolvedPython != previousPython) await shutdown();
+        resolvedPython = previousPython;
+        if (_serverProc == null) await startSidecar();
+        if (await api.checkHealth()) {
+          status = EngineLifecycle.ready;
+          statusMessage = '切换失败，保留原运行时。$e';
+          notifyListeners();
+          return;
+        }
+      }
       status = EngineLifecycle.error;
       statusMessage = '一键配置失败: $e';
       notifyListeners();
@@ -387,8 +431,12 @@ class EngineManager extends ChangeNotifier {
   }
 
   Future<void> shutdown() async {
-    _serverProc?.kill();
+    final process = _serverProc;
     _serverProc = null;
+    if (process != null) {
+      process.kill();
+      await process.exitCode.timeout(const Duration(seconds: 8), onTimeout: () => -1);
+    }
   }
 
   @override

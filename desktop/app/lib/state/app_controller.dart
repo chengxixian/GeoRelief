@@ -39,6 +39,11 @@ class AppController extends ChangeNotifier {
   SlamProgress progress = const SlamProgress();
   SlamSummary? lastSummary;
   PointCloudBuffer pointCloud = PointCloudBuffer.empty();
+  BakedMeshBuffer? bakedMesh;
+  int bakeRevision = 0;
+  bool isBaking = false;
+  double bakeProgress = 0.0;
+  String bakeMessage = '';
   Uint8List? liveVideoFrame;
   DemGridData? demGrid;
   Map<String, String> lastExportedFiles = const {};
@@ -46,15 +51,15 @@ class AppController extends ChangeNotifier {
 
   WebSocketChannel? _ws;
   Timer? _modelPollTimer;
+  Timer? _bakePollTimer;
   bool _refreshingSystem = false;
   DateTime _lastUiNotify = DateTime.fromMillisecondsSinceEpoch(0);
-  final List<double> _streamXyz = [];
-  final List<int> _streamRgb = [];
+  final _livePoints = LivePointBuffer();
   final List<List<double>> _streamTraj = [];
   final List<List<double>> _streamKfs = [];
   final List<List<double>> _streamKfMats = [];
   List<double>? _streamCurrentMat;
-  int _streamAccumulatedPoints = 0;
+
 
   AppController() {
     engine = EngineManager(api);
@@ -106,8 +111,13 @@ class AppController extends ChangeNotifier {
       if (mir != null) {
         jobConfig.hfMirror = mir;
       }
+      final cache = (sp['cache_frames'] as num?)?.toInt();
+      if (cache != null && SlamJobConfig.cacheOptions.contains(cache)) {
+        jobConfig.cacheFrames = cache;
+      }
       final dev = sp['compute_device']?.toString();
-      if (dev == 'auto' || dev == 'cuda' || dev == 'cpu') {
+      jobConfig.refinePoses = sp['refine_poses'] != false;
+      if (dev == 'auto' || dev == 'cuda' || dev == 'rocm' || dev == 'cpu') {
         jobConfig.device = dev!;
       }
       final venv = sp['custom_venv_dir']?.toString();
@@ -117,6 +127,20 @@ class AppController extends ChangeNotifier {
       final rb = sp['render_backend']?.toString();
       if (rb == 'igpu' || rb == 'dgpu' || rb == 'cpu') {
         renderBackendMode = rb!;
+      }
+      if (sp['enable_auto_bake'] is bool) {
+        jobConfig.enableAutoBake = sp['enable_auto_bake'] as bool;
+      }
+      if (sp['enable_loop_vggt'] is bool) {
+        jobConfig.enableLoopVggt = sp['enable_loop_vggt'] as bool;
+      }
+      final bts = (sp['bake_texture_size'] as num?)?.toInt();
+      if (bts == 1024 || bts == 2048 || bts == 4096) {
+        jobConfig.bakeTextureSize = bts!;
+      }
+      final bm = sp['bake_method']?.toString();
+      if (bm == 'tsdf' || bm == 'neural_sdf') {
+        jobConfig.bakeMethod = bm!;
       }
       notifyListeners();
     } catch (_) {}
@@ -147,6 +171,32 @@ class AppController extends ChangeNotifier {
     await WindowsNativeBridge.saveSettings({'render_backend': mode});
   }
 
+  Future<void> setAutoBakeEnabled(bool enabled) async {
+    jobConfig.enableAutoBake = enabled;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'enable_auto_bake': enabled});
+  }
+
+  Future<void> setLoopVggtEnabled(bool enabled) async {
+    jobConfig.enableLoopVggt = enabled;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'enable_loop_vggt': enabled});
+  }
+
+  Future<void> setBakeTextureSize(int size) async {
+    if (size != 1024 && size != 2048 && size != 4096) return;
+    jobConfig.bakeTextureSize = size;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'bake_texture_size': size});
+  }
+
+  Future<void> setBakeMethod(String method) async {
+    if (method != 'neural_sdf' && method != 'tsdf') return;
+    jobConfig.bakeMethod = method;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'bake_method': method});
+  }
+
   Future<void> setWindowsGpuPreference(String mode) async {
     if (mode != 'igpu' && mode != 'auto' && mode != 'dgpu') return;
     windowsGpuPreference = await D3D11PointCloudBridge.setWindowsGpuPreference(mode);
@@ -159,28 +209,48 @@ class AppController extends ChangeNotifier {
 
   bool get cudaAvailable => systemInfo?.cudaAvailable ?? engine.nvidiaDetected;
 
+  bool get rocmAvailable => systemInfo?.rocmAvailable ?? false;
+  bool get gpuAvailable => cudaAvailable || rocmAvailable;
+  String get gpuDevice => (systemInfo?.gpuBackend == 'rocm' || rocmAvailable ||
+      (systemInfo == null && jobConfig.device == 'rocm')) ? 'rocm' : 'cuda';
+
+  Future<void> setPoseRefinement(bool enabled) async {
+    if (isRunning) return;
+    jobConfig.refinePoses = enabled;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'refine_poses': enabled});
+  }
+
   bool get effectiveUsesCpu =>
-      jobConfig.device == 'cpu' || (jobConfig.device == 'auto' && !cudaAvailable);
+      jobConfig.device == 'cpu' || (jobConfig.device == 'auto' && !gpuAvailable);
 
   String get effectiveDeviceSummary {
     if (jobConfig.device == 'cpu') {
       final cores = systemInfo?.cpuCores ?? 0;
       return cores > 0 ? 'CPU 模式（$cores 核）· 不占用显存' : 'CPU 模式 · 不占用显存';
     }
-    if (cudaAvailable) {
+    if (gpuAvailable) {
       final name = systemInfo?.gpuName ?? engine.detectedGpuName;
       final vram = systemInfo != null && systemInfo!.vramTotalGb > 0
           ? ' (${systemInfo!.vramTotalGb} GB VRAM)'
           : '';
-      return 'GPU CUDA 加速 · $name$vram';
+      final backend = rocmAvailable ? 'ROCm' : 'CUDA';
+      return 'GPU $backend 加速 · $name$vram';
     }
-    return '未检测到可用 NVIDIA CUDA GPU，自动回退至 CPU 计算';
+    return 'GPU 未就绪，自动使用 CPU 计算';
+  }
+
+  Future<void> setCacheFrames(int frames) async {
+    if (isRunning || !SlamJobConfig.cacheOptions.contains(frames)) return;
+    jobConfig.cacheFrames = frames;
+    notifyListeners();
+    await WindowsNativeBridge.saveSettings({'cache_frames': frames});
   }
 
   Future<void> setComputeDevice(String device) async {
-    if (device != 'auto' && device != 'cuda' && device != 'cpu') return;
-    if (device == 'cuda' && !cudaAvailable) {
-      bannerMessage = '当前未检测到可用的 NVIDIA CUDA GPU，无法切换至 GPU 模式';
+    if (device != 'auto' && device != 'cuda' && device != 'rocm' && device != 'cpu') return;
+    if ((device == 'cuda' && !cudaAvailable) || (device == 'rocm' && !rocmAvailable)) {
+      bannerMessage = '所选 GPU 运行时尚未通过自检，请在设置中检查诊断信息';
       notifyListeners();
       return;
     }
@@ -191,20 +261,21 @@ class AppController extends ChangeNotifier {
 
   Future<void> installOrSwitchPyTorch({
     required bool useCuda,
+    bool useRocm = false,
+    bool existingOnly = false,
     required bool useChinaMirror,
     required bool forceReinstallTorch,
     String? targetVenvDir,
   }) async {
-    if (isRunning) {
+    if (isRunning || isBaking) {
       bannerMessage = '请先停止当前三维重建任务，再安装或切换 PyTorch 运行时';
       notifyListeners();
       return;
     }
     final cleanVenv = targetVenvDir?.trim();
-    if (cleanVenv != null && cleanVenv.isNotEmpty) {
-      await WindowsNativeBridge.saveSettings({'custom_venv_dir': cleanVenv});
-    }
     await engine.runGuidedRuntimeSetup(
+      useRocm: useRocm,
+      existingOnly: existingOnly,
       useCuda: useCuda,
       useChinaMirror: useChinaMirror,
       forceReinstallTorch: forceReinstallTorch,
@@ -212,7 +283,7 @@ class AppController extends ChangeNotifier {
     );
     if (engine.status == EngineLifecycle.ready) {
       await refreshSystemAndModels();
-      bannerMessage = 'PyTorch 与 KV-SLAM 运行时已配置完成并就绪';
+      bannerMessage = engine.statusMessage.startsWith('切换失败') ? engine.statusMessage : 'PyTorch 与 KV-SLAM 运行时已配置完成并就绪';
       notifyListeners();
     }
   }
@@ -229,7 +300,8 @@ class AppController extends ChangeNotifier {
     _refreshingSystem = true;
     try {
       systemInfo = await api.getSystemInfo();
-      if (jobConfig.device == 'cuda' && !(systemInfo?.cudaAvailable ?? false)) {
+      if ((jobConfig.device == 'cuda' && !cudaAvailable) ||
+          (jobConfig.device == 'rocm' && !rocmAvailable)) {
         jobConfig.device = 'auto';
       }
       models = await api.listModels();
@@ -252,6 +324,7 @@ class AppController extends ChangeNotifier {
       bannerMessage = null;
       inspectedInput = await api.inspectInput(path, slamCaptureName: slamCaptureName);
       jobConfig.videoRotationDeg = 0;
+      jobConfig.panoTrial = false;
       if (slamCaptureName != null) {
         selectedSlamCapture = slamCaptureName;
       } else if (inspectedInput!.slamCaptures.isNotEmpty) {
@@ -287,16 +360,19 @@ class AppController extends ChangeNotifier {
       isRewinding = false;
       checkpoints = const [];
       lastSummary = null;
+      bakedMesh = null;
+      isBaking = false;
+      bakeProgress = 0.0;
+      bakeMessage = '';
+      _bakePollTimer?.cancel();
       demGrid = null;
       liveVideoFrame = null;
       lastExportedFiles = const {};
-      _streamXyz.clear();
-      _streamRgb.clear();
+      _livePoints.clear();
       _streamTraj.clear();
       _streamKfs.clear();
       _streamKfMats.clear();
       _streamCurrentMat = null;
-      _streamAccumulatedPoints = 0;
       pointCloud = PointCloudBuffer.empty();
       progress = const SlamProgress(stage: 'loading', trackingStatus: 'INIT', message: '正在提交重建任务...');
       notifyListeners();
@@ -355,13 +431,18 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> rewindToKeyframe(int targetKfId, {int skipFrames = 0, bool resumeAfter = false}) async {
+  Future<void> rewindToKeyframe(
+    int targetKfId, {
+    int skipFrames = 0,
+    int denseSeconds = 0,
+    bool resumeAfter = false,
+  }) async {
     final id = activeJobId;
     if (id == null || !isRunning) return;
     try {
       isRewinding = true;
       notifyListeners();
-      await api.rewindJob(id, targetKfId, skipFrames: skipFrames);
+      await api.rewindJob(id, targetKfId, skipFrames: skipFrames, denseSeconds: denseSeconds);
       if (resumeAfter && isPaused) {
         await api.resumeJob(id);
         isPaused = false;
@@ -381,6 +462,7 @@ class AppController extends ChangeNotifier {
 
     channel.stream.listen(
       (event) {
+        if (_ws != channel || jobId != activeJobId) return;
         try {
           final j = jsonDecode(event.toString()) as Map<String, dynamic>;
           final type = j['type']?.toString();
@@ -407,6 +489,10 @@ class AppController extends ChangeNotifier {
             bool cloudUpdated = false;
             final replaceCloud = j['replace_cloud'] == true;
 
+            final focal = j['preview_focal'] as List?;
+            final lens = focal != null && focal.length == 2 && focal.every((n) => n is num && n.isFinite && n > 0)
+                ? (x: (focal[0] as num).toDouble(), y: (focal[1] as num).toDouble())
+                : pointCloud.previewFocal;
             final rawLatestMat = j['latest_pose_mat'] as List?;
             if (rawLatestMat != null && rawLatestMat.length >= 12) {
               _streamCurrentMat = rawLatestMat.take(12).map((v) => (v as num).toDouble()).toList();
@@ -414,8 +500,7 @@ class AppController extends ChangeNotifier {
             }
 
             if (replaceCloud) {
-              _streamXyz.clear();
-              _streamRgb.clear();
+              _livePoints.clear();
               final allKfs = j['all_keyframes'] as List?;
               if (allKfs != null) {
                 _streamKfs
@@ -483,69 +568,27 @@ class AppController extends ChangeNotifier {
             final pr = j['point_batch_rgb'] as List?;
             final hasNewPoints = px != null && pr != null && px.isNotEmpty;
             if (hasNewPoints) {
-              const int maxStreamFloats = 300000; // 100,000 crisp live display points
-              if (replaceCloud) {
-                _streamAccumulatedPoints = px.length ~/ 3;
-              } else {
-                _streamAccumulatedPoints += px.length ~/ 3;
-              }
-
-              // Reservoir-style 2x thinning when approaching live display cap so new keyframes
-              // ALWAYS keep rendering continuously instead of freezing mid-sequence!
-              while (_streamXyz.length + px.length > maxStreamFloats && _streamXyz.length >= 6) {
-                final thinnedXyz = <double>[];
-                final thinnedRgb = <int>[];
-                for (int i = 0; i + 2 < _streamXyz.length; i += 6) {
-                  thinnedXyz.add(_streamXyz[i]);
-                  thinnedXyz.add(_streamXyz[i + 1]);
-                  thinnedXyz.add(_streamXyz[i + 2]);
-                  thinnedRgb.add(_streamRgb[i]);
-                  thinnedRgb.add(_streamRgb[i + 1]);
-                  thinnedRgb.add(_streamRgb[i + 2]);
-                }
-                _streamXyz
-                  ..clear()
-                  ..addAll(thinnedXyz);
-                _streamRgb
-                  ..clear()
-                  ..addAll(thinnedRgb);
-              }
-
-              for (final v in px) {
-                _streamXyz.add((v as num).toDouble());
-              }
-              for (final v in pr) {
-                _streamRgb.add((v as num).toInt());
-              }
+              _livePoints.append(px, pr);
+            }
+            if (hasNewPoints || cloudUpdated) {
+              final changed = hasNewPoints || replaceCloud;
               pointCloud = PointCloudBuffer(
-                xyz: Float32List.fromList(_streamXyz),
-                rgb: Uint8List.fromList(_streamRgb),
+                xyz: changed ? _livePoints.xyz : pointCloud.xyz,
+                rgb: changed ? _livePoints.rgb : pointCloud.rgb,
                 trajectory: List.of(_streamTraj),
                 keyframes: List.of(_streamKfs),
                 keyframeMats: List.of(_streamKfMats),
                 currentPoseMat: _streamCurrentMat,
-                totalOriginalPoints: _streamAccumulatedPoints,
-              );
-            } else if (cloudUpdated) {
-              // O(1) trajectory & keyframe update on tracking frames without copying point buffers
-              pointCloud = PointCloudBuffer(
-                xyz: pointCloud.xyz,
-                rgb: pointCloud.rgb,
-                trajectory: List.of(_streamTraj),
-                keyframes: List.of(_streamKfs),
-                keyframeMats: List.of(_streamKfMats),
-                currentPoseMat: _streamCurrentMat,
+                previewFocal: lens,
                 surveyPoints: pointCloud.surveyPoints,
                 georefAligned: pointCloud.georefAligned,
-                totalOriginalPoints: _streamAccumulatedPoints > 0
-                    ? _streamAccumulatedPoints
-                    : pointCloud.totalOriginalPoints,
+                totalOriginalPoints: _livePoints.count,
               );
             }
             // Immediate repaint for new point batches, rewind/replace, or pause state flips;
-            // throttle pure-tracking repaints to <=12 Hz so UI thread & GC stay smooth on long runs!
+            // throttle pure-tracking repaints to ~24 Hz so UI thread & GC stay smooth on long runs!
             final now = DateTime.now();
-            if (hasNewPoints || replaceCloud || (isPaused != prevPaused) || now.difference(_lastUiNotify).inMilliseconds >= 80) {
+            if (hasNewPoints || replaceCloud || (isPaused != prevPaused) || now.difference(_lastUiNotify).inMilliseconds >= 40) {
               _lastUiNotify = now;
               notifyListeners();
             }
@@ -556,12 +599,36 @@ class AppController extends ChangeNotifier {
             if (j['summary'] is Map) {
               lastSummary = SlamSummary.fromJson(Map<String, dynamic>.from(j['summary'] as Map));
             }
+            final autoBakePending = j['auto_bake_pending'] == true;
+            if (autoBakePending) {
+              isBaking = true;
+              bakeProgress = 0.04;
+              bakeMessage = '重建完成，正在自动烘焙三维贴图模型...';
+            }
             notifyListeners();
             unawaited(_fetchFinalOutputs(jobId));
+          } else if (type == 'bake_progress') {
+            isBaking = true;
+            bakeProgress = ((j['progress'] as num?)?.toDouble() ?? bakeProgress).clamp(0.0, 1.0);
+            bakeMessage = (j['message'] ?? '正在自动烘焙三维模型...').toString();
+            notifyListeners();
+          } else if (type == 'bake_completed') {
+            isBaking = false;
+            bakeProgress = 1.0;
+            bakeMessage = (j['message'] ?? '自动烘焙完成').toString();
+            notifyListeners();
+            unawaited(_fetchBakedMesh(jobId));
+          } else if (type == 'bake_error') {
+            isBaking = false;
+            bakeProgress = 0.0;
+            bakeMessage = '';
+            bannerMessage = '自动烘焙失败（稠密点云已保留）: ${j['message']}';
+            notifyListeners();
           } else if (type == 'error') {
             isRunning = false;
             isPaused = false;
             isRewinding = false;
+            isBaking = false;
             bannerMessage = '重建出错: ${j['message']}';
             notifyListeners();
           }
@@ -579,12 +646,99 @@ class AppController extends ChangeNotifier {
 
   Future<void> _fetchFinalOutputs(String jobId) async {
     try {
-      pointCloud = await api.getPointCloud(jobId, maxPoints: 120000);
-      demGrid = await api.getDem(jobId);
+      PointCloudBuffer cloud;
+      var previewOnly = false;
+      try {
+        cloud = await api.getPointCloudBinary(jobId, maxPoints: 0);
+        // Older engines clamp zero to one point. Never present that as the full map.
+        if (cloud.count < cloud.totalOriginalPoints) {
+          throw const FormatException('后端仅返回了部分点云');
+        }
+      } catch (_) {
+        if (activeJobId != jobId || isRunning) return;
+        previewOnly = true;
+        try {
+          cloud = await api.getPointCloudBinary(jobId, maxPoints: 1000000);
+        } catch (_) {
+          cloud = await api.getPointCloud(jobId, maxPoints: 180000);
+        }
+      }
+      if (activeJobId != jobId || isRunning) return;
+      pointCloud = cloud;
+      _livePoints.clear();
+      if (previewOnly && cloud.count < cloud.totalOriginalPoints) {
+        bannerMessage = '完整点云加载失败，暂时预览 ${cloud.count} / ${cloud.totalOriginalPoints} 点。仍可导出完整点云。';
+      }
+      notifyListeners();
+      final dem = await api.getDem(jobId);
+      if (activeJobId != jobId || isRunning) return;
+      demGrid = dem;
       await refreshSystemAndModels();
       notifyListeners();
     } catch (e) {
-      bannerMessage = '拉取三维结果失败: $e';
+      if (activeJobId != jobId || isRunning) return;
+      bannerMessage = '部分三维结果加载失败，仍可从导出中心保存完整点云。$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> _fetchBakedMesh(String jobId) async {
+    try {
+      final mesh = await api.getBakedMesh(jobId);
+      if (mesh != null && mesh.isNotEmpty) {
+        bakedMesh = mesh;
+        bakeRevision++;
+        bakeMessage =
+            '已自动烘焙：${mesh.triangleCount} 面 · ${mesh.texWidth}×${mesh.texHeight} 贴图（${mesh.elapsedSec.toStringAsFixed(1)}s）';
+        notifyListeners();
+      }
+    } catch (e) {
+      bannerMessage = '加载烘焙三维模型失败: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> triggerManualBake() async {
+    final id = activeJobId;
+    if (id == null || isRunning || isBaking) return;
+    try {
+      bannerMessage = null;
+      isBaking = true;
+      bakeProgress = 0.04;
+      bakeMessage = '正在启动三维贴图烘焙...';
+      notifyListeners();
+
+      await api.triggerBake(
+        id,
+        textureSize: jobConfig.bakeTextureSize,
+        method: jobConfig.bakeMethod,
+      );
+      _bakePollTimer?.cancel();
+      _bakePollTimer = Timer.periodic(const Duration(milliseconds: 600), (timer) async {
+        try {
+          final st = await api.getBakeStatus(id);
+          final status = (st['status'] ?? '').toString();
+          bakeProgress = ((st['progress'] as num?)?.toDouble() ?? bakeProgress).clamp(0.0, 1.0);
+          bakeMessage = (st['message'] ?? bakeMessage).toString();
+          if (status == 'done') {
+            timer.cancel();
+            isBaking = false;
+            bakeProgress = 1.0;
+            notifyListeners();
+            await _fetchBakedMesh(id);
+          } else if (status == 'error') {
+            timer.cancel();
+            isBaking = false;
+            bannerMessage = '烘焙失败: ${st['error'] ?? st['message']}';
+            notifyListeners();
+          } else {
+            notifyListeners();
+          }
+        } catch (_) {}
+      });
+    } catch (e) {
+      isBaking = false;
+      bannerMessage = '启动烘焙失败: $e';
       notifyListeners();
     }
   }
@@ -648,6 +802,7 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _ws?.sink.close();
     _modelPollTimer?.cancel();
+    _bakePollTimer?.cancel();
     engine.removeListener(_onEngineChanged);
     engine.dispose();
     super.dispose();

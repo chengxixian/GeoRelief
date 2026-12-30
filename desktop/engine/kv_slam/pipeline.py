@@ -13,7 +13,7 @@ import math
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -22,6 +22,9 @@ import numpy as np
 import torch
 
 from .backbones import GeometryBackbone, KVCache, create_backbone
+from .cache_window import CacheWindow
+from .compute import resolve_compute_device, is_hip
+from .reprojection import refine_poses
 from .config import KVSlamConfig
 from .geometry import (
     compute_match_stride,
@@ -40,14 +43,17 @@ from .georef import (
     ImuAttitudeModel,
     SurveyInputInfo,
     align_slam_to_georelief_enu,
+    video_pixel_aspect,
 )
 from .loop_closure import LoopClosureDetector
 from .pose_graph import Sim3FactorEdge, Sim3PoseGraph
 from .multiview import MultiViewFilter
+from .frame_plan import VideoFramePlan
 from .postprocess import (
-    DemGridResult, build_dem_from_pointcloud, clean_point_cloud, clean_point_cloud_gpu,
+    DemGridResult, build_dem_from_pointcloud, raw_depth_mask,
     sample_cloud_uniformly,
 )
+from .locality import local_candidates, local_radius, near_pose, plausible_recovery
 from .selector import (
     evaluate_geometric_support,
     evaluate_geometric_support_batch,
@@ -70,6 +76,8 @@ class KeyframeRecord:
     match_pts_dev: Optional[torch.Tensor] = None   # Pre-strided GPU float16/32 (Hs, Ws, 3) (~80KB)
     match_conf_dev: Optional[torch.Tensor] = None  # Pre-strided GPU float16/32 (Hs, Ws)
     pending_match_cpu: Optional[Tuple[torch.Tensor, torch.Tensor]] = None  # Produced by CPU async fusion worker
+    source_frame_idx: Optional[int] = None  # Native video frame, even inside a full-rate replay.
+    dense_extra_frames: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
 
@@ -90,6 +98,8 @@ class PipelineProgress:
     latest_pose: Optional[List[float]] = None     # [x, y, z]
     keyframe_pose: Optional[List[float]] = None   # [x, y, z] when a new keyframe is committed
     latest_pose_mat: Optional[List[float]] = None # 12-float orthonormal c2w [r00..tx, r10..ty, r20..tz]
+    # fx/width and fy/height for the preview frame, independent of JPEG scaling.
+    preview_focal: Optional[List[float]] = None
     keyframe_pose_mat: Optional[List[float]] = None
     point_batch_xyz: Optional[List[float]] = None # flattened [x,y,z,...] for incremental 3D view
     point_batch_rgb: Optional[List[int]] = None   # flattened [r,g,b,...]
@@ -99,6 +109,8 @@ class PipelineProgress:
     all_trajectory: Optional[List[List[float]]] = None
     preview_frame_jpeg_b64: Optional[str] = None  # Synchronized live input video frame (KV-SLAM paper split view)
     is_paused: bool = False
+    cache_limit: int = 0
+    dense_extra_frames: int = 0
     checkpoints: Optional[List[dict]] = None      # [{kf_id, index, frame_idx, time_s}, ...] for manual rewind
 
 
@@ -120,11 +132,116 @@ class PipelineResult:
     points_xyz: np.ndarray              # (N, 3) float32
     colors_rgb: np.ndarray              # (N, 3) uint8
     dem: Optional[DemGridResult] = None
+    baked_mesh: Optional[object] = None # BakedMeshResult once auto-baked or manually baked
     compute_device: str = ""
+    source_video_path: Optional[str] = None
+    source_image_paths: Optional[List[str]] = None
+    effective_video_rotation_deg: int = 0
+    video_frame_times_ms: Optional[List[float]] = None
+    video_stride: int = 1
+    video_auto_orientation: bool = True
     survey_points_enu: List[List[float]] = field(default_factory=list)
     rejected_outlier_count: int = 0
     rollback_count: int = 0
     reloc_count: int = 0
+    projection: str = "pinhole"
+    refinement_stats: dict = field(default_factory=dict)
+    raw_point_count: int = 0
+    valid_point_count: int = 0
+    cache_limit: int = 0
+    dense_extra_frames: int = 0
+
+
+def _sync_frame_poses(all_kf_ids, keyframes, world_poses, frame_timestamps_ms, frame_poses_world, tail_anchor):
+    """Interpolate optimized keyframes and carry their correction into the tracking tail."""
+    kf_sorted = sorted(all_kf_ids, key=lambda k: keyframes[k].timestamp_ms)
+    kf_ts = np.array([keyframes[k].timestamp_ms for k in kf_sorted], dtype=np.float64)
+    tail_id = kf_sorted[-1]
+    tail_correction = world_poses[tail_id] @ sim3_inv(tail_anchor)
+    synced_frames: List[np.ndarray] = []
+    for f_t, f_pose in zip(frame_timestamps_ms, frame_poses_world):
+        pos_i = int(np.searchsorted(kf_ts, f_t))
+        if pos_i <= 0:
+            synced_frames.append(world_poses[kf_sorted[0]].copy())
+        elif pos_i >= len(kf_sorted):
+            # Preserve the tracked motion relative to the corrected final keyframe.
+            # Do not snap a long valid tail back to its start on reaching a fixed radius.
+            corrected = tail_correction @ f_pose
+            previous = synced_frames[-1] if synced_frames else world_poses[tail_id]
+            if not near_pose(corrected, previous, 0.35):
+                corrected = previous.copy()
+            synced_frames.append(corrected)
+        else:
+            k0, k1 = kf_sorted[pos_i - 1], kf_sorted[pos_i]
+            t0_k, t1_k = float(kf_ts[pos_i - 1]), float(kf_ts[pos_i])
+            a = float(np.clip((f_t - t0_k) / max(t1_k - t0_k, 1e-6), 0.0, 1.0))
+            s0, R0, p0 = sim3_to_sRt(world_poses[k0])
+            s1, R1, p1 = sim3_to_sRt(world_poses[k1])
+            s_i = s0 * ((s1 / max(s0, 1e-6)) ** a)
+            R_i = R0 @ so3_exp(a * so3_log(R0.T @ R1))
+            p_i = (1.0 - a) * p0 + a * p1
+            synced_frames.append(sim3_from_sRt(s_i, R_i, p_i))
+    return synced_frames
+
+
+def _pgo_update_is_continuous(before, after, ids, *, loop: bool) -> bool:
+    """Reject discontinuities at the pinned window boundary as well as unstable Sim(3) scales."""
+    if before.keys() != after.keys() or any(k not in before for k in ids):
+        return False
+    for kid, updated in after.items():
+        if not np.isfinite(updated).all():
+            return False
+        s_old, _, t_old = sim3_to_sRt(before[kid])
+        s_new, _, t_new = sim3_to_sRt(updated)
+        if not 0.65 <= s_new / max(s_old, 1e-6) <= 1.55:
+            return False
+        if not loop and np.linalg.norm(t_new - t_old) > 0.65:
+            return False
+    if len(ids) < 2:
+        return True
+    old_step = np.diff(np.array([before[k][:3, 3] for k in ids]), axis=0)
+    new_step = np.diff(np.array([after[k][:3, 3] for k in ids]), axis=0)
+    old_len = np.linalg.norm(old_step, axis=1)
+    # Allow a coherent drift correction, including large global loop translations.
+    # A single jump must not be hidden by small absolute per-pose displacements.
+    typical = max(float(np.median(old_len)), 1e-4)
+    limit = old_len * (2.0 if loop else 1.6) + 1.25 * typical
+    return bool(np.all(np.linalg.norm(new_step, axis=1) <= limit))
+
+
+def _fused_intrinsic(pointmap, intrinsic):
+    """Recover effective focal lengths after averaging pointmaps with different intrinsics.
+
+    Keep the original principal point. Only accept a coherent, well-supported
+    pinhole fit that measurably improves the fused map's reprojection.
+    """
+    if intrinsic is None or not np.isfinite(intrinsic).all():
+        return intrinsic
+    K = np.array(intrinsic, dtype=np.float64, copy=True)
+    h, w = pointmap.shape[:2]
+    stride = max(1, min(h, w) // 60)
+    pm = pointmap[::stride, ::stride]
+    v, u = np.indices(pm.shape[:2]) * stride + 0.5
+    valid = np.isfinite(pm).all(axis=2) & (pm[..., 2] > 0.05)
+    for axis, pix, size in ((0, u, w), (1, v, h)):
+        offset = pix - K[axis, 2]
+        use = valid & (np.abs(offset) > 0.1 * size) & (np.abs(pm[..., axis]) > 1e-6)
+        if np.count_nonzero(use) < 100 or K[axis, axis] <= 0:
+            continue
+        rays = pm[..., axis][use] / pm[..., 2][use]
+        estimate = np.median(offset[use] / rays)
+        if not 0.85 <= estimate / K[axis, axis] <= 1.15:
+            continue
+        old = np.median(np.abs(K[axis, axis] * rays - offset[use]))
+        new = np.median(np.abs(estimate * rays - offset[use]))
+        if new < 0.5 and new + 0.1 < old * 0.5:
+            K[axis, axis] = estimate
+    return K
+
+
+def _height_agrees(visual_m: float, measured_m: float) -> bool:
+    """A conflicting absolute altitude must not pull a local window off the visual map."""
+    return abs(visual_m - measured_m) <= max(0.55, 0.4 * max(abs(visual_m), abs(measured_m)))
 
 
 def _pose_to_mat12(T: np.ndarray) -> List[float]:
@@ -185,12 +302,24 @@ def _apply_cw_rotation(bgr: np.ndarray, rot_deg: int) -> np.ndarray:
     return bgr
 
 
+def _input_size(h: int, w: int, cfg: KVSlamConfig, *, pixel_aspect: float = 1.0):
+    if cfg.backbone == "panovggt":
+        from .panorama import pano_size
+        return pano_size(h, w, cfg.pixel_budget, pixel_aspect=pixel_aspect)
+    return compute_resized_dims(h, w, cfg.pixel_budget, cfg.patch_size)
+
+
 def _iter_input_frames(
     input_info: SurveyInputInfo,
     cfg: KVSlamConfig,
     start_frame_idx: int = 0,
+    decode_settings: Optional[dict] = None,
+    *,
+    after_raw: Optional[int] = None,
+    skip_frames: int = 0,
+    dense_seconds: int = 0,
 ) -> Tuple[int, Tuple[int, int], Iterator[Tuple[int, float, np.ndarray]]]:
-    """Yield (frame_idx, t_rel_ms, rgb_uint8_resized) from video or image sequence (supports instant seek)."""
+    """Yield logical frame index, source timestamp and resized RGB from a video or image sequence."""
     start_idx = max(0, int(start_frame_idx))
     user_rot = int(getattr(cfg, "video_rotation_deg", 0) or 0) % 360
     if user_rot not in (0, 90, 180, 270):
@@ -212,29 +341,49 @@ def _iter_input_frames(
             fps = 30.0
         total_raw = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         stride = max(1, int(round(fps / cfg.target_fps))) if cfg.target_fps > 0 else 1
-        est_total = max(1, total_raw // stride) if total_raw > 0 else 0
+        plan = VideoFramePlan.create(
+            start_idx, stride, fps, after_raw=after_raw, skip=skip_frames, dense_seconds=dense_seconds,
+            timestamps=input_info.video_frame_times_ms, total_raw=total_raw,
+        )
+        if decode_settings is not None:
+            decode_settings.update(rotation=final_rot, stride=stride, plan=plan,
+                                   auto=base_override is None or not hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"))
+        est_total = plan.total(total_raw)
         if cfg.max_frames > 0 and est_total > cfg.max_frames:
             est_total = cfg.max_frames
-        new_h, new_w = compute_resized_dims(orig_h, orig_w, cfg.pixel_budget, cfg.patch_size)
-        start_raw = start_idx * stride
-        if start_raw > 0:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_raw))
+        try:
+            sar = 1.0
+            if cfg.backbone == "panovggt":
+                # Prefer the inspection probe, as a hardware decoder may omit SAR.
+                sar = input_info.video_pixel_aspect or video_pixel_aspect(cap, base_override)
+                if user_rot in (90, 270):
+                    sar = 1.0 / sar
+            # Resize directly to the model's square-pixel grid once in the reader.
+            new_h, new_w = _input_size(orig_h, orig_w, cfg, pixel_aspect=sar)
+        except ValueError:
+            cap.release()
+            raise
+        # FFmpeg seeks by average FPS even for VFR videos. It can silently return
+        # the preceding image while POS_FRAMES reports the requested index.
+        # Count decoded source frames from the start, without retrieving skipped RGB.
 
         def _gen():
             q: "queue.Queue[Optional[Tuple[int, float, np.ndarray]]]" = queue.Queue(maxsize=12)
             stop_ev = threading.Event()
 
+            errors: List[Exception] = []
+
             def _reader() -> None:
-                raw_idx = start_raw
+                raw_idx = 0
                 yielded = start_idx
                 vf_times = input_info.video_frame_times_ms
                 last_pts_ms = -1.0
                 try:
                     while not stop_ev.is_set():
-                        if cfg.max_frames > 0 and yielded >= cfg.max_frames:
+                        if (cfg.max_frames > 0 and yielded >= cfg.max_frames) or (total_raw > 0 and yielded >= est_total):
                             break
                         # Use cap.grab() on skipped stride frames so we avoid decoding/copying 2/3 of frames!
-                        if raw_idx % stride != 0:
+                        if raw_idx < plan.source_index(yielded):
                             if not cap.grab():
                                 break
                             raw_idx += 1
@@ -269,12 +418,25 @@ def _iter_input_frames(
                         if cfg.max_frames > 0 and yielded >= cfg.max_frames:
                             break
                         raw_idx += 1
+                    # A decoder can return False on allocation/IO failure, just like EOF.
+                    # Only report EOF if the next requested sample is outside the source.
+                    if (not stop_ev.is_set() and total_raw > 0 and yielded < est_total
+                            and plan.source_index(yielded) < total_raw):
+                        raise RuntimeError(
+                            f"视频解码提前中断，源帧 {raw_idx + 1}/{total_raw}。请检查系统可用内存和视频完整性，"
+                            "必要时调低缓存帧数后重试。"
+                        )
+                except Exception as exc:
+                    errors.append(exc)
                 finally:
                     cap.release()
-                    try:
-                        q.put(None, timeout=1.0)
-                    except queue.Full:
-                        pass
+                    # A pause near EOF can leave a full queue for minutes. Never lose the sentinel.
+                    while not stop_ev.is_set():
+                        try:
+                            q.put(None, timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
 
             th = threading.Thread(target=_reader, daemon=True, name="kvslam-video-prefetch")
             th.start()
@@ -282,6 +444,8 @@ def _iter_input_frames(
                 while True:
                     item = q.get()
                     if item is None:
+                        if errors:
+                            raise errors[0]
                         break
                     yield item
             finally:
@@ -299,21 +463,27 @@ def _iter_input_frames(
     paths = input_info.image_paths
     if cfg.max_frames > 0:
         paths = paths[: cfg.max_frames]
+    if not paths:
+        raise ValueError("未找到可以处理的视频或图片")
     first = cv2.imread(paths[0])
     if first is None:
         raise RuntimeError(f"无法读取首帧图像: {paths[0]}")
     if user_rot != 0:
         first = _apply_cw_rotation(first, user_rot)
-    new_h, new_w = compute_resized_dims(first.shape[0], first.shape[1], cfg.pixel_budget, cfg.patch_size)
+    new_h, new_w = _input_size(first.shape[0], first.shape[1], cfg)
 
     def _gen_imgs():
         for idx in range(start_idx, len(paths)):
             img_path = paths[idx]
             bgr = cv2.imread(img_path)
             if bgr is None:
+                if cfg.backbone == "panovggt":
+                    raise ValueError(f"全景图片读取失败 {img_path}")
                 continue
             if user_rot != 0:
                 bgr = _apply_cw_rotation(bgr, user_rot)
+            if cfg.backbone == "panovggt":
+                _input_size(bgr.shape[0], bgr.shape[1], cfg)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             if rgb.shape[0] != new_h or rgb.shape[1] != new_w:
                 rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
@@ -324,23 +494,6 @@ def _iter_input_frames(
 
 def _frame_to_tensor(rgb_u8: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(rgb_u8).permute(2, 0, 1).float().div_(255.0)
-
-
-def resolve_compute_device(pref: str) -> torch.device:
-    """Resolve user compute device preference ('auto' | 'cuda' | 'cpu') to a torch.device."""
-    norm = (pref or "auto").strip().lower()
-    if norm == "cpu":
-        return torch.device("cpu")
-    if norm == "cuda":
-        if not torch.cuda.is_available():
-            raise RuntimeError(
-                "当前环境未检测到可用的 NVIDIA CUDA GPU，请切换为 CPU 或自动模式，"
-                "或在首次引导中安装 CUDA 加速版 PyTorch。"
-            )
-        return torch.device("cuda")
-    if norm == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    raise ValueError(f"不支持的计算设备选项: {pref}（可选: auto / cuda / cpu）")
 
 
 def _encode_preview_jpeg(rgb_u8: np.ndarray, max_width: int = 440) -> Optional[str]:
@@ -434,23 +587,29 @@ class _CpuPointmapFusionWorker:
 
         scaled_new = new_p * np.float32(s_i)
         depth_ok = np.abs(scaled_new[..., 2] - z_old) <= np.float32(self._depth_rel) * np.maximum(z_old, np.float32(1e-4))
-        dot_p = np.sum(old_p * scaled_new, axis=-1)
-        sq_old = np.sum(old_p * old_p, axis=-1)
-        sq_new = np.sum(scaled_new * scaled_new, axis=-1)
+        # Avoid three full H×W×3 temporaries and repeated boolean gathers.
+        # Accumulate in XYZ order, matching the original float32 reductions.
+        def dot(a, b):
+            return a[...,0]*b[...,0] + a[...,1]*b[...,1] + a[...,2]*b[...,2]
+        dot_p = dot(old_p, scaled_new)
+        sq_old = dot(old_p, old_p)
+        sq_new = dot(scaled_new, scaled_new)
         ray_ok = (dot_p > 0.0) & (dot_p * dot_p >= np.float32(self._cos2) * sq_old * sq_new)
-
         accept = valid & depth_ok & ray_ok
         if not np.any(accept):
             return
 
-        w_n = new_w[accept]
-        W_o = W_acc[accept]
-        W_new = W_o + w_n
-        cnt = obs_arr[accept].astype(np.float32)
-        old_p[accept] = (W_o[:, None] * old_p[accept] + w_n[:, None] * scaled_new[accept]) / np.maximum(W_new[:, None], 1e-6)
-        W_acc[accept] = W_new
-        old_w[accept] = (old_w[accept] * cnt + w_n) / (cnt + 1.0)
-        obs_arr[accept] = np.minimum(obs_arr[accept].astype(np.int32) + 1, 32000).astype(np.int16)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            w_total = W_acc + new_w
+            denom = np.maximum(w_total, np.float32(1e-6))
+            count_f = obs_arr.astype(np.float32)
+            for channel in range(3):
+                prev = old_p[..., channel]
+                mixed = W_acc * prev + new_w * scaled_new[..., channel]
+                np.divide(mixed, denom, out=prev, where=accept)
+            np.copyto(W_acc, w_total, where=accept)
+            np.divide(old_w * count_f + new_w, count_f + 1.0, out=old_w, where=accept)
+            np.copyto(obs_arr, np.minimum(count_f + 1, 32000).astype(np.int16), where=accept)
 
         pts_t = torch.from_numpy(old_p)
         conf_t = torch.from_numpy(old_w)
@@ -510,7 +669,7 @@ class _AsyncProgressDispatcher:
         )
         if not is_critical:
             now = time.perf_counter()
-            if self._q.qsize() >= 3 or (now - self._last_noncrit_ts) < 0.12:
+            if self._q.qsize() >= 3 or (now - self._last_noncrit_ts) < 1.0 / 24:
                 return
             self._last_noncrit_ts = now
         rgb_copy = rgb_u8.copy() if rgb_u8 is not None else None
@@ -822,13 +981,15 @@ class KVSlamPipeline:
     """Implements KV-SLAM (Sec. 3 & 8) with GeoRelief georeferencing and streaming callbacks."""
 
     def __init__(self, cfg: KVSlamConfig, backbone: Optional[GeometryBackbone] = None) -> None:
-        self.cfg = cfg
+        self.cfg = replace(cfg)
+        self._initial_cache = cfg.k, cfg.n_pool
         if backbone is not None:
             self.device = backbone.device
         else:
             self.device = resolve_compute_device(cfg.device)
         if self.device.type == "cuda" and torch.cuda.is_available():
-            self.device_label = f"GPU ({torch.cuda.get_device_name(0)})"
+            backend = "ROCm" if is_hip() else "CUDA"
+            self.device_label = f"GPU {backend} ({torch.cuda.get_device_name(0)})"
         else:
             self.device_label = "CPU"
         self.backbone = backbone
@@ -837,7 +998,7 @@ class KVSlamPipeline:
         self._pause_event.set()
         self._is_paused = False
         self._ctrl_lock = threading.Lock()
-        self._pending_rewind: Optional[Tuple[int, int]] = None  # (target_kf_id, skip_frames)
+        self._pending_rewind: Optional[Tuple[int, int, int]] = None  # (target_kf_id, skip_frames, dense_seconds)
         self._checkpoints_snapshot: List[dict] = []
 
     @property
@@ -859,10 +1020,10 @@ class KVSlamPipeline:
             self._is_paused = False
             self._pause_event.set()
 
-    def request_rewind(self, target_kf_id: int, skip_frames: int = 0) -> None:
+    def request_rewind(self, target_kf_id: int, skip_frames: int = 0, dense_seconds: int = 0) -> None:
         """Schedule manual rewind to a healthy keyframe checkpoint (executes immediately even while paused!)."""
         with self._ctrl_lock:
-            self._pending_rewind = (int(target_kf_id), max(0, int(skip_frames)))
+            self._pending_rewind = (int(target_kf_id), max(0, int(skip_frames)), min(20, max(0, int(dense_seconds))))
 
     def get_checkpoints(self) -> List[dict]:
         with self._ctrl_lock:
@@ -1363,16 +1524,35 @@ class KVSlamPipeline:
         progress_cb: Optional[Callable[[PipelineProgress], None]] = None,
     ) -> PipelineResult:
         self._cancel_requested = False
-        t0 = time.perf_counter()
+        dispatcher = _AsyncProgressDispatcher(progress_cb, lambda: self.device_label, self.cfg.tau_conf)
+        try:
+            if self.cfg.backbone == "panovggt":
+                from .panorama import run_panorama
+                return run_panorama(self, input_info, dispatcher, progress_cb is not None)
+            return self._run_scan(input_info, dispatcher, progress_cb is not None)
+        finally:
+            # A failed decode must not leave a preview worker holding keyframes and callbacks.
+            dispatcher.close()
 
-        progress_dispatcher = _AsyncProgressDispatcher(progress_cb, lambda: self.device_label, self.cfg.tau_conf)
-        fusion_worker = _CpuPointmapFusionWorker(self.cfg.fusion_depth_rel, self.cfg.fusion_ray_deg)
+    def _run_scan(
+        self, input_info: SurveyInputInfo, progress_dispatcher: _AsyncProgressDispatcher,
+        preview_enabled: bool,
+    ) -> PipelineResult:
+        t0 = time.perf_counter()
+        dense_extra = 0
 
         def _emit(
             prog: PipelineProgress,
             rgb_u8: Optional[np.ndarray] = None,
             cloud_task: Optional[Tuple[str, object]] = None,
         ) -> None:
+            if prog.latest_pose_mat is not None and rgb_u8 is not None and all_kf_ids:
+                K = keyframes[all_kf_ids[-1]].intrinsic
+                if K is not None and np.isfinite(K).all() and min(K[0, 0], K[1, 1]) > 0:
+                    h, w = rgb_u8.shape[:2]
+                    prog.preview_focal = [float(K[0, 0])/w, float(K[1, 1])/h]
+            prog.cache_limit = self.cfg.k
+            prog.dense_extra_frames = dense_extra
             progress_dispatcher.emit(prog, rgb_u8=rgb_u8, cloud_task=cloud_task)
 
         def _sync_pending_match_caches() -> bool:
@@ -1449,23 +1629,34 @@ class KVSlamPipeline:
                 dtype_name=self.cfg.dtype,
                 hf_endpoint=self.cfg.hf_endpoint,
                 allow_noncommercial=self.cfg.allow_noncommercial_models,
+                enable_loop_vggt=self.cfg.enable_loop_vggt,
+                loop_vggt_k=self.cfg.loop_vggt_k,
+            )
+        elif hasattr(self.backbone, "set_loop_config"):
+            from .backbones.loop_vggt import resolve_loop_config
+            self.backbone.set_loop_config(
+                resolve_loop_config(self.cfg.backbone, self.cfg.enable_loop_vggt, self.cfg.loop_vggt_k)
             )
 
         qmode = getattr(self.backbone, "quantization_mode", None)
         if qmode == "fp8_e4m3fn" and "FP8" not in self.device_label:
             self.device_label = f"{self.device_label} · FP8"
+        lcfg = getattr(self.backbone, "loop_config", None)
+        if lcfg is not None and getattr(lcfg, "active", False) and "Loop" not in self.device_label:
+            self.device_label = f"{self.device_label} · Loop K={lcfg.stages}"
 
-        # Heavy 1B+ 72-layer ViT backbones: bound active KV window to k=6 so 8 GB GPUs
-        # never spill into WDDM Shared Memory and multi-view global attention stays fast.
-        if self.cfg.backbone in ("vggt-omega", "vggt-1b", "pi3x") and self.cfg.k > 6:
-            self.cfg.k = 6
-            self.cfg.n_pool = min(self.cfg.n_pool, 12)
+        self.cfg.k, self.cfg.n_pool = self._initial_cache
         # VGGT-Omega uses DINOv3 patch_size=16 (unlike DA3/VGGT-1B patch_size=14)
         if self.cfg.backbone == "vggt-omega":
             self.cfg.patch_size = 16
 
-        total_est, image_size, frame_iter = _iter_input_frames(input_info, self.cfg)
+        decode_settings = {}
+        total_est, image_size, frame_iter = _iter_input_frames(input_info, self.cfg, decode_settings=decode_settings)
         pose_graph = Sim3PoseGraph(huber_delta=self.cfg.huber_delta)
+        window = CacheWindow(self.cfg, self.device, image_size)
+        # Bootstrap is a joint solve pinned to the first camera, so keep its
+        # length stable across a rewind and respect the initial memory budget.
+        init_goal = max(2, min(self.cfg.init_keyframes, self.cfg.k))
         loop_detector = LoopClosureDetector(self.cfg, self.device)
 
         keyframes: Dict[int, KeyframeRecord] = {}
@@ -1529,15 +1720,23 @@ class KVSlamPipeline:
         frames_after_last_kf = 999
         post_kf_bad_streak = 0
         next_kf_id = 0
-        is_8gb_gpu = (
-            self.device.type == "cuda"
-            and torch.cuda.get_device_properties(self.device).total_memory <= 9.0 * (1024 ** 3)
-        )
-
         def _maybe_defrag_vram() -> None:
-            # Prevent Windows WDDM Shared GPU Memory thrashing on 8 GB cards over long 700+ frame runs
-            if is_8gb_gpu and torch.cuda.memory_reserved(self.device) > 4.2 * (1024 ** 3):
+            if self.device.type != "cuda":
+                return
+            # Keep reusable allocator blocks unless the device is genuinely under pressure.
+            reserved = torch.cuda.memory_reserved(self.device)
+            if (reserved > 0.80 * torch.cuda.get_device_properties(self.device).total_memory
+                    and reserved - torch.cuda.memory_allocated(self.device) > 512 * 1024 ** 2):
                 torch.cuda.empty_cache()
+
+        def _build_window(ids: List[int], current: Optional[torch.Tensor] = None, *, ranked=False):
+            def build(selected):
+                images = [keyframes[k].image_rgb_01 for k in selected]
+                if current is not None:
+                    images.append(current)
+                return self.backbone.build_cache(torch.stack(images, dim=0))
+
+            return window.build(ids, build, append_current=current is not None, recent_first=ranked)
 
         frame_timestamps_ms: List[float] = []
         frame_poses_world: List[np.ndarray] = []
@@ -1546,6 +1745,7 @@ class KVSlamPipeline:
 
         # Cached GPU tensors for zero-copy, single-sync batched support tracking
         active_gpu_dirty = True
+        support_ids: List[int] = []
         active_ref_poses_gpu64: Optional[torch.Tensor] = None
         active_ref_pts_stack: Optional[torch.Tensor] = None
         active_ref_conf_stack: Optional[torch.Tensor] = None
@@ -1555,11 +1755,14 @@ class KVSlamPipeline:
             nonlocal active_gpu_dirty, active_ref_poses_gpu64, active_ref_pts_stack, active_ref_conf_stack, T_wl_gpu64
             if not active_gpu_dirty or not active_ids:
                 return
+            # The KV cache can outlive a turn. Only local frames may vote to continue tracking.
+            allowed = local_candidates(all_kf_ids, world_poses, self.cfg)
+            support_ids[:] = [k for k in active_ids if k in allowed] or [all_kf_ids[-1]]
             active_ref_poses_gpu64 = torch.from_numpy(
-                np.stack([world_poses[k] for k in active_ids], axis=0).astype(np.float64)
+                np.stack([world_poses[k] for k in support_ids], axis=0).astype(np.float64)
             ).to(device=self.device, non_blocking=True)
-            active_ref_pts_stack = torch.stack([keyframes[k].match_pts_dev for k in active_ids], dim=0)
-            active_ref_conf_stack = torch.stack([keyframes[k].match_conf_dev for k in active_ids], dim=0)
+            active_ref_pts_stack = torch.stack([keyframes[k].match_pts_dev for k in support_ids], dim=0)
+            active_ref_conf_stack = torch.stack([keyframes[k].match_conf_dev for k in support_ids], dim=0)
             T_wl_gpu64 = torch.from_numpy(T_world_local.astype(np.float64)).to(device=self.device, non_blocking=True)
             active_gpu_dirty = False
 
@@ -1579,16 +1782,25 @@ class KVSlamPipeline:
             desc = loop_detector.compute_descriptor(img_cpu, raw_desc)
             H_kf, W_kf = pts_t.shape[0], pts_t.shape[1]
             ms = compute_match_stride(H_kf, W_kf)
-            match_pts_dev = pts_t[::ms, ::ms].detach().float().to(device=self.device, non_blocking=True)
-            match_conf_dev = conf_t[::ms, ::ms].detach().float().to(device=self.device, non_blocking=True)
+            # A strided tensor view would keep the entire multi-frame GPU output alive.
+            match_pts_dev = pts_t[::ms, ::ms].detach().float().contiguous().to(device=self.device, non_blocking=True)
+            match_conf_dev = conf_t[::ms, ::ms].detach().float().contiguous().to(device=self.device, non_blocking=True)
             p_cpu = pts_cpu if pts_cpu is not None else pts_t.detach().float().cpu()
             c_cpu = conf_cpu if conf_cpu is not None else conf_t.detach().float().cpu()
+            # A keyframe can outlive its support window. Never pin all the
+            # other cameras' depth maps through a single row of a joint output.
+            if p_cpu.untyped_storage().nbytes() > p_cpu.numel()*p_cpu.element_size():
+                p_cpu = p_cpu.clone()
+            if c_cpu.untyped_storage().nbytes() > c_cpu.numel()*c_cpu.element_size():
+                c_cpu = c_cpu.clone()
             i_np = intr_np if intr_np is not None else (intr_t.detach().float().cpu().numpy() if intr_t is not None else None)
             if i_np is None:
                 i_np = _validated_intrinsics(p_cpu, c_cpu, self.cfg.tau_conf)
             kf = KeyframeRecord(
                 kf_id=kf_id,
                 frame_idx=f_idx,
+                source_frame_idx=decode_settings["plan"].source_index(f_idx) if input_info.video_path else f_idx,
+                dense_extra_frames=dense_extra,
                 timestamp_ms=t_ms,
                 image_rgb_01=img_cpu.detach().float().cpu(),
                 pointmap=p_cpu,
@@ -1627,7 +1839,11 @@ class KVSlamPipeline:
             return kid
 
         def _is_sensor_auth() -> bool:
-            return imu_attitude is not None and imu_attitude.calibrated
+            return (
+                imu_attitude is not None
+                and imu_attitude.calibrated
+                and (not getattr(imu_attitude, "yaw_corrupted", False))
+            )
 
         def _authoritative_imu_rot(
             ref_pose_w: np.ndarray,
@@ -1651,9 +1867,12 @@ class KVSlamPipeline:
             dR_rel = imu_attitude.query_relative_rot(ref_t_ms, cur_t_ms)
             _, R_ref_w, _ = sim3_to_sRt(ref_pose_w)
 
-            # During a legacy indoor magnetometer spike (>180 deg/s compass jump), trust visual yaw + exact gravity!
-            if (not yaw_clean) and visual_R_w is not None:
-                return imu_attitude.lock_rot_to_gravity(visual_R_w, cur_t_ms)
+            # When legacy compass yaw is corrupted (gimbal-lock or magnetometer spikes), NEVER feed
+            # corrupted azimuth into orientation! Return visual yaw + exact gravity lock (or None).
+            if not yaw_clean:
+                if visual_R_w is not None:
+                    return imu_attitude.lock_rot_to_gravity(visual_R_w, cur_t_ms)
+                return None
 
             if R_abs is None and dR_rel is None:
                 return None
@@ -1747,32 +1966,25 @@ class KVSlamPipeline:
 
             ang_spd = imu_attitude.query_angular_speed_deg_s(ref_t_ms, cur_t_ms) if imu_attitude is not None else 0.0
             # Humans slow translational velocity sharply during fast in-place turns (>35 deg/s)
-            turn_damp = 0.20 if ang_spd > 40.0 else (0.55 if ang_spd > 20.0 else 0.85)
+            turn_damp = 0.15 if ang_spd > 40.0 else (0.40 if ang_spd > 20.0 else 0.60)
             dt_world = v_world_ema * (dt_s * turn_damp)
-            max_step_w = max(med_kf_s * 1.8, 0.35)
+            max_step_w = max(med_kf_s * 1.15, 0.22)
             norm_v = float(np.linalg.norm(dt_world))
             if norm_v > max_step_w:
                 dt_world = dt_world * (max_step_w / norm_v)
 
             if imu_attitude is not None and imu_attitude.calibrated:
+                # Never inject noisy (+/-3-5m) raw smartphone GNSS horizontal jumps into single-frame
+                # translation (causes multi-meter staircase/wall splits!); rely only on smooth barometer delta.
                 m_per_u = _refresh_live_m_per_unit()
                 p0 = imu_attitude.query_sensor_pos_enu(ref_t_ms)
                 p1 = imu_attitude.query_sensor_pos_enu(cur_t_ms)
                 if m_per_u is not None and p0 is not None and p1 is not None:
-                    e0, n0, z0, h0, g0 = p0
-                    e1, n1, z1, h1, g1 = p1
-                    d_enu = np.array([e1 - e0, n1 - n0, z1 - z0], dtype=np.float64)
-                    if g0 and g1 and max(h0, h1) <= 5.5 and float(np.linalg.norm(d_enu)) <= 4.0 * dt_s + 1.0:
-                        # Clean outdoor GNSS + Baro step mapped directly into SLAM world via R_world_enu!
-                        dt_enu_w = (imu_attitude.R_world_enu @ d_enu) / max(m_per_u, 1e-4)
-                        dt_world = 0.65 * dt_enu_w + 0.35 * dt_world
-                    else:
-                        # Indoors: lock vertical component to crisp barometer altitude delta!
-                        dz_m = z1 - z0
-                        if abs(dz_m) <= 2.5 * dt_s + 0.5:
-                            g_u = imu_attitude.g_world
-                            dt_horiz = dt_world - float(np.dot(dt_world, g_u)) * g_u
-                            dt_world = dt_horiz + (dz_m / max(m_per_u, 1e-4)) * g_u
+                    dz_m = p1[2] - p0[2]
+                    if abs(dz_m) <= 2.2 * dt_s + 0.4:
+                        g_u = imu_attitude.g_world
+                        dt_horiz = dt_world - float(np.dot(dt_world, g_u)) * g_u
+                        dt_world = dt_horiz + (dz_m / max(m_per_u, 1e-4)) * g_u
 
             return (R_ref_l.T @ dt_world) / max(s_ref_l, 1e-6)
 
@@ -1854,7 +2066,7 @@ class KVSlamPipeline:
                 max_rot_refine_deg=2.5 if (imu_attitude is not None and imu_attitude.is_high_rate) else 4.5,
             )
 
-            max_step_cam = max(med_kf_s * 4.5, 1.20) / max(s_ref_l, 1e-4)
+            max_step_cam = max(med_kf_s * 4.5, 0.32) / max(s_ref_l, 1e-4)
             aligned_ok = (ov_frac >= 0.08) and (med_err <= 0.28) and (float(np.linalg.norm(dt_cam)) <= max_step_cam)
 
             if aligned_ok:
@@ -1872,23 +2084,23 @@ class KVSlamPipeline:
                 mode_note = f"传感器姿态锁定·点图对齐(重叠{ov_frac*100:.0f}%)"
                 sensor_lock_count += 1
             else:
-                # Zero-overlap rapid turn / blank wall -> clean single-view anchor with EXACT recorded IMU pose!
+                # Zero-overlap rapid turn / blank wall / textureless ground tiles:
+                # NEVER wildly extrapolate scale or large blind jumps; clamp translation tightly and
+                # preserve multi-view anchor context so KV-Cache does not collapse to 1-2 views!
                 del pair_res
                 c1_res = self.backbone.build_cache(torch.cat([img_cur_b, img_cur_b], dim=0))
                 c1_poses_np = c1_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
                 c1_pts_cpu = c1_res.pointmaps[0].detach().float().cpu()
                 c1_conf_cpu = c1_res.confidences[0].detach().float().cpu()
                 c1_intr_np = c1_res.intrinsics[0].detach().float().cpu().numpy() if c1_res.intrinsics is not None else None
-                # Match single-view median depth conservatively to previous healthy KF depth scale
-                z_c1 = c1_pts_cpu[..., 2].numpy()
-                ok_c1 = np.isfinite(z_c1) & (z_c1 > 0.08) & (c1_conf_cpu.numpy() >= self.cfg.tau_conf)
-                ok_r0 = np.isfinite(r0_z) & (r0_z > 0.08) & (ref_cf_np >= self.cfg.tau_conf)
-                if int(ok_c1.sum()) >= 32 and int(ok_r0.sum()) >= 32:
-                    s_dep = float(np.clip(np.median(r0_z[ok_r0]) / max(float(np.median(z_c1[ok_c1])), 1e-3), 0.70, 1.45))
-                else:
-                    s_dep = 1.0
-                s_cur_w = s_ref_l * (0.5 * s_dep + 0.5 * 1.0)
-                t_cur_w = pos_ref_l + s_ref_l * (R_ref_l @ dt_prior)
+                # Freeze metric scale conservatively during zero-overlap bridges (prevents ground-tile scale blowup)
+                s_cur_w = s_ref_l
+                dt_blind = dt_prior.copy()
+                blind_cap = max(med_kf_s * 0.35, 0.08) / max(s_ref_l, 1e-4)
+                dt_blind_n = float(np.linalg.norm(dt_blind))
+                if dt_blind_n > blind_cap:
+                    dt_blind = dt_blind * (blind_cap / dt_blind_n)
+                t_cur_w = pos_ref_l + s_ref_l * (R_ref_l @ dt_blind)
                 new_pose_w = sim3_from_sRt(s_cur_w, R_target_w, t_cur_w)
 
                 new_kid = _alloc_kf_id()
@@ -1899,11 +2111,37 @@ class KVSlamPipeline:
                     None, c1_res.descriptors[0],
                     pts_cpu=c1_pts_cpu, conf_cpu=c1_conf_cpu, intr_np=c1_intr_np,
                 )
-                kv_cache = c1_res.kv_cache
-                active_ids = [new_kid]
-                active_local_poses = {new_kid: c1_poses_np[0]}
-                active_local_pts = {new_kid: c1_pts_cpu}
-                T_world_local = new_pose_w @ sim3_inv(c1_poses_np[0])
+                # Try retaining recent healthy anchors alongside new_kid so active_ids stays multi-view (>=3)
+                rebuilt_mv = False
+                if len(all_kf_ids) >= 3:
+                    nearby = local_candidates(all_kf_ids, world_poses, self.cfg, view=world_poses[new_kid])
+                    cand_anchors = [k for k in all_kf_ids[-self.cfg.k:-1] if k in nearby]
+                    if len(cand_anchors) >= 2:
+                        try:
+                            mv_ids = cand_anchors + [new_kid]
+                            mv_ids, mv_res = _build_window(mv_ids)
+                            mv_poses = mv_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
+                            mv_pts = mv_res.pointmaps.detach().float().cpu()
+                            mv_loc_p = {k: mv_poses[i] for i, k in enumerate(mv_ids)}
+                            mv_loc_pts = {k: mv_pts[i] for i, k in enumerate(mv_ids)}
+                            T_mv_wl, mv_err = self._estimate_local_to_world(
+                                mv_ids, mv_loc_p, mv_loc_pts, world_poses, keyframes
+                            )
+                            if mv_err <= 0.32:
+                                kv_cache = mv_res.kv_cache
+                                active_ids = list(mv_ids)
+                                active_local_poses = mv_loc_p
+                                active_local_pts = mv_loc_pts
+                                T_world_local = T_mv_wl
+                                rebuilt_mv = True
+                        except Exception:
+                            rebuilt_mv = False
+                if not rebuilt_mv:
+                    kv_cache = c1_res.kv_cache
+                    active_ids = [new_kid]
+                    active_local_poses = {new_kid: c1_poses_np[0]}
+                    active_local_pts = {new_kid: c1_pts_cpu}
+                    T_world_local = new_pose_w @ sim3_inv(c1_poses_np[0])
                 active_gpu_dirty = True
                 consec_rejected = 0
                 consec_blur_skips = 0
@@ -1942,28 +2180,56 @@ class KVSlamPipeline:
                 intr_np=pair_intr_np[1] if pair_intr_np is not None else None,
             )
 
-            # Reuse 2-view KV-Cache when pair_res rotation wasn't wildly corrupted; otherwise anchor cleanly on [cur, cur]
-            if pair_rot_err_deg <= 16.0:
-                kv_cache = pair_res.kv_cache
-                active_ids = [ref_kid, new_kid]
-                active_local_poses = {ref_kid: pair_poses_np[0], new_kid: pair_poses_np[1]}
-                active_local_pts = {ref_kid: pair_pts_cpu[0], new_kid: pair_pts_cpu[1]}
-                # pair_res local pointmaps are in unscaled pair units; include s_pair_to_ref in T_world_local!
-                T_world_local = sim3_from_sRt(s_cur_w * s_pair_to_ref, R_target_w, t_cur_w) @ sim3_inv(pair_poses_np[1])
-            else:
-                del pair_res
-                c1_res = self.backbone.build_cache(torch.cat([img_cur_b, img_cur_b], dim=0))
-                c1_p0 = c1_res.poses_c2w[0].detach().float().cpu().numpy().astype(np.float64)
-                c1_pm0 = c1_res.pointmaps[0].detach().float().cpu()
-                z_a = cur_pts_scaled_cpu[..., 2].numpy()
-                z_b = c1_pm0[..., 2].numpy()
-                ok_ab = np.isfinite(z_a) & np.isfinite(z_b) & (z_a > 0.08) & (z_b > 0.08)
-                s_c1_to_kf = float(np.clip(np.median(z_a[ok_ab] / z_b[ok_ab]), 0.35, 3.0)) if int(ok_ab.sum()) >= 32 else 1.0
-                kv_cache = c1_res.kv_cache
-                active_ids = [new_kid]
-                active_local_poses = {new_kid: c1_p0}
-                active_local_pts = {new_kid: c1_pm0}
-                T_world_local = sim3_from_sRt(s_cur_w * s_c1_to_kf, R_target_w, t_cur_w) @ sim3_inv(c1_p0)
+            # Prefer rebuilding a rich multi-view KV-Cache (4-6 anchors + new_kid) instead of collapsing
+            # active_ids down to 2 views, which causes scale instability on textureless floors/stairs!
+            rebuilt_mv_lock = False
+            if len(all_kf_ids) >= 3:
+                nearby = local_candidates(all_kf_ids, world_poses, self.cfg, view=world_poses[new_kid])
+                cand_anchors = [k for k in all_kf_ids[-self.cfg.k:-1] if k in nearby]
+                if len(cand_anchors) >= 2:
+                    try:
+                        mv_ids = cand_anchors + [new_kid]
+                        mv_ids, mv_res = _build_window(mv_ids)
+                        mv_poses = mv_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
+                        mv_pts = mv_res.pointmaps.detach().float().cpu()
+                        mv_loc_p = {k: mv_poses[i] for i, k in enumerate(mv_ids)}
+                        mv_loc_pts = {k: mv_pts[i] for i, k in enumerate(mv_ids)}
+                        T_mv_wl, mv_err = self._estimate_local_to_world(
+                            mv_ids, mv_loc_p, mv_loc_pts, world_poses, keyframes
+                        )
+                        if mv_err <= 0.28:
+                            kv_cache = mv_res.kv_cache
+                            active_ids = list(mv_ids)
+                            active_local_poses = mv_loc_p
+                            active_local_pts = mv_loc_pts
+                            T_world_local = T_mv_wl
+                            rebuilt_mv_lock = True
+                    except Exception:
+                        rebuilt_mv_lock = False
+
+            if not rebuilt_mv_lock:
+                # Fallback: reuse 2-view KV-Cache when pair_res rotation wasn't wildly corrupted
+                if pair_rot_err_deg <= 16.0:
+                    kv_cache = pair_res.kv_cache
+                    active_ids = [ref_kid, new_kid]
+                    active_local_poses = {ref_kid: pair_poses_np[0], new_kid: pair_poses_np[1]}
+                    active_local_pts = {ref_kid: pair_pts_cpu[0], new_kid: pair_pts_cpu[1]}
+                    # pair_res local pointmaps are in unscaled pair units; include s_pair_to_ref in T_world_local!
+                    T_world_local = sim3_from_sRt(s_cur_w * s_pair_to_ref, R_target_w, t_cur_w) @ sim3_inv(pair_poses_np[1])
+                else:
+                    del pair_res
+                    c1_res = self.backbone.build_cache(torch.cat([img_cur_b, img_cur_b], dim=0))
+                    c1_p0 = c1_res.poses_c2w[0].detach().float().cpu().numpy().astype(np.float64)
+                    c1_pm0 = c1_res.pointmaps[0].detach().float().cpu()
+                    z_a = cur_pts_scaled_cpu[..., 2].numpy()
+                    z_b = c1_pm0[..., 2].numpy()
+                    ok_ab = np.isfinite(z_a) & np.isfinite(z_b) & (z_a > 0.08) & (z_b > 0.08)
+                    s_c1_to_kf = float(np.clip(np.median(z_a[ok_ab] / z_b[ok_ab]), 0.35, 3.0)) if int(ok_ab.sum()) >= 32 else 1.0
+                    kv_cache = c1_res.kv_cache
+                    active_ids = [new_kid]
+                    active_local_poses = {new_kid: c1_p0}
+                    active_local_pts = {new_kid: c1_pm0}
+                    T_world_local = sim3_from_sRt(s_cur_w * s_c1_to_kf, R_target_w, t_cur_w) @ sim3_inv(c1_p0)
 
             active_gpu_dirty = True
             consec_rejected = 0
@@ -2011,6 +2277,7 @@ class KVSlamPipeline:
             _, R_cand, _ = sim3_to_sRt(cand_pose_w)
             dt_s = abs(cur_t_ms - ref_t_ms) / 1000.0
             disc = None
+            yaw_ok_src = imu_attitude.query_is_yaw_clean(cur_t_ms) and imu_attitude.query_is_yaw_clean(ref_t_ms)
             if dt_s <= 12.0:
                 disc = imu_attitude.rotation_discrepancy_deg(
                     R_ref, R_cand, ref_t_ms, cur_t_ms, gravity_world=gravity_world
@@ -2020,8 +2287,12 @@ class KVSlamPipeline:
                     eff_yaw = yaw_limit_deg + 2.5 * min(dt_s, 8.0)
                     eff_tilt = tilt_limit_deg + 1.2 * min(dt_s, 8.0)
                     eff_tot = total_limit_deg + 2.8 * min(dt_s, 8.0)
-                    if yaw_d > eff_yaw or tilt_d > eff_tilt or tot_d > eff_tot:
-                        return False, disc, f"IMU方向拦截(水平偏{yaw_d:.0f}°/竖直偏{tilt_d:.0f}°)"
+                    if yaw_ok_src:
+                        if yaw_d > eff_yaw or tilt_d > eff_tilt or tot_d > eff_tot:
+                            return False, disc, f"IMU方向拦截(水平偏{yaw_d:.0f}°/竖直偏{tilt_d:.0f}°)"
+                    else:
+                        if tilt_d > eff_tilt:
+                            return False, disc, f"IMU重力倾角突变拦截(竖直偏{tilt_d:.0f}°)"
             if check_abs_grav and gravity_world is not None:
                 g_cam = imu_attitude.query_cam_gravity(cur_t_ms)
                 if g_cam is not None:
@@ -2046,7 +2317,7 @@ class KVSlamPipeline:
             nonlocal last_kf_ckpt, active_ids, T_world_local, active_local_poses, active_local_pts
             nonlocal kv_cache, active_gpu_dirty, last_valid_pose, last_valid_t_ms
             nonlocal rollback_count, post_kf_bad_streak, frames_after_last_kf, consec_rejected
-            if last_kf_ckpt is None or len(all_kf_ids) <= self.cfg.init_keyframes:
+            if last_kf_ckpt is None or len(all_kf_ids) <= init_goal:
                 return False
             bad_kid = int(last_kf_ckpt["committed_kid"])
             if bad_kid not in keyframes or all_kf_ids[-1] != bad_kid:
@@ -2065,8 +2336,7 @@ class KVSlamPipeline:
             prev_active = [k for k in last_kf_ckpt["prev_active_ids"] if k in keyframes]
             if not prev_active:
                 prev_active = list(all_kf_ids[-min(len(all_kf_ids), self.cfg.k) :])
-            rebuild_imgs = torch.stack([keyframes[k].image_rgb_01 for k in prev_active], dim=0)
-            rb_res = self.backbone.build_cache(rebuild_imgs)
+            prev_active, rb_res = _build_window(prev_active)
             rb_poses_np = rb_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
             rb_pts_cpu = rb_res.pointmaps.detach().float().cpu()
             rb_loc_poses = {k: rb_poses_np[i] for i, k in enumerate(prev_active)}
@@ -2104,12 +2374,13 @@ class KVSlamPipeline:
             if not init_committed or len(all_kf_ids) < 3 or self.backbone is None:
                 return None
 
+            allowed = local_candidates(all_kf_ids, world_poses, self.cfg)
             cand_ids: List[int] = []
-            for kid in loop_detector.retrieve_reloc_candidates(cur_desc, top_k=2):
+            for kid in loop_detector.retrieve_reloc_candidates(cur_desc, top_k=2, allowed_ids=allowed):
                 if kid in keyframes and kid not in cand_ids:
                     cand_ids.append(kid)
             for kid in reversed(all_kf_ids[-2:]):
-                if kid in keyframes and kid not in cand_ids:
+                if kid in allowed and kid in keyframes and kid not in cand_ids:
                     cand_ids.append(kid)
             if not cand_ids:
                 return None
@@ -2162,16 +2433,16 @@ class KVSlamPipeline:
 
             # Gather up to k-1 nearest healthy keyframes around best_anchor and rebuild a clean KV-Cache!
             c_anch = world_poses[best_anchor][:3, 3]
+            radius = local_radius(all_kf_ids, world_poses, self.cfg.r_sp)
             sorted_near = sorted(
-                all_kf_ids,
+                (k for k in allowed if near_pose(world_poses[k], world_poses[best_anchor], radius, .1)),
                 key=lambda k: float(np.linalg.norm(world_poses[k][:3, 3] - c_anch)),
             )
             H_reloc = sorted_near[: max(2, min(self.cfg.k - 1, len(sorted_near)))]
             if best_anchor not in H_reloc:
                 H_reloc[0] = best_anchor
 
-            joint_imgs = torch.stack([keyframes[k].image_rgb_01 for k in H_reloc] + [cur_img_cpu], dim=0)
-            r_res = self.backbone.build_cache(joint_imgs)
+            H_reloc, r_res = _build_window(H_reloc, cur_img_cpu, ranked=True)
             r_poses_np = r_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
             r_pts_cpu = r_res.pointmaps.detach().float().cpu()
             r_conf_cpu = r_res.confidences.detach().float().cpu()
@@ -2194,7 +2465,8 @@ class KVSlamPipeline:
                 total_limit_deg=28.0,
                 abs_grav_limit_deg=18.0,
             )
-            if rl_err > 0.42 or not ok_imu2:
+            if (rl_err > 0.42 or not ok_imu2 or not plausible_recovery(
+                    reloc_pose_w, last_valid_pose, all_kf_ids, world_poses, self.cfg, cur_t_ms-last_valid_t_ms)):
                 return None
 
             new_kid = _alloc_kf_id()
@@ -2236,6 +2508,7 @@ class KVSlamPipeline:
                     "kf_id": int(kid),
                     "index": idx + 1,
                     "frame_idx": int(keyframes[kid].frame_idx),
+                    "source_frame_idx": keyframes[kid].source_frame_idx,
                     "time_s": round(float(keyframes[kid].timestamp_ms) / 1000.0, 2),
                 }
                 for idx, kid in enumerate(all_kf_ids)
@@ -2245,22 +2518,20 @@ class KVSlamPipeline:
                 self._checkpoints_snapshot = snap
             return snap
 
-        def _execute_manual_rewind(target_kf_id: int, skip_frames: int) -> None:
+        def _execute_manual_rewind(target_kf_id: int, skip_frames: int, dense_seconds: int) -> None:
             """Rewind pipeline state, KV-Cache, pose graph, 3D cloud, and video reader to a chosen healthy KF."""
             nonlocal all_kf_ids, active_ids, active_local_poses, active_local_pts, T_world_local
             nonlocal kv_cache, active_gpu_dirty, init_committed, last_valid_pose, last_valid_t_ms
             nonlocal frame_timestamps_ms, frame_poses_world, processed, frames_since_kf, consec_rejected
             nonlocal last_kf_ckpt, frames_after_last_kf, post_kf_bad_streak, frame_iter, iter_exhausted
-            if not all_kf_ids or self.backbone is None:
+            nonlocal total_est, dense_extra, ema_kf_gap, consec_blur_skips, kfs_since_opt, live_m_per_unit
+            if target_kf_id not in all_kf_ids or self.backbone is None:
                 return
 
             # Wait for any background CPU pointmap fusion tasks before purging keyframes
             fusion_worker.drain()
 
-            if target_kf_id in all_kf_ids:
-                pos = all_kf_ids.index(target_kf_id)
-            else:
-                pos = max(0, min(len(all_kf_ids) - 1, target_kf_id - 1))
+            pos = all_kf_ids.index(target_kf_id)
             chosen_kid = all_kf_ids[pos]
 
             for bad_kid in all_kf_ids[pos + 1 :]:
@@ -2284,7 +2555,8 @@ class KVSlamPipeline:
             frame_poses_world = frame_poses_world[: max(keep_n, 1)]
 
             # Rebuild clean KV-Cache ending at chosen_kid
-            win_ids = list(all_kf_ids[-min(len(all_kf_ids), self.cfg.k) :])
+            allowed = local_candidates(all_kf_ids, world_poses, self.cfg, view=world_poses[chosen_kid])
+            win_ids = [k for k in all_kf_ids[-self.cfg.k:] if k in allowed]
             if len(win_ids) == 1:
                 k0 = win_ids[0]
                 img0_b = keyframes[k0].image_rgb_01.unsqueeze(0)
@@ -2298,8 +2570,7 @@ class KVSlamPipeline:
                     active_ids, active_local_poses, active_local_pts, world_poses, keyframes,
                 )
             else:
-                rb_imgs = torch.stack([keyframes[k].image_rgb_01 for k in win_ids], dim=0)
-                rb_res = self.backbone.build_cache(rb_imgs)
+                win_ids, rb_res = _build_window(win_ids)
                 rb_poses_np = rb_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
                 rb_pts_cpu = rb_res.pointmaps.detach().float().cpu()
                 rb_loc_poses = {k: rb_poses_np[i] for i, k in enumerate(win_ids)}
@@ -2311,7 +2582,7 @@ class KVSlamPipeline:
                 active_local_pts = rb_loc_pts
                 T_world_local = T_rb
 
-            init_committed = len(all_kf_ids) >= self.cfg.init_keyframes
+            init_committed = len(all_kf_ids) >= init_goal
             active_gpu_dirty = True
             consec_rejected = 0
             frames_since_kf = 0
@@ -2321,20 +2592,37 @@ class KVSlamPipeline:
             last_valid_pose = world_poses[chosen_kid].copy()
             last_valid_t_ms = target_kf.timestamp_ms
 
-            # Seek input video / image stream cleanly right to target_kf.frame_idx + 1 + skip_frames!
-            seek_idx = int(target_kf.frame_idx) + 1 + int(skip_frames)
+            # Do not let recent motion, blur or speculative frames from the discarded tail
+            # immediately trigger the same failure when resuming at the selected anchor.
+            recent_kf_steps[:] = [float(np.linalg.norm(world_poses[j][:3, 3] - world_poses[i][:3, 3]))
+                                  for i, j in zip(all_kf_ids, all_kf_ids[1:])][-20:]
+            recent_sharpness.clear()
+            v_world_ema.fill(0)
+            live_m_per_unit = None
+            ema_kf_gap = 3.5
+            consec_blur_skips = kfs_since_opt = 0
+            dense_extra = target_kf.dense_extra_frames
+            seek_idx = int(target_kf.frame_idx) + 1
+            if not input_info.video_path:
+                seek_idx += skip_frames
             if hasattr(frame_iter, "close"):
                 frame_iter.close()
             pending_frames.clear()
             iter_exhausted = False
-            _, _, frame_iter = _iter_input_frames(input_info, self.cfg, start_frame_idx=seek_idx)
-            processed = min(max(total_est, seek_idx), seek_idx)
+            total_est, _, frame_iter = _iter_input_frames(
+                input_info, self.cfg, start_frame_idx=seek_idx, decode_settings=decode_settings,
+                after_raw=target_kf.source_frame_idx, skip_frames=skip_frames, dense_seconds=dense_seconds,
+            )
+            processed = seek_idx
 
             ckpts = _update_checkpoints_snapshot()
             kf_rgb_u8 = (
                 target_kf.image_rgb_01.permute(1, 2, 0).numpy() * 255.0
             ).clip(0, 255).astype(np.uint8)
             skip_txt = f"（恢复后跳过 +{skip_frames} 帧）" if skip_frames > 0 else ""
+            if dense_seconds and input_info.video_path:
+                skip_txt += (f" · 局部按原帧率处理 {dense_seconds} 秒" if decode_settings["stride"] > 1
+                             else " · 当前已使用原视频全部帧")
             _emit(
                 PipelineProgress(
                     stage="paused" if self._is_paused else "tracking",
@@ -2347,7 +2635,7 @@ class KVSlamPipeline:
                     map_reuse_count=map_reuse_count,
                     loop_closure_count=loop_closure_count,
                     tracking_status="PAUSED" if self._is_paused else "REWIND",
-                    message=f"已回溯至健康关键帧 #{pos + 1}（视频帧 {target_kf.frame_idx}）{skip_txt}",
+                    message=f"已回溯至健康关键帧 #{pos + 1}（源帧 {target_kf.source_frame_idx}）{skip_txt}",
                     latest_pose=last_valid_pose[:3, 3].tolist(),
                     latest_pose_mat=_pose_to_mat12(last_valid_pose),
                     replace_cloud=True,
@@ -2386,16 +2674,17 @@ class KVSlamPipeline:
                 take = 1
             return [pending_frames.popleft() for _ in range(take)]
 
+        fusion_worker = _CpuPointmapFusionWorker(self.cfg.fusion_depth_rel, self.cfg.fusion_ray_deg)
         try:
           while not self._cancel_requested:
             # Handle any queued manual rewind request immediately (even while running)
-            req_rw: Optional[Tuple[int, int]] = None
+            req_rw: Optional[Tuple[int, int, int]] = None
             with self._ctrl_lock:
                 if self._pending_rewind is not None:
                     req_rw = self._pending_rewind
                     self._pending_rewind = None
             if req_rw is not None and initialized:
-                _execute_manual_rewind(req_rw[0], req_rw[1])
+                _execute_manual_rewind(*req_rw)
 
             # Handle interactive Pause state cleanly (0% GPU usage while paused; executes rewind live!)
             if not self._pause_event.is_set() and initialized:
@@ -2419,17 +2708,17 @@ class KVSlamPipeline:
                     checkpoints=ckpts,
                 ))
                 while not self._pause_event.is_set() and not self._cancel_requested:
-                    rw_in_pause: Optional[Tuple[int, int]] = None
+                    rw_in_pause: Optional[Tuple[int, int, int]] = None
                     with self._ctrl_lock:
                         if self._pending_rewind is not None:
                             rw_in_pause = self._pending_rewind
                             self._pending_rewind = None
                     if rw_in_pause is not None:
-                        _execute_manual_rewind(rw_in_pause[0], rw_in_pause[1])
+                        _execute_manual_rewind(*rw_in_pause)
                     time.sleep(0.05)
                 t_track_start += (time.perf_counter() - t_pause_begin)
-                if self._cancel_requested:
-                    break
+                # Resume can race the control poll. Consume a queued rewind before decoding.
+                continue
 
             # --- Sec. 8 Initialisation: Frame 0 builds (I_0, I_0) cache with S_0 = I ---
             if not initialized:
@@ -2472,6 +2761,7 @@ class KVSlamPipeline:
                     pts_cpu=pts0_cpu, conf_cpu=conf0_cpu, intr_np=intr0_np,
                 )
                 pose_graph.add_keyframe(kf0_id, world_poses[kf0_id])
+                del res0
                 frame_timestamps_ms.append(t_ms)
                 frame_poses_world.append(world_poses[kf0_id].copy())
                 last_valid_pose = world_poses[kf0_id].copy()
@@ -2539,7 +2829,7 @@ class KVSlamPipeline:
             # Evaluate geometric support for ALL B frames back-to-back on GPU -> 1 single WDDM sync!
             poses_loc_gpu = torch.stack([q.pose_c2w for q in q_batch], dim=0)
             batch_poses_world, batch_sups = evaluate_geometric_support_batch(
-                ref_kf_ids=active_ids,
+                ref_kf_ids=support_ids,
                 ref_poses_world_gpu64=active_ref_poses_gpu64,
                 ref_pts_stack=active_ref_pts_stack,
                 ref_conf_stack=active_ref_conf_stack,
@@ -2556,6 +2846,10 @@ class KVSlamPipeline:
                     break
                 img_cpu = imgs_cpu_list[b_idx]
                 img_batch = img_cpu.unsqueeze(0)
+                plan = decode_settings.get("plan")
+                dense_now = plan is not None and plan.is_dense(f_idx)
+                if dense_now and plan.source_index(f_idx) % plan.stride:
+                    dense_extra += 1
                 processed += 1
 
                 cur_pose_world = batch_poses_world[b_idx]
@@ -2582,7 +2876,10 @@ class KVSlamPipeline:
                 if frame_poses_world:
                     tr_step = float(np.linalg.norm(cur_pose_world[:3, 3] - last_valid_pose[:3, 3]))
                     med_kf_s = float(np.median(recent_kf_steps[-20:])) if len(recent_kf_steps) >= 4 else 0.25
-                    tr_step_huge = tr_step > max(med_kf_s * 5.0, 0.85)
+                    tr_step_huge = tr_step > max(med_kf_s * 5.0, 0.32 if len(recent_kf_steps) >= 4 else 0.85)
+                    if init_committed and len(all_kf_ids) >= 5:
+                        tr_step_huge |= not plausible_recovery(cur_pose_world, last_valid_pose, all_kf_ids,
+                                                               world_poses, self.cfg, t_ms-last_valid_t_ms)
 
                     if _is_sensor_auth() and init_committed:
                         R_imu_tr = _authoritative_imu_rot(
@@ -2595,16 +2892,24 @@ class KVSlamPipeline:
                         if R_imu_tr is not None:
                             s_tr, R_vis_tr, t_tr = sim3_to_sRt(cur_pose_world)
                             tr_imu_err = math.degrees(float(np.linalg.norm(so3_log(R_imu_tr.T @ R_vis_tr))))
-                            if (not tr_step_huge) and tr_imu_err <= 14.0:
+                            # Legacy 15Hz magnetometer near steel rebar/railings has larger heading bias than 100Hz 6-axis
+                            tr_err_lim = 14.0 if (imu_attitude is not None and imu_attitude.is_high_rate) else 24.0
+                            if (not tr_step_huge) and tr_imu_err <= tr_err_lim:
                                 # Lock live camera frustum & tracking trajectory cleanly to recorded orientation!
-                                # Normal coverage drops (not sup.is_sufficient) flow cleanly into 10-view LOCAL_MAP.
+                                # Normal coverage drops (not sup.is_sufficient) flow cleanly into multi-view LOCAL_MAP.
                                 cur_pose_world = sim3_from_sRt(s_tr, R_imu_tr, t_tr)
                             else:
-                                # AI tracking ACTUALLY diverged (>14 deg) or teleported -> trigger Sensor-Guided KF!
+                                # Clamp runaway single-frame spike to last_valid_pose (prevents skyward blue zig-zags!)
+                                # and let multi-view H_t LOCAL_MAP re-anchor cleanly.
                                 need_sensor_kf = True
-                                cur_pose_world = sim3_from_sRt(s_tr, R_imu_tr, last_valid_pose[:3, 3] if tr_step_huge else t_tr)
+                                cur_pose_world = sim3_from_sRt(
+                                    sim3_to_sRt(last_valid_pose)[0] if tr_step_huge else s_tr,
+                                    R_imu_tr,
+                                    last_valid_pose[:3, 3] if tr_step_huge else t_tr,
+                                )
                         elif tr_step_huge:
                             need_sensor_kf = True
+                            cur_pose_world = last_valid_pose.copy()
                     else:
                         if sup.is_sufficient and tr_step_huge:
                             tracking_outlier = True
@@ -2642,7 +2947,7 @@ class KVSlamPipeline:
 
                 cache_changed = False
                 if not sup.is_sufficient or tracking_outlier or need_sensor_kf:
-                    # --- Initialisation Phase (Sec. 8): accumulate up to 6 keyframes ---
+                    # Initialisation phase (Sec. 8): joint solve on the bootstrap window.
                     if not init_committed:
                         if tracking_outlier:
                             pass
@@ -2682,8 +2987,8 @@ class KVSlamPipeline:
                                 )
                                 H_a, W_a = pts_a.shape[0], pts_a.shape[1]
                                 ms_a = compute_match_stride(H_a, W_a)
-                                kf_a.match_pts_dev = m_res.pointmaps[idx_a, ::ms_a, ::ms_a].detach().float().to(device=self.device, non_blocking=True)
-                                kf_a.match_conf_dev = m_res.confidences[idx_a, ::ms_a, ::ms_a].detach().float().to(device=self.device, non_blocking=True)
+                                kf_a.match_pts_dev = m_res.pointmaps[idx_a, ::ms_a, ::ms_a].detach().float().contiguous().to(device=self.device, non_blocking=True)
+                                kf_a.match_conf_dev = m_res.confidences[idx_a, ::ms_a, ::ms_a].detach().float().contiguous().to(device=self.device, non_blocking=True)
                                 all_match_pts[kid] = kf_a.match_pts_dev
                                 all_match_confs[kid] = kf_a.match_conf_dev
 
@@ -2705,7 +3010,7 @@ class KVSlamPipeline:
                             status = "INIT"
                             replace_cloud = True
 
-                            if len(active_ids) >= self.cfg.init_keyframes:
+                            if len(active_ids) >= init_goal:
                                 wid = pose_graph.allocate_inference_id()
                                 for kid in active_ids:
                                     pose_graph.add_keyframe(kid, world_poses[kid])
@@ -2729,9 +3034,10 @@ class KVSlamPipeline:
                                                 g_ang = math.degrees(math.acos(np.clip(float((R_k @ g_cam) @ gravity_world), -1.0, 1.0)))
                                                 if g_ang <= 12.0:
                                                     pose_graph.add_gravity_prior(kid, g_cam, gravity_world, weight=4.5)
-                                            R_im_k = imu_attitude.query_world_rot(keyframes[kid].timestamp_ms)
-                                            if R_im_k is not None:
-                                                pose_graph.add_orientation_prior(kid, R_im_k, weight=3.5)
+                                            if imu_attitude.query_is_yaw_clean(keyframes[kid].timestamp_ms):
+                                                R_im_k = imu_attitude.query_world_rot(keyframes[kid].timestamp_ms)
+                                                if R_im_k is not None:
+                                                    pose_graph.add_orientation_prior(kid, R_im_k, weight=3.5)
                                 if not imu_ready:
                                     init_ups: List[np.ndarray] = []
                                     cam_ups: List[np.ndarray] = []
@@ -2833,8 +3139,10 @@ class KVSlamPipeline:
                                     [ref_kid_pv], {ref_kid_pv: T_a_pv}, {ref_kid_pv: pv_pts_cpu[0]},
                                     world_poses, keyframes,
                                 )
-                                if min(p_pv, q_pv) >= 0.12 and 0.65 <= s_zpv <= 1.55 and pair_err <= 0.15:
-                                    bridge_pose_w = pair_to_world @ T_b_pv
+                                bridge_pose_w = pair_to_world @ T_b_pv
+                                if (min(p_pv, q_pv) >= 0.12 and 0.65 <= s_zpv <= 1.55 and pair_err <= 0.15
+                                        and plausible_recovery(bridge_pose_w, last_valid_pose, all_kf_ids,
+                                                               world_poses, self.cfg, t_ms-last_valid_t_ms)):
                                     kv_cache = pair_pv.kv_cache
                                     new_kid_pv = _alloc_kf_id()
                                     world_poses[new_kid_pv] = bridge_pose_w.copy()
@@ -2894,6 +3202,7 @@ class KVSlamPipeline:
 
                             if continue_local_map:
                                 # --- Sec. 3.3 Historical Support View Selection ---
+                                window.refresh()
                                 H_t, cov_h, pair_h = select_historical_support_views(
                                     active_ids=active_ids,
                                     all_kf_ids=all_kf_ids,
@@ -2918,8 +3227,7 @@ class KVSlamPipeline:
                                     and cov_h >= self.cfg.tau_cov
                                     and pair_h >= self.cfg.tau_pair
                                 ):
-                                    reuse_imgs = torch.stack([keyframes[k].image_rgb_01 for k in H_t], dim=0)
-                                    cand_res = self.backbone.build_cache(reuse_imgs)
+                                    H_t, cand_res = _build_window(H_t, ranked=True)
                                     cand_poses_np = cand_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
                                     cand_pts_cpu = cand_res.pointmaps.detach().float().cpu()
                                     cand_loc_poses = {k: cand_poses_np[idx_h] for idx_h, k in enumerate(H_t)}
@@ -2950,6 +3258,8 @@ class KVSlamPipeline:
                                     if (
                                         cand_err < 0.30
                                         and ok_reuse_imu
+                                        and plausible_recovery(re_pose_w, last_valid_pose, all_kf_ids,
+                                                               world_poses, self.cfg, t_ms-last_valid_t_ms)
                                         and val_sup.joint_coverage >= self.cfg.tau_cov
                                         and val_sup.best_pairwise >= self.cfg.tau_pair
                                     ):
@@ -2973,6 +3283,7 @@ class KVSlamPipeline:
                                         active_gpu_dirty = True
                                         cache_changed = True
                                         status = "MAP_REUSE"
+                                    del cand_res
 
                                 # --- Sec. 3.5 Local Mapping (Sensor-Authoritative IMU Lock + Known-Rotation Recovery!) ---
                                 if not reused:
@@ -2982,31 +3293,12 @@ class KVSlamPipeline:
                                     s_ref, R_ref_w, prev_kf_pos = sim3_to_sRt(ref_pose_w)
                                     med_kf_s = float(np.median(recent_kf_steps[-20:])) if len(recent_kf_steps) >= 4 else 0.30
 
-                                    # Fast shortcut: if tracking already saw massive rotation divergence in Sensor-Auth mode,
-                                    # go straight to Sensor-Guided Known-Rotation solver without wasting a failing H_t build_cache!
+                                    # Always attempt full multi-view H_t build_cache FIRST (much stronger than 2-view pair!)
+                                    # and only fall back to _commit_sensor_guided_keyframe if multi-view alignment fails.
                                     direct_sensor_fallback = False
-                                    if sensor_auth and need_sensor_kf and len(H_t) >= 3:
-                                        R_im_direct = _authoritative_imu_rot(ref_pose_w, ref_t_ms, t_ms)
-                                        if R_im_direct is not None:
-                                            _, pose_sg, tag_sg, note_sg = _commit_sensor_guided_keyframe(
-                                                cur_img_cpu=img_cpu,
-                                                cur_f_idx=f_idx,
-                                                cur_t_ms=t_ms,
-                                                sharp_val=sharp,
-                                                R_target_w=R_im_direct,
-                                                med_kf_s=med_kf_s,
-                                            )
-                                            cur_pose_world = pose_sg
-                                            cache_changed = True
-                                            status = tag_sg
-                                            status_note = note_sg
-                                            new_kf_pose_list = cur_pose_world[:3, 3].tolist()
-                                            new_kf_mat12 = _pose_to_mat12(cur_pose_world)
-                                            direct_sensor_fallback = True
 
                                     if not direct_sensor_fallback:
-                                        joint_imgs = torch.stack([keyframes[k].image_rgb_01 for k in H_t] + [img_cpu], dim=0)
-                                        m_res = self.backbone.build_cache(joint_imgs)
+                                        H_t, m_res = _build_window(H_t, img_cpu, ranked=True)
 
                                         g_depths = _fast_depth_scale_ratios_gpu(H_t, m_res.pointmaps)
                                         m_poses_np = m_res.poses_c2w.detach().float().cpu().numpy().astype(np.float64)
@@ -3030,7 +3322,11 @@ class KVSlamPipeline:
                                         vis_rot_deg = math.degrees(float(np.linalg.norm(so3_log(R_ref_w.T @ R_cand_w))))
 
                                         bad_align = align_err > 0.40
-                                        wild_jump = (len(recent_kf_steps) >= 4) and (cand_step > max(med_kf_s * 5.5, 0.85))
+                                        wild_jump = len(recent_kf_steps) >= 4 and (
+                                            cand_step > max(med_kf_s * 5.0, 0.32)
+                                            or not plausible_recovery(cand_pose_world, last_valid_pose, all_kf_ids,
+                                                                      world_poses, self.cfg, t_ms-last_valid_t_ms)
+                                        )
                                         scale_shock = not (0.68 <= scale_ratio <= 1.48)
                                         wild_vis_rot = ((dt_kf_ms < 600.0) and (vis_rot_deg > 58.0)) or (vis_rot_deg > 115.0)
 
@@ -3048,13 +3344,32 @@ class KVSlamPipeline:
                                                 if R_target_w is not None
                                                 else 0.0
                                             )
+                                            is_hi_rate = bool(imu_attitude is not None and imu_attitude.is_high_rate)
+                                            imu_agree_lim = 14.0 if is_hi_rate else 24.0
+                                            # On legacy 15Hz magnetometer scans (near steel stair railings/concrete rebar),
+                                            # if multi-view geometry alignment is tight & smooth, trust visual yaw + exact
+                                            # IMU gravity instead of letting magnetometer interference split the staircase!
+                                            strong_mv_visual = (
+                                                (not is_hi_rate)
+                                                and (align_err <= 0.16)
+                                                and (not wild_jump)
+                                                and (not scale_shock)
+                                                and (not wild_vis_rot)
+                                                and (len(H_t) >= 3)
+                                            )
                                             visual_agrees_with_imu = (
                                                 (not bad_align)
                                                 and (not wild_jump)
                                                 and (not scale_shock)
-                                                and (imu_err_deg <= 14.0)
+                                                and (imu_err_deg <= imu_agree_lim)
                                             )
-                                            if visual_agrees_with_imu and R_target_w is not None:
+                                            if strong_mv_visual and (not visual_agrees_with_imu) and imu_attitude is not None:
+                                                R_grav_locked = imu_attitude.lock_rot_to_gravity(R_cand_w, t_ms)
+                                                cand_pose_world = sim3_from_sRt(s_cand, R_grav_locked, cand_pos)
+                                                R_cand_w = R_grav_locked
+                                                accept_visual_kf = True
+                                                reject_reason = ""
+                                            elif visual_agrees_with_imu and R_target_w is not None:
                                                 # Lock rotation cleanly to recorded IMU while keeping crisp visual translation!
                                                 if imu_err_deg > 2.5:
                                                     # Re-anchor translation cleanly under fixed R_target_w so walls stay sharp
@@ -3212,9 +3527,10 @@ class KVSlamPipeline:
                                                         g_c = imu_attitude.query_cam_gravity(keyframes[k].timestamp_ms)
                                                         if g_c is not None:
                                                             pose_graph.add_gravity_prior(k, g_c, gravity_world, weight=4.5)
-                                                        R_im_c = imu_attitude.query_world_rot(keyframes[k].timestamp_ms)
-                                                        if R_im_c is not None:
-                                                            pose_graph.add_orientation_prior(k, R_im_c, weight=3.5)
+                                                        if imu_attitude.query_is_yaw_clean(keyframes[k].timestamp_ms):
+                                                            R_im_c = imu_attitude.query_world_rot(keyframes[k].timestamp_ms)
+                                                            if R_im_c is not None:
+                                                                pose_graph.add_orientation_prior(k, R_im_c, weight=3.5)
 
                                             used_imu_grav = False
                                             if imu_attitude is not None and imu_attitude.calibrated and gravity_world is not None:
@@ -3236,7 +3552,9 @@ class KVSlamPipeline:
                                                         w_ori = 3.5 if imu_attitude.is_high_rate else 0.85
                                                         pose_graph.add_orientation_prior(new_kid, R_imu_w, weight=w_ori)
 
-                                                # In-graph Barometer altitude + fresh high-accuracy GNSS priors (fixes scale drift!)
+                                                # In-graph Barometer altitude prior only (smooth +/-0.15m vertical lock).
+                                                # Never pull mid-SLAM PGO vertices with noisy (+/-4m) raw smartphone GNSS
+                                                # (global RANSAC-Umeyama aligns cleanly at sequence end without tearing walls!).
                                                 if anchor_enu_0 is None and all_kf_ids:
                                                     p0_e = imu_attitude.query_sensor_pos_enu(keyframes[all_kf_ids[0]].timestamp_ms)
                                                     if p0_e is not None:
@@ -3245,13 +3563,12 @@ class KVSlamPipeline:
                                                 if m_u is not None and anchor_enu_0 is not None:
                                                     pk_e = imu_attitude.query_sensor_pos_enu(t_ms)
                                                     if pk_e is not None:
-                                                        ek, nk, zk, hk, has_gk = pk_e
+                                                        _, _, zk, _, _ = pk_e
                                                         dz_w = (zk - anchor_enu_0[2]) / max(m_u, 1e-4)
-                                                        pose_graph.add_altitude_prior(new_kid, dz_w, gravity_world, weight=0.55)
-                                                        if has_gk and hk <= 4.5:
-                                                            d_enu = np.array([ek - anchor_enu_0[0], nk - anchor_enu_0[1], zk - anchor_enu_0[2]], dtype=np.float64)
-                                                            p_tgt_w = world_poses[all_kf_ids[0]][:3, 3] + (imu_attitude.R_world_enu @ d_enu) / max(m_u, 1e-4)
-                                                            pose_graph.add_position_prior(new_kid, p_tgt_w, weight=0.30)
+                                                        offset = world_poses[new_kid][:3, 3] - world_poses[all_kf_ids[0]][:3, 3]
+                                                        visual_m = float(offset @ gravity_world) * m_u
+                                                        if _height_agrees(visual_m, zk - anchor_enu_0[2]):
+                                                            pose_graph.add_altitude_prior(new_kid, dz_w, gravity_world, weight=0.55)
                                             if not used_imu_grav and gravity_world is not None:
                                                 _, R_new_w, _ = sim3_to_sRt(world_poses[new_kid])
                                                 exp_up_cam = R_new_w.T @ gravity_world
@@ -3277,7 +3594,11 @@ class KVSlamPipeline:
                                             status = "LOCAL_MAP"
 
                                             # --- Sec. 3.6 Loop Closure Retrieval & Verification ---
+                                            # True revisits can be arbitrarily old, but must be spatially local.
+                                            loop_radius = local_radius(all_kf_ids, world_poses, self.cfg.r_sp)
                                             loop_found = loop_detector.detect_and_verify(
+                                                spatial_check=lambda k: near_pose(
+                                                    world_poses[k], world_poses[new_kid], loop_radius, .1),
                                                 cur_kf_id=new_kid,
                                                 cur_img=img_cpu,
                                                 cur_pts=kf_new.pointmap,
@@ -3307,21 +3628,9 @@ class KVSlamPipeline:
                                                 else:
                                                     pose_graph.optimize_window(all_kf_ids[-36:], max_iters=6)
 
-                                                pgo_sane = True
-                                                for kid, opt_pose in pose_graph.poses.items():
-                                                    if not np.isfinite(opt_pose).all():
-                                                        pgo_sane = False
-                                                        break
-                                                    s_old, _, t_old = sim3_to_sRt(backup_poses[kid])
-                                                    s_new, _, t_new = sim3_to_sRt(opt_pose)
-                                                    ratio = s_new / max(s_old, 1e-6)
-                                                    if ratio < 0.65 or ratio > 1.55:
-                                                        pgo_sane = False
-                                                        break
-                                                    if loop_found is None and float(np.linalg.norm(t_new - t_old)) > 0.65:
-                                                        pgo_sane = False
-                                                        break
-
+                                                pgo_sane = _pgo_update_is_continuous(
+                                                    backup_poses, pose_graph.poses, all_kf_ids, loop=loop_found is not None
+                                                )
                                                 if pgo_sane:
                                                     for kid, opt_pose in pose_graph.poses.items():
                                                         if sensor_auth and imu_attitude is not None:
@@ -3348,10 +3657,13 @@ class KVSlamPipeline:
                                                 new_kf_pose_list = cur_pose_world[:3, 3].tolist()
                                                 new_kf_mat12 = _pose_to_mat12(cur_pose_world)
 
+                # The active KV cache already has its own reference. Do not keep
+                # rejected builds, full-resolution predictions or a second KV alive.
+                m_res = None
                 # Changed poses invalidate old preview points. Refresh periodically
                 # as new observations also refine previously emitted keyframes.
                 periodic_refresh = new_kf_pose_list is not None and len(all_kf_ids) % 16 == 0
-                if progress_cb is not None and (replace_cloud or periodic_refresh):
+                if preview_enabled and (replace_cloud or periodic_refresh):
                     new_kf_pose_list = new_kf_mat12 = None
                     all_kfs_snap = [world_poses[k][:3, 3].tolist() for k in all_kf_ids]
                     all_kf_mats_snap = [_pose_to_mat12(world_poses[k]) for k in all_kf_ids]
@@ -3359,7 +3671,7 @@ class KVSlamPipeline:
                         all_traj_snap = list(all_kfs_snap)
                     replace_cloud = True
                     cloud_task = ("full_snap", _preview_context(all_kf_ids))
-                elif progress_cb is not None and new_kf_pose_list is not None:
+                elif preview_enabled and new_kf_pose_list is not None:
                     cloud_task = ("kf_sample", _preview_context(all_kf_ids[-9:]))
 
                 if status not in ("LOST", "ROLLBACK"):
@@ -3381,8 +3693,10 @@ class KVSlamPipeline:
 
                 elapsed = max(time.perf_counter() - t_track_start, 1e-4)
                 fps = processed / elapsed
-                if cloud_task is not None or processed % 2 == 0 or status in ("LOST", "ROLLBACK", "RELOC", "SENSOR_LOCK", "SENSOR_BRIDGE"):
+                if preview_enabled:
                     base_msg = f"帧 {processed}/{max(total_est, processed)} · {len(all_kf_ids)} 关键帧 · 复用 {map_reuse_count} · 闭环 {loop_closure_count}"
+                    if dense_now:
+                        base_msg += f" · 局部逐帧纠错（额外 {dense_extra} 帧）"
                     if status_note:
                         base_msg = f"{base_msg} · {status_note}"
                     _emit(PipelineProgress(
@@ -3443,6 +3757,10 @@ class KVSlamPipeline:
                 torch.cuda.empty_cache()
         t_slam_end = time.perf_counter()
 
+        # Frames beyond the last keyframe are still in the live SLAM coordinate frame.
+        tail_id = max(all_kf_ids, key=lambda k: keyframes[k].timestamp_ms) if all_kf_ids else None
+        tail_anchor = world_poses[tail_id].copy() if tail_id is not None else None
+
         # --- Final Global Optimisation at sequence end ONLY when loops exist (or O(1) window refine) ---
         if init_committed and pose_graph.pending_updates > 0 and not self._cancel_requested:
             _emit(PipelineProgress(
@@ -3458,23 +3776,47 @@ class KVSlamPipeline:
                 pose_graph.optimize(max_iters=12)
             else:
                 pose_graph.optimize_window(all_kf_ids[-36:], max_iters=6)
-            pgo_ok = True
-            for kid, opt_pose in pose_graph.poses.items():
-                if not np.isfinite(opt_pose).all():
-                    pgo_ok = False
-                    break
-                s_old, _, _ = sim3_to_sRt(backup_poses[kid])
-                s_new, _, _ = sim3_to_sRt(opt_pose)
-                if not (0.65 <= s_new / max(s_old, 1e-6) <= 1.55):
-                    pgo_ok = False
-                    break
+            pgo_ok = _pgo_update_is_continuous(
+                backup_poses, pose_graph.poses, all_kf_ids, loop=loop_closure_count > 0
+            )
             if pgo_ok:
                 for kid, opt_pose in pose_graph.poses.items():
-                    if imu_attitude is not None and imu_attitude.calibrated and kid in keyframes:
+                    if _is_sensor_auth() and kid in keyframes:
                         s_o, R_o, t_o = sim3_to_sRt(opt_pose)
                         R_o = imu_attitude.lock_rot_to_gravity(R_o, keyframes[kid].timestamp_ms)
                         opt_pose = sim3_from_sRt(s_o, R_o, t_o)
                     world_poses[kid] = opt_pose.copy()
+
+        for kf in keyframes.values():
+            kf.intrinsic = _fused_intrinsic(kf.pointmap.numpy(), kf.intrinsic)
+        refinement_stats = {}
+        if self.cfg.refine_poses and len(all_kf_ids) >= 3 and not self._cancel_requested:
+            _emit(PipelineProgress(
+                stage="optimizing", frame_idx=processed, total_frames=max(total_est, processed),
+                fps=processed / max(t_slam_end - t_track_start, 1e-4),
+                vram_mb=self._vram_mb(), keyframe_count=len(all_kf_ids),
+                active_cache_size=len(active_ids), map_reuse_count=map_reuse_count,
+                loop_closure_count=loop_closure_count, tracking_status="TRACKING",
+                message="正在用相邻图像与深度交叉校正相机位姿...",
+            ))
+            try:
+                proposed, refinement_stats = refine_poses(
+                    all_kf_ids, keyframes, world_poses, self.cfg.tau_conf,
+                    gravity=gravity_world, cancelled=lambda: self._cancel_requested,
+                )
+                if proposed and _pgo_update_is_continuous(world_poses, proposed, all_kf_ids, loop=False):
+                    world_poses.update(proposed)
+                elif refinement_stats:
+                    refinement_stats["accepted"] = False
+            except (cv2.error, np.linalg.LinAlgError, FloatingPointError, ValueError) as exc:
+                refinement_stats = {"accepted": False, "reason": type(exc).__name__}
+
+        # Synchronize dense per-frame trajectory cleanly to final optimized keyframes (eliminates PGO
+        # drift gaps & runaway tracking tails shooting off from the orange keyframe frustums!)
+        if len(all_kf_ids) >= 2 and frame_poses_world:
+            frame_poses_world = _sync_frame_poses(
+                all_kf_ids, keyframes, world_poses, frame_timestamps_ms, frame_poses_world, tail_anchor,
+            )
 
         # --- GeoRelief GNSS + Barometer ENU/WGS84 Alignment ---
         # Prefer keyframes when >= 6; otherwise use all tracked frames so even short/high-reuse scans georeference cleanly
@@ -3501,9 +3843,15 @@ class KVSlamPipeline:
                 origin_lat=input_info.origin_lat,
                 origin_lon=input_info.origin_lon,
                 time_offset_ms=imu_dt,
+                gravity_world=imu_attitude.g_world if imu_attitude is not None and imu_attitude.calibrated else None,
             )
             if imu_attitude is not None and imu_attitude.calibrated:
-                rate_tag = "100Hz无磁6轴" if imu_attitude.is_high_rate else "VIO互补融合"
+                if imu_attitude.is_high_rate:
+                    rate_tag = "100Hz无磁6轴"
+                elif getattr(imu_attitude, "yaw_corrupted", False):
+                    rate_tag = "重力防歪(已剔除旧版罗盘跳变)"
+                else:
+                    rate_tag = "VIO互补融合"
                 georef.message = (
                     f"{georef.message} · {rate_tag}(Δt={imu_attitude.time_offset_ms:+.0f}ms, "
                     f"重力误差{imu_attitude.init_grav_error_deg:.1f}°, 锁定{sensor_lock_count}/桥接{sensor_bridge_count})"
@@ -3554,7 +3902,10 @@ class KVSlamPipeline:
             loop_closure_count=loop_closure_count, tracking_status="TRACKING",
             message=f"重建完成：{len(pts_clean):,} 点 · {len(all_kf_ids)} 关键帧 · {georef.message}",
         ))
-        progress_dispatcher.close()
+
+        # Record source media metadata so Auto-Baker can project native full-HD frames!
+        eff_rot = decode_settings.get("rotation", int(self.cfg.video_rotation_deg or 0) % 360)
+        eff_stride = decode_settings.get("stride", 1)
 
         return PipelineResult(
             session_name=input_info.session_name,
@@ -3574,10 +3925,21 @@ class KVSlamPipeline:
             colors_rgb=rgb_clean,
             dem=dem,
             compute_device=self.device_label,
+            source_video_path=input_info.video_path,
+            source_image_paths=list(input_info.image_paths) if input_info.image_paths else None,
+            effective_video_rotation_deg=eff_rot,
+            video_frame_times_ms=list(input_info.video_frame_times_ms) if input_info.video_frame_times_ms else None,
+            video_stride=eff_stride,
+            video_auto_orientation=decode_settings.get("auto", True),
             survey_points_enu=[[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in input_info.survey_points_enu] if georef.aligned else [],
             rejected_outlier_count=rejected_outlier_count,
             rollback_count=rollback_count,
             reloc_count=reloc_count,
+            dense_extra_frames=dense_extra,
+            cache_limit=self.cfg.k,
+            refinement_stats=refinement_stats,
+            raw_point_count=self.raw_point_count,
+            valid_point_count=self.valid_point_count,
         )
 
     def _fuse_dense_cloud(
@@ -3586,89 +3948,64 @@ class KVSlamPipeline:
         keyframes: Dict[int, KeyframeRecord],
         world_poses: Dict[int, np.ndarray],
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Apply the same visibility rules to the CPU and GPU reconstructions."""
-        all_xyz: List[np.ndarray] = []
-        all_rgb: List[np.ndarray] = []
-        stride_fuse = 2 if len(all_kf_ids) > 40 else 1
-        on_gpu = self.device.type == "cuda" and bool(all_kf_ids)
+        """Keep every pixel surviving the geometric checks, regardless of scan length.
+
+        Transfer one keyframe at a time so CUDA memory stays bounded by the
+        current pointmap and its visibility neighbors, not the whole scan.
+        """
+        self.raw_point_count = self.valid_point_count = 0
+        chunks = []
+        gpu = self.device.type == "cuda"
         visibility = MultiViewFilter(
-            all_kf_ids, keyframes, world_poses, self.cfg.tau_conf, self.device if on_gpu else None,
+            all_kf_ids, keyframes, world_poses, self.cfg.tau_conf, self.device if gpu else None,
         )
-
-        if on_gpu:
-            all_xyz_gpu: List[torch.Tensor] = []
-            all_rgb_gpu: List[torch.Tensor] = []
-            for kid in all_kf_ids:
-                kf = keyframes[kid]
-                T_w_dev64 = torch.from_numpy(world_poses[kid]).to(device=self.device, dtype=torch.float64, non_blocking=True)
-                pts_hw = kf.pointmap[::stride_fuse, ::stride_fuse].to(device=self.device, dtype=torch.float32, non_blocking=True)
-                conf_hw = kf.confidence[::stride_fuse, ::stride_fuse].to(device=self.device, dtype=torch.float32, non_blocking=True)
-                valid = self._clean_pointmap_mask_torch(pts_hw, conf_hw, self.cfg.tau_conf)
-                pts_w64 = pts_hw[valid].double() @ T_w_dev64[:3, :3].T + T_w_dev64[:3, 3]
-                if pts_w64.shape[0] == 0:
+        for kid in all_kf_ids:
+            kf = keyframes[kid]
+            T = world_poses[kid]
+            pm = kf.pointmap.numpy()
+            self.raw_point_count += int(np.count_nonzero(raw_depth_mask(pm)))
+            if gpu:
+                xyz = kf.pointmap.to(self.device, dtype=torch.float32)
+                cf = kf.confidence.to(self.device, dtype=torch.float32)
+                mask = self._clean_pointmap_mask_torch(xyz, cf, self.cfg.tau_conf)
+                # Resolve each dynamic-size mask just once to avoid repeated device synchronization.
+                indices = torch.nonzero(mask.flatten(), as_tuple=True)[0]
+                self.valid_point_count += len(indices)
+                if not len(indices):
                     continue
-                conf_v = conf_hw[valid]
-                rgb_hw_dev = (
-                    kf.image_rgb_01[:, ::stride_fuse, ::stride_fuse]
-                    .to(device=self.device, dtype=torch.float32, non_blocking=True)
-                    .permute(1, 2, 0)
-                    .mul_(255.0)
-                    .clamp_(0.0, 255.0)
-                    .to(torch.uint8)
-                )
-                rgb_v_dev = rgb_hw_dev[valid]
-                if len(all_kf_ids) >= 2:
-                    obs = kf.obs_count[::stride_fuse, ::stride_fuse].to(self.device, non_blocking=True)
-                    mv_keep = visibility.keep(kid, pts_w64, conf_v, obs[valid])
-                    pts_kept = pts_w64[mv_keep]
-                    if pts_kept.shape[0] == 0:
-                        continue
-                    pts_w64 = pts_kept
-                    rgb_v_dev = rgb_v_dev[mv_keep]
-                all_xyz_gpu.append(pts_w64.float())
-                all_rgb_gpu.append(rgb_v_dev)
-            del visibility
-
-            if all_xyz_gpu:
-                raw_xyz_gpu = torch.cat(all_xyz_gpu, dim=0)
-                raw_rgb_gpu = torch.cat(all_rgb_gpu, dim=0)
-                del all_xyz_gpu, all_rgb_gpu
-                pts_clean, rgb_clean = clean_point_cloud_gpu(raw_xyz_gpu, raw_rgb_gpu, max_points=600_000)
-                del raw_xyz_gpu, raw_rgb_gpu
+                pose = torch.as_tensor(T, device=self.device, dtype=torch.float64)
+                world = xyz.reshape(-1, 3)[indices].double() @ pose[:3, :3].T + pose[:3, 3]
+                if len(all_kf_ids) > 1:
+                    obs = kf.obs_count.to(self.device).flatten()[indices]
+                    keep = visibility.keep(kid, world, cf.flatten()[indices], obs)
+                    selected = torch.nonzero(keep, as_tuple=True)[0]
+                    world, indices = world[selected], indices[selected]
+                rgb = kf.image_rgb_01.to(self.device).reshape(3, -1).T[indices]
+                coords = world.float().cpu().numpy()
+                colors = rgb.mul(255).round().clamp(0, 255).byte().cpu().numpy()
             else:
-                pts_clean = np.zeros((0, 3), dtype=np.float32)
-                rgb_clean = np.zeros((0, 3), dtype=np.uint8)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        else:
-            for kid in all_kf_ids:
-                kf = keyframes[kid]
-                T_w = world_poses[kid]
-                pts_hw = kf.pointmap[::stride_fuse, ::stride_fuse].numpy()
-                conf_hw = kf.confidence[::stride_fuse, ::stride_fuse].numpy()
-                rgb_hw = (kf.image_rgb_01[:, ::stride_fuse, ::stride_fuse].permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
-                valid = self._clean_pointmap_mask(pts_hw, conf_hw, self.cfg.tau_conf)
-                if not np.any(valid):
+                cf = kf.confidence.numpy()
+                mask = self._clean_pointmap_mask(pm, cf, self.cfg.tau_conf)
+                world = pm[mask] @ T[:3, :3].T + T[:3, 3]
+                self.valid_point_count += len(world)
+                if not len(world):
                     continue
-                pts_w = (T_w[:3, :3] @ pts_hw[valid].T).T + T_w[:3, 3]
-                conf_v = conf_hw[valid]
-                rgb_v = rgb_hw[valid]
-                if len(all_kf_ids) >= 2:
-                    obs = kf.obs_count[::stride_fuse, ::stride_fuse].numpy()
-                    mv_keep = visibility.keep(kid, pts_w, conf_v, obs[valid])
-                    if not np.any(mv_keep):
-                        continue
-                    pts_w = pts_w[mv_keep]
-                    rgb_v = rgb_v[mv_keep]
-                all_xyz.append(pts_w.astype(np.float32))
-                all_rgb.append(rgb_v)
+                rgb = kf.image_rgb_01.permute(1, 2, 0).numpy()[mask]
+                if len(all_kf_ids) > 1:
+                    keep = visibility.keep(kid, world, cf[mask], kf.obs_count.numpy()[mask])
+                    world, rgb = world[keep], rgb[keep]
+                coords = world.astype(np.float32)
+                colors = np.rint(rgb * 255).clip(0, 255).astype(np.uint8)
+            if len(coords):
+                chunks.append((coords, colors))
 
-            if all_xyz:
-                raw_xyz = np.concatenate(all_xyz, axis=0)
-                raw_rgb = np.concatenate(all_rgb, axis=0)
-                pts_clean, rgb_clean = clean_point_cloud(raw_xyz, raw_rgb, max_points=600_000)
-            else:
-                pts_clean = np.zeros((0, 3), dtype=np.float32)
-                rgb_clean = np.zeros((0, 3), dtype=np.uint8)
-
-        return pts_clean, rgb_clean
+        n = sum(len(pts) for pts, _ in chunks)
+        points = np.empty((n, 3), dtype=np.float32)
+        colors = np.empty((n, 3), dtype=np.uint8)
+        # Release the per-view buffers as the contiguous result fills.
+        while chunks:
+            pts, rgb = chunks.pop()
+            start = n - len(pts)
+            points[start:n], colors[start:n] = pts, rgb
+            n = start
+        return points, colors

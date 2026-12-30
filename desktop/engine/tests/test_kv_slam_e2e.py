@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""End-to-end verification suite for GeoRelief KV-SLAM engine on RTX 4070 GPU."""
+"""End-to-end verification suite for GeoRelief KV-SLAM engine on CUDA, ROCm or CPU."""
 
 from __future__ import annotations
 
@@ -229,7 +229,7 @@ def create_synthetic_georelief_zip(work_dir: Path, n_frames: int = 36) -> Path:
 
 
 def test_full_kv_slam_da3_gpu() -> None:
-    print("[Test 3] Full End-to-End KV-SLAM (DA3-Small Apache-2.0) on RTX 4070 + Exports...")
+    print("[Test 3] End-to-End KV-SLAM (DA3-Small) + exports on", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU")
     with tempfile.TemporaryDirectory(prefix="georelief_e2e_") as tmp:
         tmp_dir = Path(tmp)
         zip_path = create_synthetic_georelief_zip(tmp_dir, n_frames=32)

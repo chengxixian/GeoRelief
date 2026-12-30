@@ -10,6 +10,11 @@ class SystemInfo {
   final bool torchInstalled;
   final String torchVersion;
   final bool cudaAvailable;
+  final bool rocmAvailable;
+  final String gpuBackend;
+  final String gpuError;
+  final String gpuArch;
+  final String hipVersion;
   final String gpuName;
   final double vramTotalGb;
   final bool da3Installed;
@@ -24,6 +29,11 @@ class SystemInfo {
     required this.torchInstalled,
     required this.torchVersion,
     required this.cudaAvailable,
+    this.rocmAvailable = false,
+    this.gpuBackend = 'cpu',
+    this.gpuError = '',
+    this.gpuArch = '',
+    this.hipVersion = '',
     required this.gpuName,
     required this.vramTotalGb,
     required this.da3Installed,
@@ -39,6 +49,11 @@ class SystemInfo {
         torchInstalled: j['torch_installed'] == true,
         torchVersion: (j['torch_version'] ?? '').toString(),
         cudaAvailable: j['cuda_available'] == true,
+        rocmAvailable: j['rocm_available'] == true,
+        gpuBackend: (j['gpu_backend'] ?? (j['cuda_available'] == true ? 'cuda' : 'cpu')).toString(),
+        gpuError: (j['gpu_error'] ?? '').toString(),
+        gpuArch: (j['gpu_arch'] ?? '').toString(),
+        hipVersion: (j['hip_version'] ?? '').toString(),
         gpuName: (j['gpu_name'] ?? 'CPU').toString(),
         vramTotalGb: (j['vram_total_gb'] as num?)?.toDouble() ?? 0.0,
         da3Installed: j['da3_installed'] == true,
@@ -152,6 +167,7 @@ class InspectInfo {
   final double originLon;
   final int videoWidth;
   final int videoHeight;
+  final double videoPixelAspect;
   final double videoFps;
   final int videoFrameCount;
   final int? imuRotationOverrideDeg;
@@ -172,6 +188,7 @@ class InspectInfo {
     required this.originLon,
     required this.videoWidth,
     required this.videoHeight,
+    this.videoPixelAspect = 1.0,
     required this.videoFps,
     required this.videoFrameCount,
     this.imuRotationOverrideDeg,
@@ -187,6 +204,7 @@ class InspectInfo {
         thumb = base64Decode(b64);
       } catch (_) {}
     }
+    final sar = (j['video_pixel_aspect'] as num?)?.toDouble() ?? 1.0;
     return InspectInfo(
       sourcePath: (j['source_path'] ?? '').toString(),
       sourceType: (j['source_type'] ?? '').toString(),
@@ -203,6 +221,7 @@ class InspectInfo {
       originLon: (j['origin_lon'] as num?)?.toDouble() ?? 0.0,
       videoWidth: (j['video_width'] as num?)?.toInt() ?? 0,
       videoHeight: (j['video_height'] as num?)?.toInt() ?? 0,
+      videoPixelAspect: sar.isFinite && sar > 0 ? sar : 1.0,
       videoFps: (j['video_fps'] as num?)?.toDouble() ?? 30.0,
       videoFrameCount: (j['video_frame_count'] as num?)?.toInt() ?? 0,
       imuRotationOverrideDeg: (j['video_rotation_override_deg'] as num?)?.toInt(),
@@ -213,25 +232,35 @@ class InspectInfo {
 }
 
 class SlamJobConfig {
+  static const cacheOptions = [0, 6, 8, 10, 12, 16, 20, 24];
+  int cacheFrames; // 0 selects a limit based on available device memory.
   String backbone;
-  String device; // 'auto' | 'cuda' | 'cpu'
+  String device; // 'auto' | 'cuda' | 'rocm' | 'cpu'
+  bool refinePoses = true;
   int pixelBudget;
   double targetFps;
   int maxFrames;
+  bool panoTrial = false;
   int videoRotationDeg; // 0 (auto) | 90 | 180 | 270 CW
   bool enableMapReuse;
   bool enableLoopClosure;
   String vprBackend;
   bool enableGeoref;
   bool enableTsdfMesh;
+  bool enableAutoBake;
+  String bakeMethod; // 'tsdf' (High-Res Sparse TSDF, default) | 'neural_sdf' (AI Hole-Fill)
+  int bakeTextureSize; // 1024 (fast) | 2048 (HD) | 4096 (4K Ultra)
   double demCellSizeM;
   String hfMirror; // '' (official) or 'https://hf-mirror.com'
   bool allowNoncommercial;
+  bool enableLoopVggt; // LoopVGGT (arXiv:2611.38227) training-free damped-Euler block-window loop
+  int loopVggtK; // 0 = paper-optimal default K per backbone
 
   SlamJobConfig({
     this.backbone = 'da3-base',
     this.device = 'auto',
     this.pixelBudget = 308,
+    this.cacheFrames = 0,
     this.targetFps = 10.0,
     this.maxFrames = 0,
     this.videoRotationDeg = 0,
@@ -240,9 +269,14 @@ class SlamJobConfig {
     this.vprBackend = 'dinov2-gem',
     this.enableGeoref = true,
     this.enableTsdfMesh = true,
+    this.enableAutoBake = true,
+    this.bakeMethod = 'tsdf',
+    this.bakeTextureSize = 2048,
     this.demCellSizeM = 0.25,
     this.hfMirror = 'https://hf-mirror.com',
     this.allowNoncommercial = false,
+    this.enableLoopVggt = false,
+    this.loopVggtK = 0,
   });
 
   Map<String, dynamic> toRequestJson(String sourcePath, String? slamCaptureName) => {
@@ -251,17 +285,24 @@ class SlamJobConfig {
         'backbone': backbone,
         'device': device,
         'pixel_budget': pixelBudget,
+        'cache_frames': cacheFrames,
+        'refine_poses': refinePoses,
         'target_fps': targetFps,
-        'max_frames': maxFrames,
+        'max_frames': backbone == 'panovggt' && panoTrial && (maxFrames == 0 || maxFrames > 64) ? 64 : maxFrames,
         'video_rotation_deg': videoRotationDeg,
         'enable_map_reuse': enableMapReuse,
         'enable_loop_closure': enableLoopClosure,
         'vpr_backend': vprBackend,
         'enable_georef': enableGeoref,
         'enable_tsdf_mesh': enableTsdfMesh,
+        'enable_auto_bake': enableAutoBake,
+        'bake_method': bakeMethod,
+        'bake_texture_size': bakeTextureSize,
         'dem_cell_size_m': demCellSizeM,
         if (hfMirror.isNotEmpty) 'hf_endpoint': hfMirror,
         'allow_noncommercial_models': allowNoncommercial,
+        'enable_loop_vggt': enableLoopVggt,
+        'loop_vggt_k': loopVggtK,
       };
 }
 
@@ -281,7 +322,7 @@ class KeyframeCheckpoint {
   factory KeyframeCheckpoint.fromJson(Map<String, dynamic> j) => KeyframeCheckpoint(
         kfId: (j['kf_id'] as num?)?.toInt() ?? 0,
         index: (j['index'] as num?)?.toInt() ?? 1,
-        frameIdx: (j['frame_idx'] as num?)?.toInt() ?? 0,
+        frameIdx: ((j['source_frame_idx'] ?? j['frame_idx']) as num?)?.toInt() ?? 0,
         timeSec: (j['time_s'] as num?)?.toDouble() ?? 0.0,
       );
 }
@@ -294,6 +335,8 @@ class SlamProgress {
   final double vramMb;
   final int keyframeCount;
   final int activeCacheSize;
+  final int cacheLimit;
+  final int denseExtraFrames;
   final int mapReuseCount;
   final int loopClosureCount;
   final String trackingStatus;
@@ -309,6 +352,8 @@ class SlamProgress {
     this.vramMb = 0.0,
     this.keyframeCount = 0,
     this.activeCacheSize = 0,
+    this.cacheLimit = 0,
+    this.denseExtraFrames = 0,
     this.mapReuseCount = 0,
     this.loopClosureCount = 0,
     this.trackingStatus = 'IDLE',
@@ -327,6 +372,8 @@ class SlamProgress {
         vramMb: (j['vram_mb'] as num?)?.toDouble() ?? 0.0,
         keyframeCount: (j['keyframe_count'] as num?)?.toInt() ?? 0,
         activeCacheSize: (j['active_cache_size'] as num?)?.toInt() ?? 0,
+        cacheLimit: (j['cache_limit'] as num?)?.toInt() ?? 0,
+        denseExtraFrames: (j['dense_extra_frames'] as num?)?.toInt() ?? 0,
         mapReuseCount: (j['map_reuse_count'] as num?)?.toInt() ?? 0,
         loopClosureCount: (j['loop_closure_count'] as num?)?.toInt() ?? 0,
         trackingStatus: (j['tracking_status'] ?? 'TRACKING').toString(),
@@ -369,6 +416,72 @@ class GeorefSummary {
       );
 }
 
+class BakeSummary {
+  final int vertexCount;
+  final int triangleCount;
+  final int texSize;
+  final double elapsedSec;
+  final int usedKeyframes;
+  final double hdCoveragePct;
+  final bool zIsUp;
+
+  const BakeSummary({
+    required this.vertexCount,
+    required this.triangleCount,
+    required this.texSize,
+    required this.elapsedSec,
+    required this.usedKeyframes,
+    required this.hdCoveragePct,
+    required this.zIsUp,
+  });
+
+  factory BakeSummary.fromJson(Map<String, dynamic> j) => BakeSummary(
+        vertexCount: (j['vertex_count'] as num?)?.toInt() ?? 0,
+        triangleCount: (j['triangle_count'] as num?)?.toInt() ?? 0,
+        texSize: (j['tex_size'] as num?)?.toInt() ?? 1024,
+        elapsedSec: (j['elapsed_sec'] as num?)?.toDouble() ?? 0.0,
+        usedKeyframes: (j['used_keyframes'] as num?)?.toInt() ?? 0,
+        hdCoveragePct: (j['hd_coverage_pct'] as num?)?.toDouble() ?? 0.0,
+        zIsUp: j['z_is_up'] == true,
+      );
+}
+
+class BakedMeshBuffer {
+  final Float32List vertices; // V * 3 in exact world space matching PointCloudBuffer
+  final Float32List normals; // V * 3
+  final Float32List uvs; // V * 2
+  final Uint8List vertexColors; // V * 3 fallback RGB (for CPU Canvas mode)
+  final Uint32List indices; // T * 3
+  final Uint8List texturePng;
+  final Uint8List? textureRgba; // decoded RGBA8888 for direct D3D11 Texture2D upload
+  final int texWidth;
+  final int texHeight;
+  final double elapsedSec;
+  final double hdCoveragePct;
+  final int usedKeyframes;
+  final bool zIsUp;
+
+  const BakedMeshBuffer({
+    required this.vertices,
+    required this.normals,
+    required this.uvs,
+    required this.vertexColors,
+    required this.indices,
+    required this.texturePng,
+    required this.textureRgba,
+    required this.texWidth,
+    required this.texHeight,
+    required this.elapsedSec,
+    required this.hdCoveragePct,
+    required this.usedKeyframes,
+    required this.zIsUp,
+  });
+
+  int get vertexCount => vertices.length ~/ 3;
+  int get triangleCount => indices.length ~/ 3;
+  bool get isNotEmpty => vertexCount >= 3 && triangleCount >= 1;
+}
+
 class SlamSummary {
   final String sessionName;
   final int totalFramesProcessed;
@@ -378,9 +491,17 @@ class SlamSummary {
   final int mapReuseCount;
   final int loopClosureCount;
   final int pointCount;
+  final String refinementReport;
+  final int? rawPointCount;
+  final int? validPointCount;
+  final int cacheLimit;
+  final int denseExtraFrames;
   final GeorefSummary georef;
   final bool hasDem;
+  final bool hasBakedMesh;
+  final BakeSummary? bakeSummary;
   final String computeDevice;
+  final String projection;
 
   const SlamSummary({
     required this.sessionName,
@@ -391,10 +512,49 @@ class SlamSummary {
     required this.mapReuseCount,
     required this.loopClosureCount,
     required this.pointCount,
+    this.refinementReport = '',
+    this.rawPointCount,
+    this.validPointCount,
+    this.cacheLimit = 0,
+    this.denseExtraFrames = 0,
     required this.georef,
     required this.hasDem,
+    this.hasBakedMesh = false,
+    this.bakeSummary,
     this.computeDevice = '',
+    this.projection = 'pinhole',
   });
+
+  bool get isEquirectangular => projection == 'equirectangular';
+
+  String get cloudReport {
+    final raw = rawPointCount;
+    final valid = validPointCount;
+    if (isEquirectangular) {
+      return [
+        if (raw != null) '全景深度点 $raw',
+        '融合点云 $pointCount',
+        'TSDF 直接读取关键帧深度',
+      ].join('  ·  ');
+    }
+    final counts = [
+      if (raw != null) '原始有效点 $raw',
+      if (valid != null) '深度筛选后 $valid',
+      '去重影后 $pointCount',
+    ];
+    if (raw != null && raw > 0 && pointCount <= raw) {
+      counts.add('保留率 ${(pointCount * 100 / raw).toStringAsFixed(1)}%');
+    }
+    return counts.join('  ·  ');
+  }
+
+  static String _refinement(dynamic value) {
+    if (value is! Map || value['accepted'] != true) return '';
+    final before = value['before'];
+    final after = value['after'];
+    if (before is! num || after is! num) return '';
+    return '位姿校正 · 验证点中位误差 ${before.toStringAsFixed(2)} → ${after.toStringAsFixed(2)} px';
+  }
 
   factory SlamSummary.fromJson(Map<String, dynamic> j) => SlamSummary(
         sessionName: (j['session_name'] ?? '').toString(),
@@ -405,10 +565,56 @@ class SlamSummary {
         mapReuseCount: (j['map_reuse_count'] as num?)?.toInt() ?? 0,
         loopClosureCount: (j['loop_closure_count'] as num?)?.toInt() ?? 0,
         pointCount: (j['point_count'] as num?)?.toInt() ?? 0,
+        refinementReport: _refinement(j['refinement']),
+        rawPointCount: (j['raw_point_count'] as num?)?.toInt(),
+        validPointCount: (j['valid_point_count'] as num?)?.toInt(),
+        cacheLimit: (j['cache_limit'] as num?)?.toInt() ?? 0,
+        denseExtraFrames: (j['dense_extra_frames'] as num?)?.toInt() ?? 0,
         georef: GeorefSummary.fromJson(Map<String, dynamic>.from((j['georef'] as Map?) ?? {})),
         hasDem: j['has_dem'] == true,
+        hasBakedMesh: j['has_baked_mesh'] == true,
+        bakeSummary: j['bake_summary'] is Map
+            ? BakeSummary.fromJson(Map<String, dynamic>.from(j['bake_summary'] as Map))
+            : null,
         computeDevice: (j['compute_device'] ?? '').toString(),
+        projection: (j['projection'] ?? 'pinhole').toString(),
       );
+}
+
+/// Append incoming preview points without deleting earlier observations or
+/// copying the entire cloud for each update. Reset detaches old snapshots.
+class LivePointBuffer {
+  Float32List _xyz = Float32List(0);
+  Uint8List _rgb = Uint8List(0);
+  int _length = 0;
+
+  int get count => _length ~/ 3;
+  Float32List get xyz => Float32List.sublistView(_xyz, 0, _length);
+  Uint8List get rgb => Uint8List.sublistView(_rgb, 0, _length);
+
+  void clear() {
+    _xyz = Float32List(0);
+    _rgb = Uint8List(0);
+    _length = 0;
+  }
+
+  void append(List<dynamic> positions, List<dynamic> colors) {
+    if (positions.length % 3 != 0 || positions.length != colors.length) {
+      throw const FormatException('点云坐标和颜色数量不一致');
+    }
+    final needed = _length + positions.length;
+    if (needed > _xyz.length) {
+      final grown = _xyz.length + _xyz.length ~/ 2;
+      final capacity = grown > needed ? grown : needed;
+      _xyz = Float32List(capacity)..setRange(0, _length, _xyz);
+      _rgb = Uint8List(capacity)..setRange(0, _length, _rgb);
+    }
+    for (var i = 0; i < positions.length; i++) {
+      _xyz[_length + i] = (positions[i] as num).toDouble();
+      _rgb[_length + i] = (colors[i] as num).toInt();
+    }
+    _length = needed;
+  }
 }
 
 class PointCloudBuffer {
@@ -418,6 +624,7 @@ class PointCloudBuffer {
   List<List<double>> keyframes;
   List<List<double>> keyframeMats;
   List<double>? currentPoseMat;
+  final ({double x, double y})? previewFocal;
   List<List<double>> surveyPoints;
   bool georefAligned;
   int totalOriginalPoints;
@@ -429,6 +636,7 @@ class PointCloudBuffer {
     required this.keyframes,
     this.keyframeMats = const [],
     this.currentPoseMat,
+    this.previewFocal,
     this.surveyPoints = const [],
     this.georefAligned = false,
     this.totalOriginalPoints = 0,

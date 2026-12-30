@@ -14,13 +14,13 @@ class SetupWizardScreen extends StatefulWidget {
 }
 
 class _SetupWizardScreenState extends State<SetupWizardScreen> {
-  late bool _useCuda;
+  late String _backend;
   bool _useChinaMirror = true;
 
   @override
   void initState() {
     super.initState();
-    _useCuda = widget.engine.nvidiaDetected;
+    _backend = widget.engine.nvidiaDetected ? 'cuda' : 'cpu';
   }
 
   @override
@@ -65,7 +65,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              '轻量在线引导版首次启动需要配置本地 Python AI 运行时（支持 NVIDIA CUDA 与 CPU），全部内容自动部署在本地目录。',
+                              '轻量在线引导版首次启动需要配置本地 Python AI 运行时（支持 AMD ROCm、NVIDIA CUDA 和 CPU），全部内容自动部署在本地目录。',
                               style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13),
                             ),
                           ],
@@ -102,7 +102,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                           ),
                         ),
                         Chip(
-                          label: Text(eng.nvidiaDetected ? '推荐 CUDA 加速' : 'CPU 模式'),
+                          label: Text(eng.nvidiaDetected ? '推荐 CUDA 加速' : '可选 AMD ROCm 或 CPU'),
                           backgroundColor: cs.primaryContainer,
                           labelStyle: TextStyle(color: cs.onPrimaryContainer, fontWeight: FontWeight.w600, fontSize: 11),
                         ),
@@ -111,13 +111,17 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                   ),
                   const SizedBox(height: 16),
 
-                  SwitchListTile(
-                    value: _useCuda,
-                    onChanged: busy ? null : (v) => setState(() => _useCuda = v),
-                    title: const Text('安装 NVIDIA CUDA GPU 加速版 PyTorch（自动适配 RTX 50/40/30/20，约 2.8 GB）'),
-                    subtitle: const Text('RTX 50 系自动安装 CUDA 12.8；关闭则安装纯 CPU 轻量版（约 300 MB）'),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+                  SegmentedButton<String>(
+                    segments: const [
+                      ButtonSegment(value: 'cuda', label: Text('NVIDIA CUDA')),
+                      ButtonSegment(value: 'rocm', label: Text('AMD ROCm')),
+                      ButtonSegment(value: 'cpu', label: Text('纯 CPU')),
+                    ],
+                    selected: {_backend},
+                    onSelectionChanged: busy ? null : (v) => setState(() => _backend = v.first),
                   ),
+                  if (_backend == 'rocm')
+                    const Text('Windows 11 · 使用 AMD 官方源安装独立运行时，780M 自动选择 gfx1103。'),
                   SwitchListTile(
                     value: _useChinaMirror,
                     onChanged: busy ? null : (v) => setState(() => _useChinaMirror = v),
@@ -168,7 +172,8 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                         onPressed: busy
                             ? null
                             : () => eng.runGuidedRuntimeSetup(
-                                  useCuda: _useCuda,
+                                  useCuda: _backend == 'cuda',
+                                  useRocm: _backend == 'rocm',
                                   useChinaMirror: _useChinaMirror,
                                 ),
                         icon: const Icon(Icons.download_for_offline_rounded, size: 18),

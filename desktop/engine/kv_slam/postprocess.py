@@ -54,15 +54,11 @@ def clean_point_cloud(
     colors_rgb: np.ndarray,
     voxel_size: Optional[float] = None,
     remove_outliers: bool = True,
-    max_points: int = 800_000,
+    max_points: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Filter NaNs, voxel downsample, and apply Open3D statistical outlier removal to suppress ghosting."""
     if len(points_xyz) == 0:
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
-
-    # Pre-cap raw multi-million-point cloud before Open3D conversion for fast <0.5s postprocessing
-    pre_cap = max(max_points, 550_000)
-    points_xyz, colors_rgb = sample_cloud_uniformly(points_xyz, colors_rgb, pre_cap)
 
     pts = np.asarray(points_xyz, dtype=np.float64)
     cols = np.asarray(colors_rgb, dtype=np.float64)
@@ -75,21 +71,13 @@ def clean_point_cloud(
     if len(pts) == 0:
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
 
-    # Preserve crisp per-keyframe structured point grid & sharp un-averaged colors (just like live preview!).
-    # Coarse voxel_down_sample shuffles points into random hash order and blurs textures, making final clouds
-    # look grainier than live generation. Only voxel-thin massive >1.2M point clouds with an ultra-fine grid.
-    if voxel_size is None:
-        bbox = np.percentile(pts, 98, axis=0) - np.percentile(pts, 2, axis=0)
-        diag = float(np.linalg.norm(bbox))
-        voxel_size = max(diag * 0.0010, 0.004)
-
     try:
         import open3d as o3d
 
         pcd = o3d.geometry.PointCloud()
         pcd.points = o3d.utility.Vector3dVector(pts)
         pcd.colors = o3d.utility.Vector3dVector(cols)
-        if len(pts) > 1_200_000 and voxel_size > 0:
+        if voxel_size is not None and voxel_size > 0:
             pcd = pcd.voxel_down_sample(voxel_size=voxel_size)
         if remove_outliers and len(pcd.points) > 100:
             # Fast gentle SOR (nb_neighbors=8, std_ratio=2.8) removes isolated floating specks in <0.4s
@@ -101,16 +89,27 @@ def clean_point_cloud(
         pts = pts.astype(np.float32)
         cols = np.clip(cols * 255.0, 0, 255).astype(np.uint8)
 
-    return sample_cloud_uniformly(pts, cols, max_points)
+    # Remove disconnected mid-air floating noise clusters on real scans (>= 2,500 pts)
+    if remove_outliers and len(pts) >= 2500:
+        try:
+            from .geometry_fit import prune_floating_clusters
+
+            pts, cols, _ = prune_floating_clusters(
+                pts, cols, min_component_ratio=0.008, min_component_pts=300, keep_top_k=4
+            )
+        except Exception:
+            pass
+
+    return (pts, cols) if max_points is None else sample_cloud_uniformly(pts, cols, max_points)
 
 
 def clean_point_cloud_gpu(
     points_xyz_gpu,
     colors_rgb_gpu,
     remove_outliers: bool = True,
-    max_points: int = 600_000,
+    max_points: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Ultra-fast GPU-native 3x3x3 27-voxel neighborhood outlier filter (~20ms vs 1050ms CPU SOR).
+    """Ultra-fast GPU-native 3x3x3 27-voxel neighborhood outlier filter (~35ms vs 1500ms CPU SOR).
 
     Preserves 100% exact structured point coordinates, sharp RGB colors, and grazing-angle
     floors/ceilings while removing isolated floating specks directly on CUDA.
@@ -122,9 +121,7 @@ def clean_point_cloud_gpu(
         if n_raw == 0:
             return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
 
-        pre_cap = max(max_points, 650_000)
-        pts, cols = sample_cloud_uniformly(points_xyz_gpu, colors_rgb_gpu, pre_cap)
-
+        pts, cols = points_xyz_gpu, colors_rgb_gpu
         finite = torch.isfinite(pts).all(dim=1)
         pts = pts[finite].float()
         cols = cols[finite]
@@ -171,10 +168,24 @@ def clean_point_cloud_gpu(
                 pts = pts[keep]
                 cols = cols[keep]
 
-        pts, cols = sample_cloud_uniformly(pts, cols, max_points)
+        if max_points is not None:
+            pts, cols = sample_cloud_uniformly(pts, cols, max_points)
 
         # Single batched GPU -> CPU transfer for the cleaned final cloud
-        return pts.contiguous().cpu().numpy().astype(np.float32, copy=False), cols.contiguous().cpu().numpy().astype(np.uint8, copy=False)
+        pts_np = pts.contiguous().cpu().numpy().astype(np.float32, copy=False)
+        cols_np = cols.contiguous().cpu().numpy().astype(np.uint8, copy=False)
+
+        # Prune disconnected floating debris puffs in <80ms on real scans (>= 2,500 pts)
+        if remove_outliers and len(pts_np) >= 2500:
+            try:
+                from .geometry_fit import prune_floating_clusters
+
+                pts_np, cols_np, _ = prune_floating_clusters(
+                    pts_np, cols_np, min_component_ratio=0.008, min_component_pts=300, keep_top_k=4
+                )
+            except Exception:
+                pass
+        return pts_np, cols_np
 
 
 def build_dem_from_pointcloud(
@@ -186,32 +197,34 @@ def build_dem_from_pointcloud(
     """Rasterize dense 3D point cloud into a clean 2.5D Digital Elevation Model (DEM)."""
     if len(points_xyz) < 16:
         return None
-    pts = np.asarray(points_xyz, dtype=np.float64)
-    # Determine horizontal axes (for ENU georef: X=E, Y=N, Z=Up; for camera world: X, Z horizontal, -Y up)
-    if z_axis == 2:
-        xs, ys, zs = pts[:, 0], pts[:, 1], pts[:, 2]
-    else:
-        xs, ys, zs = pts[:, 0], pts[:, 2], -pts[:, 1]
+    pts = np.asarray(points_xyz)
+    # Select both percentiles in one pass per axis. Float32 coordinates are already
+    # exact at source precision; convert only a bounded tile for bin arithmetic.
+    def limits(axis):
+        samples = np.array(pts[:, axis], dtype=np.float64)
+        return tuple(map(float, np.percentile(samples, [1, 99], overwrite_input=True)))
 
-    x_min, x_max = float(np.percentile(xs, 1)), float(np.percentile(xs, 99))
-    y_min, y_max = float(np.percentile(ys, 1)), float(np.percentile(ys, 99))
+    y_axis, height_axis = (1, 2) if z_axis == 2 else (2, 1)
+    x_min, x_max = limits(0)
+    y_min, y_max = limits(y_axis)
     span_x = max(x_max - x_min, 1e-3)
     span_y = max(y_max - y_min, 1e-3)
-
     eff_cell = max(cell_size, span_x / max_grid_dim, span_y / max_grid_dim, 0.02)
     cols = min(max_grid_dim, max(4, int(math.ceil(span_x / eff_cell)) + 1))
     rows = min(max_grid_dim, max(4, int(math.ceil(span_y / eff_cell)) + 1))
-
-    ix = np.floor((xs - x_min) / eff_cell).astype(np.int32)
-    iy = np.floor((ys - y_min) / eff_cell).astype(np.int32)
-    valid = (ix >= 0) & (ix < cols) & (iy >= 0) & (iy < rows) & np.isfinite(zs)
-    if not np.any(valid):
-        return None
-
-    ix, iy, zv = ix[valid], iy[valid], zs[valid]
-    flat = iy * cols + ix
-    sum_z = np.bincount(flat, weights=zv, minlength=rows * cols)
-    cnt = np.bincount(flat, minlength=rows * cols)
+    cnt = np.zeros(rows * cols, dtype=np.int64)
+    sum_z = np.zeros(rows * cols, dtype=np.float64)
+    for start in range(0, len(pts), 262144):
+        chunk = pts[start:start+262144]
+        ix = np.floor((chunk[:,0].astype(np.float64)-x_min)/eff_cell).astype(np.int32)
+        iy = np.floor((chunk[:,y_axis].astype(np.float64)-y_min)/eff_cell).astype(np.int32)
+        zs = chunk[:,height_axis]
+        valid = (ix >= 0) & (ix < cols) & (iy >= 0) & (iy < rows) & np.isfinite(zs)
+        flat = iy[valid] * cols + ix[valid]
+        sum_z += np.bincount(flat, weights=zs[valid], minlength=rows * cols)
+        cnt += np.bincount(flat, minlength=rows * cols)
+    if z_axis != 2:
+        sum_z *= -1
     elev = np.full(rows * cols, np.nan, dtype=np.float32)
     mask = cnt > 0
     elev[mask] = (sum_z[mask] / cnt[mask]).astype(np.float32)
@@ -232,11 +245,16 @@ def build_dem_from_pointcloud(
     )
 
 
-def export_ply(path: Path, points_xyz: np.ndarray, colors_rgb: np.ndarray) -> Path:
-    """Write binary little-endian colored PLY point cloud."""
-    pts = np.asarray(points_xyz, dtype=np.float32)
-    cols = np.asarray(colors_rgb, dtype=np.uint8)
-    n = len(pts)
+def raw_depth_mask(pm: np.ndarray, projection: str = "pinhole") -> np.ndarray:
+    """Original keyframe depths before confidence, edge and multi-view rejection."""
+    finite = np.isfinite(pm[..., 2]) & np.isfinite(pm[..., 0]) & np.isfinite(pm[..., 1])
+    if projection == "equirectangular":
+        r2 = pm[..., 0] * pm[..., 0] + pm[..., 1] * pm[..., 1] + pm[..., 2] * pm[..., 2]
+        return finite & (r2 > 1e-6)
+    return (pm[..., 2] > 0) & finite
+
+
+def _write_cloud_ply(path: Path, n: int, chunks) -> Path:
     header = (
         "ply\n"
         "format binary_little_endian 1.0\n"
@@ -254,14 +272,39 @@ def export_ply(path: Path, points_xyz: np.ndarray, colors_rgb: np.ndarray) -> Pa
         ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
         ("r", "u1"), ("g", "u1"), ("b", "u1"),
     ])
-    arr = np.empty(n, dtype=dtype)
-    if n > 0:
-        arr["x"], arr["y"], arr["z"] = pts[:, 0], pts[:, 1], pts[:, 2]
-        arr["r"], arr["g"], arr["b"] = cols[:, 0], cols[:, 1], cols[:, 2]
     with open(path, "wb") as f:
         f.write(header)
-        arr.tofile(f)
+        written = 0
+        for pts, cols in chunks:
+            for i in range(0, len(pts), 262144):
+                p, c = pts[i:i+262144], cols[i:i+262144]
+                arr = np.empty(len(p), dtype=dtype)
+                arr["x"], arr["y"], arr["z"] = p.T
+                arr["r"], arr["g"], arr["b"] = c.T
+                arr.tofile(f)
+                written += len(arr)
+        if written != n:
+            raise ValueError(f"PLY 顶点数量不一致，预期 {n}，实际 {written}")
     return path
+
+
+def export_ply(path: Path, points_xyz: np.ndarray, colors_rgb: np.ndarray) -> Path:
+    return _write_cloud_ply(path, len(points_xyz), [(points_xyz, colors_rgb)])
+
+
+def export_raw_ply(path: Path, result) -> Path:
+    """Write aligned, unfiltered keyframe observations without duplicating the full cloud in RAM."""
+    proj = getattr(result, "projection", "pinhole")
+
+    def chunks():
+        for kid, kf in result.keyframes.items():
+            pm = kf.pointmap.numpy()
+            valid = raw_depth_mask(pm, projection=proj)
+            T = result.keyframe_poses_world[kid]
+            world = pm[valid] @ T[:3, :3].T + T[:3, 3]
+            rgb = kf.image_rgb_01.permute(1, 2, 0).numpy()[valid]
+            yield world, np.rint(rgb * 255).clip(0, 255).astype(np.uint8)
+    return _write_cloud_ply(path, result.raw_point_count, chunks())
 
 
 def export_xyz(path: Path, points_xyz: np.ndarray, colors_rgb: Optional[np.ndarray] = None) -> Path:
@@ -270,10 +313,10 @@ def export_xyz(path: Path, points_xyz: np.ndarray, colors_rgb: Optional[np.ndarr
         f.write("# GeoRelief KV-SLAM Dense Point Cloud (X Y Z R G B)\n")
         if colors_rgb is not None and len(colors_rgb) == len(pts):
             for p, c in zip(pts, colors_rgb):
-                f.write(f"{p[0]:.4f} {p[1]:.4f} {p[2]:.4f} {int(c[0])} {int(c[1])} {int(c[2])}\n")
+                f.write(f"{p[0]:.9g} {p[1]:.9g} {p[2]:.9g} {int(c[0])} {int(c[1])} {int(c[2])}\n")
         else:
             for p in pts:
-                f.write(f"{p[0]:.4f} {p[1]:.4f} {p[2]:.4f}\n")
+                f.write(f"{p[0]:.9g} {p[1]:.9g} {p[2]:.9g}\n")
     return path
 
 
@@ -402,6 +445,7 @@ def export_colmap_sparse(
     image_size: Tuple[int, int],
     points_xyz: np.ndarray,
     colors_rgb: np.ndarray,
+    projection: str = "pinhole",
 ) -> Path:
     """Export standard COLMAP text model (cameras.txt, images.txt, points3D.txt) for 3DGS / Nerfstudio."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -416,6 +460,8 @@ def export_colmap_sparse(
     with open(out_dir / "cameras.txt", "w", encoding="utf-8") as f:
         f.write("# Camera list with one line of data per camera:\n")
         f.write("#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n")
+        if projection == "equirectangular":
+            f.write("# Note: Source poses were reconstructed from 2:1 equirectangular 360 panoramas (PanoVGGT).\n")
         f.write(f"1 PINHOLE {W} {H} {fx:.4f} {fy:.4f} {cx:.4f} {cy:.4f}\n")
 
     with open(out_dir / "images.txt", "w", encoding="utf-8") as f:

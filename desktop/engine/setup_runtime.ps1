@@ -3,6 +3,10 @@
 param(
     [string]$TargetVenv = "",
     [switch]$UseCuda,
+    [switch]$UseRocm,
+    [ValidateSet("auto","gfx1103","gfx1100","gfx1101","gfx1102","gfx1150","gfx1151","gfx1152","gfx1153","gfx1200","gfx1201","gfx1030","all")]
+    [string]$RocmTarget = "auto",
+    [switch]$CheckRocmPlan,
     [switch]$UseChinaMirror,
     [switch]$ForceReinstallTorch,
     [string]$CudaTag = "auto"
@@ -30,7 +34,35 @@ function Test-AsciiPath([string]$PathValue) {
     return ($PathValue -notmatch '[^\x00-\x7F]')
 }
 
-if (-not $TargetVenv -or -not $TargetVenv.Trim()) {
+if ($UseRocm -and $UseCuda) { throw "请分别安装 ROCm 与 CUDA 运行时。" }
+
+function Get-RocmTarget([string]$Requested) {
+    if ($Requested -ne "auto") { return $Requested }
+    $cards = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match 'Radeon' } | ForEach-Object { $_.Name })
+    foreach ($card in $cards) {
+        if ($card -match '\b(740M|760M|780M)\b') { return "gfx1103" }
+        if ($card -match '\b(890M|880M)\b') { return "gfx1150" }
+        if ($card -match '\b(8050S|8060S|8050|8060)\b') { return "gfx1151" }
+        if ($card -match '\b(860M|840M)\b') { return "gfx1152" }
+        if ($card -match '\b(7900|W7900|W7800)\b') { return "gfx1100" }
+        if ($card -match '\b(7800|7700|W7700)\b') { return "gfx1101" }
+        if ($card -match '\b(7600|W7600|W7500)\b') { return "gfx1102" }
+        if ($card -match '\b(9070|R9700)\b') { return "gfx1201" }
+        if ($card -match '\b9060\b') { return "gfx1200" }
+    }
+    return "all"
+}
+
+if ($UseRocm -or $CheckRocmPlan) {
+    $arch = Get-RocmTarget $RocmTarget
+    $amdIndex = "https://stable.repo.amd.com/rocm/whl-next/"
+    $amdPackages = @("torch[device-$arch]==2.14.0+rocm10.2.0", "torchvision[device-$arch]==0.29.0+rocm10.2.0")
+    Write-Output "AMD ROCm 10.2.0 ($arch) $amdIndex $amdPackages"
+    if ($CheckRocmPlan) { return }
+}
+$defaultTarget = (-not $TargetVenv -or -not $TargetVenv.Trim())
+if ($defaultTarget) {
     if (Test-Path $toolRoot) {
         $TargetVenv = Join-Path $toolRoot "kv-slam-venv"
     } elseif (Test-AsciiPath $env:LOCALAPPDATA) {
@@ -42,6 +74,7 @@ if (-not $TargetVenv -or -not $TargetVenv.Trim()) {
     }
 }
 
+if ($UseRocm -and $defaultTarget) { $TargetVenv = "$TargetVenv-rocm" }
 # Keep caches in D:\tool when present, else next to TargetVenv (ASCII-safe)
 if (Test-Path $toolRoot) {
     $env:PIP_CACHE_DIR = Join-Path $toolRoot "pip-cache"
@@ -243,6 +276,15 @@ if ($isEmbed) {
     }
 }
 
+# Never replace a working CUDA environment with HIP wheels, or vice versa.
+$existingTorch = & $vpy -c "import importlib.metadata as m;print(m.version('torch'))" 2>$null
+if ($LASTEXITCODE -eq 0 -and $existingTorch) {
+    $isAmd = [bool]($existingTorch -match 'rocm|hip')
+    if ($isAmd -ne [bool]$UseRocm) {
+        throw "已有环境装有不同类型的 PyTorch ($existingTorch)，请为 AMD ROCm 选择独立目录。"
+    }
+}
+
 # Write georelief_engine.pth so kv_slam, server, and bundled Apache-2.0 vendor packages are always importable
 $sitePkgsDir = Join-Path $TargetVenv "Lib\site-packages"
 New-Item -ItemType Directory -Force -Path $sitePkgsDir -ErrorAction Stop | Out-Null
@@ -272,6 +314,13 @@ if (-not $pipUpgraded) {
     Write-Output "警告: pip 升级未成功，继续使用现有 pip 版本安装依赖..."
 }
 
+if ($UseRocm) {
+    Write-Output "[3/4] 正在从 AMD 官方源安装 ROCm ($arch) 及 PyTorch..."
+    $amdArgs = @("-m", "pip", "install", "--prefer-binary", "--index-url", $amdIndex,
+                 "--timeout", "180", "--retries", "5") + $amdPackages
+    if ($ForceReinstallTorch) { $amdArgs += "--force-reinstall" }
+    Invoke-Checked -Exe $vpy -Arguments $amdArgs -StepName "安装 AMD ROCm PyTorch"
+} else {
 $resolvedCuda = "cpu"
 if ($UseCuda) {
     $cudaPlan = Get-CudaWheelPlan $CudaTag
@@ -360,6 +409,7 @@ if (-not $torchAlreadyOk) {
     }
 }
 
+}
 Write-Output "[4/4] 正在安装 KV-SLAM 依赖与 Apache-2.0 Depth Anything 3..."
 $req = Join-Path $scriptDir "requirements.txt"
 $reqInstalled = $false
@@ -418,19 +468,17 @@ if ($LASTEXITCODE -ne 0) {
 
 # Final end-to-end self-test verifying PyTorch, CUDA kernel execution, FastAPI, OpenCV, DA3, and server.app
 Write-Output "正在执行运行时自检..."
+$expectedBackend = if ($UseRocm) { "rocm" } elseif ($UseCuda) { "cuda" } else { "cpu" }
 $selfTest = @"
 import sys, torch, torchvision, fastapi, uvicorn, cv2, numpy, depth_anything_3
 import server.app
 ver = torch.__version__
-cuda_ok = torch.cuda.is_available()
-gpu = torch.cuda.get_device_name(0) if cuda_ok else 'CPU'
-kernel_ok = True
-if cuda_ok:
-    try:
-        _ = (torch.zeros(1, device='cuda') + 1.0).item()
-    except Exception:
-        kernel_ok = False
-print(f'SELF_TEST_OK torch={ver} cuda={cuda_ok} kernel_ok={kernel_ok} gpu={gpu}')
+from kv_slam.compute import probe, resolve_compute_device
+info = probe()
+device = resolve_compute_device('$expectedBackend')
+if info['gpu_backend'] != '$expectedBackend':
+    raise RuntimeError('Unexpected PyTorch platform: ' + info['gpu_backend'])
+print(f'SELF_TEST_OK torch={ver} backend=$expectedBackend device={device} gpu={info}')
 "@
 Invoke-Checked -Exe $vpy -Arguments @("-c", $selfTest) -StepName "运行时自检"
 

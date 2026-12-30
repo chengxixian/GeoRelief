@@ -16,7 +16,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from .geometry import ransac_umeyama_sim3, sim3_to_sRt, so3_exp, so3_log
+from .geometry import ransac_umeyama_sim3, sim3_to_sRt, so3_exp, so3_log, weighted_median
 
 
 # Exact WGS84 local ENU projection matching GeoRelief Android GeoProjection.kt
@@ -96,6 +96,7 @@ class SurveyInputInfo:
     video_frame_times_ms: Optional[List[float]] = None
     high_rate_imu: Optional[HighRateImuStream] = None
     manifest: Optional[dict] = None
+    video_pixel_aspect: Optional[float] = None  # pixel width/height after automatic orientation
 
 
 @dataclass
@@ -324,11 +325,28 @@ def resolve_imu_upright_rotation_deg(
     return (sensor_ori + 180) % 360
 
 
+def video_pixel_aspect(cap, rotation_override_deg=None) -> float:
+    """Read sample aspect ratio (SAR) in the same orientation as the reported dimensions."""
+    if not hasattr(cv2, "CAP_PROP_SAR_NUM") or not hasattr(cv2, "CAP_PROP_SAR_DEN"):
+        return 1.0
+    num = cap.get(cv2.CAP_PROP_SAR_NUM)
+    den = cap.get(cv2.CAP_PROP_SAR_DEN)
+    if not (math.isfinite(num) and math.isfinite(den) and num > 0 and den > 0):
+        return 1.0
+    if num == den:
+        return 1.0
+    rotation = rotation_override_deg
+    if rotation is None and hasattr(cv2, "CAP_PROP_ORIENTATION_META") and cap.get(cv2.CAP_PROP_ORIENTATION_AUTO):
+        rotation = cap.get(cv2.CAP_PROP_ORIENTATION_META)
+    return den / num if rotation is not None and rotation % 180 == 90 else num / den
+
+
 def _extract_preview_jpeg_b64(
     video_path: Optional[Path] = None,
     image_path: Optional[Path] = None,
     rotation_override_deg: Optional[int] = None,
     max_side: int = 320,
+    pixel_aspect: float = 1.0,
 ) -> Optional[str]:
     """Extract a lightweight upright preview thumbnail JPEG (base64) for orientation check before SLAM."""
     bgr: Optional[np.ndarray] = None
@@ -363,8 +381,9 @@ def _extract_preview_jpeg_b64(
     if bgr is None or bgr.size == 0:
         return None
     h, w = bgr.shape[:2]
+    w = max(1, round(w * pixel_aspect))
     scale = min(1.0, float(max_side) / float(max(h, w, 1)))
-    if scale < 0.99:
+    if scale < 0.99 or pixel_aspect != 1.0:
         bgr = cv2.resize(bgr, (max(16, int(round(w * scale))), max(16, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
     if not ok:
@@ -372,10 +391,10 @@ def _extract_preview_jpeg_b64(
     return base64.b64encode(buf.tobytes()).decode("ascii")
 
 
-def _probe_video(video_path: Path, rotation_override_deg: Optional[int] = None) -> Tuple[int, int, float, int]:
+def _probe_video(video_path: Path, rotation_override_deg: Optional[int] = None) -> Tuple[int, int, float, int, float]:
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        return 0, 0, 30.0, 0
+        return 0, 0, 30.0, 0, 1.0
     if rotation_override_deg is not None and hasattr(cv2, "CAP_PROP_ORIENTATION_AUTO"):
         cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 0.0)
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -386,8 +405,9 @@ def _probe_video(video_path: Path, rotation_override_deg: Optional[int] = None) 
     if fps <= 0.1 or fps > 240.0:
         fps = 30.0
     n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    sar = video_pixel_aspect(cap, rotation_override_deg)
     cap.release()
-    return w, h, fps, n_frames
+    return w, h, fps, n_frames, sar
 
 
 def inspect_and_load_input(
@@ -438,7 +458,7 @@ def inspect_and_load_input(
                 intr_sub = json.loads(intr_sub_path.read_text(encoding="utf-8")) if intr_sub_path.is_file() else None
                 tel_sub = _parse_telemetry_jsonl(sub / "telemetry.jsonl")
                 rot_override = resolve_imu_upright_rotation_deg(tel_sub, intr_sub)
-                w, h, fps, n_fr = _probe_video(vid, rotation_override_deg=rot_override)
+                w, h, fps, n_fr, sar = _probe_video(vid, rotation_override_deg=rot_override)
                 slam_captures.append({
                     "dir_name": sub.name,
                     "dir_path": str(sub),
@@ -446,6 +466,7 @@ def inspect_and_load_input(
                     "video_path": str(vid),
                     "width": w or man.get("width", 0),
                     "height": h or man.get("height", 0),
+                    "pixel_aspect": sar,
                     "fps": fps or man.get("fps", 30.0),
                     "frame_count": n_fr,
                     "duration_ms": man.get("duration_ms", int(n_fr / max(fps, 1.0) * 1000)),
@@ -479,12 +500,14 @@ def inspect_and_load_input(
             info.video_path = chosen["video_path"]
             info.video_width = chosen["width"]
             info.video_height = chosen["height"]
+            info.video_pixel_aspect = chosen["pixel_aspect"]
             info.video_fps = chosen["fps"]
             info.video_frame_count = chosen["frame_count"]
             info.video_rotation_override_deg = chosen.get("rotation_override_deg")
             info.preview_jpeg_b64 = _extract_preview_jpeg_b64(
                 video_path=Path(chosen["video_path"]),
                 rotation_override_deg=info.video_rotation_override_deg,
+                pixel_aspect=info.video_pixel_aspect,
             )
             intr_path = sub_dir / "camera_intrinsics.json"
             if intr_path.is_file():
@@ -530,7 +553,7 @@ def inspect_and_load_input(
         vf_ms, first_mono_ns = _parse_video_frames_jsonl(p.parent / "video_frames.jsonl")
         hr_imu = _parse_high_rate_imu_jsonl(p.parent / "imu.jsonl", man, first_mono_ns)
         rot_override = resolve_imu_upright_rotation_deg(telemetry, intr)
-        w, h, fps, n_fr = _probe_video(p, rotation_override_deg=rot_override)
+        w, h, fps, n_fr, sar = _probe_video(p, rotation_override_deg=rot_override)
         return SurveyInputInfo(
             source_path=str(p),
             source_type="video",
@@ -538,10 +561,11 @@ def inspect_and_load_input(
             video_path=str(p),
             video_width=w,
             video_height=h,
+            video_pixel_aspect=sar,
             video_fps=fps,
             video_frame_count=n_fr,
             video_rotation_override_deg=rot_override,
-            preview_jpeg_b64=_extract_preview_jpeg_b64(video_path=p, rotation_override_deg=rot_override),
+            preview_jpeg_b64=_extract_preview_jpeg_b64(video_path=p, rotation_override_deg=rot_override, pixel_aspect=sar),
             telemetry=telemetry,
             telemetry_count=len(telemetry),
             has_gnss_anchor=any(t.has_gnss for t in telemetry),
@@ -551,6 +575,13 @@ def inspect_and_load_input(
             video_frame_times_ms=vf_ms,
             high_rate_imu=hr_imu,
             manifest=man,
+        )
+
+    if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+        return SurveyInputInfo(
+            source_path=str(p), source_type="image_dir", session_name=p.stem,
+            image_paths=[str(p)], photo_count=1,
+            preview_jpeg_b64=_extract_preview_jpeg_b64(image_path=p),
         )
 
     # Case 3: Image directory (or unpacked slam directory)
@@ -614,6 +645,68 @@ def interpolate_telemetry_at(records: List[TelemetryRecord], t_rel_ms: float) ->
     )
 
 
+def _align_with_gravity(
+    src: np.ndarray,
+    dst: np.ndarray,
+    up: np.ndarray,
+    accuracies: np.ndarray,
+    inlier_thresh_m: float,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Fit horizontal similarity and a separate height offset, preserving calibrated up."""
+    # Choose a well-conditioned horizontal basis even when up is exactly -Z.
+    horizontal = np.cross(np.eye(3)[np.argmin(np.abs(up))], up)
+    horizontal /= np.linalg.norm(horizontal)
+    level = np.stack((horizontal, np.cross(up, horizontal), up))
+    local = src @ level.T
+    x, y = local[:, :2], dst[:, :2]
+    # A straight walk constrains yaw from two distinct horizontal positions.
+    # A free 3D rotation would let noisy altitude twist the map about the walk.
+    _, mask = cv2.estimateAffinePartial2D(
+        x - x[0], y - y[0], method=cv2.RANSAC, ransacReprojThreshold=inlier_thresh_m,
+        maxIters=300, refineIters=0,
+    )
+    if mask is None:
+        return None
+    keep = mask.ravel().astype(bool)
+    wh, wv = (1.0 / np.maximum(accuracies ** 2, 0.25)).T
+    for _ in range(3):
+        if np.count_nonzero(keep) < 3:
+            return None
+        # Weighted 2D similarity [[a, -b], [b, a]] gives scale and yaw together.
+        w = wh[keep]
+        cx = np.average(x[keep], axis=0, weights=w)
+        cy = np.average(y[keep], axis=0, weights=w)
+        dx, dy = x[keep] - cx, y[keep] - cy
+        energy = float(w @ (dx ** 2).sum(axis=1))
+        if energy <= 1e-12:
+            return None
+        a = float(w @ (dx * dy).sum(axis=1)) / energy
+        b = float(w @ (dx[:, 0] * dy[:, 1] - dx[:, 1] * dy[:, 0])) / energy
+        scale = math.hypot(a, b)
+        # Reject a stationary / vertical trajectory even if its GNSS fixes jitter.
+        span = float(np.linalg.norm(np.ptp(dx, axis=0))) * scale
+        if not 1e-4 <= scale <= 1e4 or span < max(1.0, 2.0 * np.median(accuracies[keep, 0])):
+            return None
+        A = np.array([[a, -b], [b, a]])
+        shift = cy - A @ cx
+        residual = x @ A.T + shift - y
+        refined = np.linalg.norm(residual, axis=1) < inlier_thresh_m
+        if np.array_equal(keep, refined):
+            break
+        keep = refined
+
+    if np.count_nonzero(keep) < 3:
+        return None
+    T = np.eye(4)
+    T[:3, :3] = np.array([[a, -b, 0.0], [b, a, 0.0], [0.0, 0.0, scale]]) @ level
+    T[:2, 3] = shift
+    T[2, 3] = weighted_median(dst[keep, 2] - scale * local[keep, 2], wv[keep])
+    # Retain the existing 3D inlier and RMSE semantics for the exported statistics.
+    errors = np.linalg.norm(src @ T[:3, :3].T + T[:3, 3] - dst, axis=1)
+    inliers = errors < inlier_thresh_m
+    return (T, inliers) if np.count_nonzero(inliers) >= 3 else None
+
+
 def align_slam_to_georelief_enu(
     kf_timestamps_ms: Dict[int, float],
     kf_poses_slam: Dict[int, np.ndarray],
@@ -621,14 +714,17 @@ def align_slam_to_georelief_enu(
     origin_lat: float,
     origin_lon: float,
     time_offset_ms: float = 0.0,
+    gravity_world: Optional[np.ndarray] = None,
 ) -> GeorefAlignmentResult:
     """
     Solve Sim(3) alignment from arbitrary monocular KV-SLAM coordinates into GeoRelief's
-    metric ENU (East, North, MSL Altitude) frame via RANSAC + accuracy-weighted Umeyama.
+    metric ENU (East, North, MSL Altitude) frame. When supplied, gravity_world
+    is the calibrated Earth-up direction expressed in the SLAM world frame.
     """
     src_pts: List[np.ndarray] = []
     dst_pts: List[np.ndarray] = []
     weights: List[float] = []
+    accuracies: List[Tuple[float, float]] = []
 
     for kid in sorted(kf_poses_slam.keys()):
         t_ms = kf_timestamps_ms.get(kid)
@@ -637,10 +733,13 @@ def align_slam_to_georelief_enu(
         rec = interpolate_telemetry_at(telemetry, t_ms + time_offset_ms)
         if rec is None or not rec.has_gnss:
             continue
+        if not np.isfinite([rec.east_m, rec.north_m, rec.fused_alt_m, rec.h_acc_m, rec.v_acc_m]).all():
+            continue
         src_pts.append(kf_poses_slam[kid][:3, 3].copy())
         dst_pts.append(np.array([rec.east_m, rec.north_m, rec.fused_alt_m], dtype=np.float64))
         sigma2 = max(rec.h_acc_m * rec.h_acc_m + rec.v_acc_m * rec.v_acc_m, 0.25)
         weights.append(1.0 / sigma2)
+        accuracies.append((rec.h_acc_m, rec.v_acc_m))
 
     if len(src_pts) < 3:
         return GeorefAlignmentResult(
@@ -659,7 +758,7 @@ def align_slam_to_georelief_enu(
     Y = np.stack(dst_pts, axis=0)
     W = np.asarray(weights, dtype=np.float64)
 
-    # Check if camera actually moved enough (> 1.5 m) to constrain absolute scale/heading
+    # Check for at least one metre of GNSS motion before solving.
     span_m = float(np.linalg.norm(Y.max(axis=0) - Y.min(axis=0)))
     if span_m < 1.0:
         return GeorefAlignmentResult(
@@ -674,7 +773,19 @@ def align_slam_to_georelief_enu(
             message=f"GNSS 轨迹跨度过小 ({span_m:.2f}m < 1.0m)，保留视觉尺度",
         )
 
-    T_enu, inliers = ransac_umeyama_sim3(X, Y, weights=W, inlier_thresh_m=3.0)
+    up = np.asarray(gravity_world, dtype=np.float64) if gravity_world is not None else None
+    constrained = up is not None and up.shape == (3,) and np.isfinite(up).all() and np.linalg.norm(up) > 1e-8
+    if constrained:
+        fit = _align_with_gravity(X, Y, up / np.linalg.norm(up), np.asarray(accuracies), 3.0)
+        if fit is None:
+            return GeorefAlignmentResult(
+                aligned=False, T_enu_slam=np.eye(4), scale_m_per_unit=1.0, rmse_m=0.0,
+                inlier_count=0, total_pairs=len(src_pts), origin_lat=origin_lat, origin_lon=origin_lon,
+                message="重力约束配准的有效水平基线或内点不足，保留视觉尺度",
+            )
+        T_enu, inliers = fit
+    else:
+        T_enu, inliers = ransac_umeyama_sim3(X, Y, weights=W, inlier_thresh_m=3.0)
     s, _, _ = sim3_to_sRt(T_enu)
     X_aligned = (T_enu[:3, :3] @ X.T).T + T_enu[:3, 3]
     errs = np.linalg.norm(X_aligned[inliers] - Y[inliers], axis=1)
@@ -689,7 +800,7 @@ def align_slam_to_georelief_enu(
         total_pairs=len(src_pts),
         origin_lat=origin_lat,
         origin_lon=origin_lon,
-        message=f"已配准至 GeoRelief ENU/WGS84 (内点 {int(inliers.sum())}/{len(src_pts)}, RMSE={rmse:.2f}m, 尺度={s:.3f}m/u)",
+        message=f"已配准至 GeoRelief ENU/WGS84 ({'重力约束, ' if constrained else ''}内点 {int(inliers.sum())}/{len(src_pts)}, RMSE={rmse:.2f}m, 尺度={s:.3f}m/u)",
     )
 
 
@@ -759,23 +870,42 @@ class ImuAttitudeModel:
             self._times = np.array([r.t_rel_ms for r in valid], dtype=np.float64)
             self._rots = [attitude_to_enu_rot(r.azimuth_deg, r.pitch_deg, r.roll_deg) for r in valid]
 
-        # Detect magnetic/compass yaw jump anomalies (>180 deg/s spikes in legacy compass telemetry)
+        # Detect magnetic/compass yaw jump anomalies AND landscape Euler roll=+/-90deg gimbal-lock flips!
+        # Old Android getOrientation() Euler angles flip azimuth by 90-180 deg whenever roll crosses +/-90 deg.
         self._yaw_clean = np.ones(len(self._times), dtype=bool)
+        self.yaw_corrupted: bool = False
         if (not self.is_high_rate) and len(self._times) >= 3:
             e_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
             glitch_ts: List[float] = []
+            spikes_90 = 0
+            spikes_120 = 0
+            valid_steps = 0
             for idx_r in range(1, len(self._rots)):
                 dt_s = max((float(self._times[idx_r]) - float(self._times[idx_r - 1])) / 1000.0, 1e-3)
                 if dt_s > 0.5:
                     continue
+                valid_steps += 1
                 w_enu = so3_log(self._rots[idx_r] @ self._rots[idx_r - 1].T)
                 yaw_rate_dps = abs(math.degrees(float(np.dot(w_enu, e_up)))) / dt_s
+                if yaw_rate_dps > 90.0:
+                    spikes_90 += 1
+                if yaw_rate_dps > 120.0:
+                    spikes_120 += 1
                 if yaw_rate_dps > 180.0:
                     glitch_ts.append(float(self._times[idx_r]))
-            if glitch_ts:
+
+            rolls_abs = np.array([abs(r.roll_deg) for r in valid], dtype=np.float64) if valid else np.zeros(0)
+            near_gimbal_frac = float(np.mean(np.abs(rolls_abs - 90.0) < 12.0)) if len(rolls_abs) > 0 else 0.0
+            frac_90 = float(spikes_90) / float(max(valid_steps, 1))
+            if (spikes_120 >= 3) or (frac_90 >= 0.08) or (near_gimbal_frac >= 0.40 and spikes_90 >= 2):
+                # Entire legacy compass yaw channel is corrupted by magnetic/gimbal-lock flips:
+                # disable compass yaw globally while preserving exact gravity (pitch/roll) & barometer!
+                self.yaw_corrupted = True
+                self._yaw_clean[:] = False
+            elif glitch_ts:
                 g_arr = np.asarray(glitch_ts, dtype=np.float64)
                 for idx_r in range(len(self._times)):
-                    if float(np.min(np.abs(g_arr - float(self._times[idx_r])))) <= 450.0:
+                    if float(np.min(np.abs(g_arr - float(self._times[idx_r])))) <= 800.0:
                         self._yaw_clean[idx_r] = False
 
         # Full telemetry streams for stationary detection, barometer altitude & fresh GNSS fixes

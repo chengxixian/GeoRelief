@@ -7,15 +7,15 @@ from dataclasses import dataclass, asdict
 from typing import Literal, Optional
 
 
-BackboneId = Literal["da3-small", "da3-base", "vggt-omega", "vggt-1b", "pi3x"]
-ComputeDevice = Literal["auto", "cuda", "cpu"]
+BackboneId = Literal["da3-small", "da3-base", "vggt-omega", "vggt-1b", "pi3x", "panovggt"]
+ComputeDevice = Literal["auto", "cuda", "rocm", "cpu"]
 
 
 @dataclass
 class KVSlamConfig:
     # Backbone, compute device & resolution
     backbone: BackboneId = "da3-base"
-    device: ComputeDevice = "auto"   # auto | cuda | cpu
+    device: ComputeDevice = "auto"   # auto | cuda | rocm | cpu
     pixel_budget: int = 308          # 224 (fast) | 308 (default) | 512 (high-res)
     patch_size: int = 14
     dtype: str = "bfloat16"          # bfloat16 | float16 | float32
@@ -32,7 +32,7 @@ class KVSlamConfig:
     match_dist_rel_thresh: float = 0.05   # 3D relative distance threshold for valid match
     match_gn_iters: int = 3               # Iterative Gauss-Newton ray projection steps (precomputed Jacobian)
 
-    # Sec. 3.3 Historical support view selection (bounded k=10 for O(1) long-sequence speed & tighter local geometry)
+    # Sec. 3.3 Historical support view selection. k is the effective per-job budget.
     k: int = 10                      # Max active views in local mapping (incl. current frame)
     n_pool: int = 18                 # Max candidate pool size
     r_sp: float = 5.0                # Spatial search radius in world units
@@ -61,12 +61,22 @@ class KVSlamConfig:
     video_rotation_deg: int = 0      # User manual CW extra rotation: 0 (auto) | 90 | 180 | 270
     enable_georef: bool = True       # Align visual Sim(3) map to GeoRelief GNSS/Baro ENU
     enable_tsdf_mesh: bool = True    # Generate ghost-free mesh via Poisson/TSDF postprocessing
+    enable_auto_bake: bool = True    # Automatically bake UV-textured 3D mesh after reconstruction finishes
+    bake_method: str = "tsdf"        # "tsdf" (High-Res Sparse VoxelBlockGrid TSDF, default) | "neural_sdf" (AI Hole-Filling SDF)
+    bake_texture_size: int = 2048    # Auto-bake UV atlas resolution: 1024 (fast) | 2048 (HD) | 4096 (4K Ultra)
+    bake_target_triangles: int = 260_000
     dem_cell_size_m: float = 0.25    # High-resolution DEM cell size (meters)
-    max_preview_points: int = 120_000
+    max_preview_points: int = 1_000_000
 
     # Download / cache settings
     hf_endpoint: Optional[str] = None
     allow_noncommercial_models: bool = False
+    refine_poses: bool = True        # Final cross-checked RGB-D adjustment
+    cache_frames: int = 0           # 0 = automatic, otherwise requested upper bound (including current frame)
+
+    # LoopVGGT (arXiv:2611.38227) training-free damped-Euler block-window refinement
+    enable_loop_vggt: bool = False
+    loop_vggt_k: int = 0            # 0 = paper-optimal default K per backbone (4 for VGGT/VGGT-Omega, 3 for Pi3/Pano/DA3)
 
     def to_dict(self) -> dict:
         return asdict(self)

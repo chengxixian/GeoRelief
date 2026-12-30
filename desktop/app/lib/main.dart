@@ -56,7 +56,7 @@ class _GeoReliefDesktopAppState extends State<GeoReliefDesktopApp> {
       builder: (context, _) {
         _ensureThemes();
         return MaterialApp(
-          title: 'GeoRelief Desktop v1.7.4 · KV-SLAM 三维测绘工作站',
+          title: 'GeoRelief Desktop v1.7.5 · KV-SLAM 三维测绘工作站',
           debugShowCheckedModeBanner: false,
           themeMode: _controller.themeMode.toFlutter(),
           theme: _cachedLightTheme,
@@ -122,7 +122,7 @@ class _MainShellState extends State<_MainShell> {
                   style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12, color: cs.onSurface),
                 ),
                 Text(
-                  'KV-SLAM v1.7.4',
+                  'KV-SLAM v1.7.9',
                   style: GeoReliefTheme.monoMetric.copyWith(fontSize: 9.5, color: cs.primary),
                 ),
                 const SizedBox(height: 16),
@@ -250,6 +250,11 @@ class _MainShellState extends State<_MainShell> {
                                   ),
                                 1 => PointCloudViewport(
                                     cloud: c.pointCloud,
+                                    bakedMesh: c.bakedMesh,
+                                    bakeRevision: c.bakeRevision,
+                                    isBaking: c.isBaking,
+                                    bakeProgress: c.bakeProgress,
+                                    bakeMessage: c.bakeMessage,
                                     isRunning: c.isRunning,
                                     renderBackendMode: c.renderBackendMode,
                                   ),

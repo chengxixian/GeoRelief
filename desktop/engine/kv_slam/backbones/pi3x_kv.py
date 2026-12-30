@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 from .base import BackboneCacheResult, BackboneQueryResult, GeometryBackbone, KVCache
 from .da3_kv import _gem_descriptor
+from .loop_vggt import LoopVGGTConfig, damped_euler_loop
 
 
 def _pi3x_global_block_kv(
@@ -75,6 +76,10 @@ class Pi3XKVBackbone(GeometryBackbone):
         # Drop unused multimodal depth/pose encoders to save ~3GB VRAM (essential on 8GB GPUs)
         self.model.disable_multimodal(free_cuda_cache=(self._device.type == "cuda"))
         self.model.to(device=self._device, dtype=self._dtype).eval()
+        self._loop_cfg: LoopVGGTConfig = LoopVGGTConfig()
+
+    def set_loop_config(self, cfg: Optional[LoopVGGTConfig]) -> None:
+        self._loop_cfg = cfg if cfg is not None else LoopVGGTConfig()
 
     @property
     def name(self) -> str:
@@ -116,25 +121,58 @@ class Pi3XKVBackbone(GeometryBackbone):
 
             saved_kv_map: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
             temp_features = None
-            for i, blk in enumerate(m.decoder):
-                if i % 2 == 0:
-                    pos_i = pos.reshape(B * N, hw, -1)
-                    hidden = hidden.reshape(B * N, hw, -1)
-                    hidden = blk(hidden, xpos=pos_i)
-                else:
-                    pos_i = pos.reshape(B, N * hw, -1)
-                    hidden = hidden.reshape(B, N * hw, -1)
-                    hidden, saved = _pi3x_global_block_kv(
-                        blk,
-                        hidden,
-                        xpos=pos_i,
-                        kv_in=kv_in.get(i) if kv_in is not None else None,
-                        capture_kv=capture_kv,
+            dec_len = len(m.decoder)
+            loop = self._loop_cfg
+            loop_b0 = 2 * loop.start
+            loop_b1 = 2 * loop.end + 1
+            can_loop = loop.active and loop_b1 < (dec_len - 2)
+
+            def _run_pi3_block(h_in: torch.Tensor, b_idx: int, do_capture: bool) -> torch.Tensor:
+                blk = m.decoder[b_idx]
+                if b_idx % 2 == 0:
+                    return blk(h_in.reshape(B * N, hw, -1), xpos=pos.reshape(B * N, hw, -1))
+                h_g, saved = _pi3x_global_block_kv(
+                    blk,
+                    h_in.reshape(B, N * hw, -1),
+                    xpos=pos.reshape(B, N * hw, -1),
+                    kv_in=kv_in.get(b_idx) if kv_in is not None else None,
+                    capture_kv=do_capture,
+                )
+                if saved is not None:
+                    saved_kv_map[b_idx] = saved
+                return h_g
+
+            i = 0
+            while i < dec_len:
+                if can_loop and i == loop_b0:
+                    x0 = hidden.reshape(B, N, hw, -1)
+                    anchor = x0
+                    for b_i in range(loop_b0, loop_b1 + 1):
+                        anchor = _run_pi3_block(anchor, b_i, do_capture=False)
+                    anchor = anchor.reshape(B, N, hw, -1)
+
+                    def _replay_pi3(h: torch.Tensor, is_last: bool) -> torch.Tensor:
+                        cur = h
+                        for b_i in range(loop_b0, loop_b1 + 1):
+                            cur = _run_pi3_block(cur, b_i, do_capture=(capture_kv and is_last))
+                        return cur.reshape(B, N, hw, -1)
+
+                    hidden = damped_euler_loop(
+                        x0,
+                        anchor,
+                        _replay_pi3,
+                        loop.stages,
+                        token_scope=loop.token_scope,
+                        anchor_beta=loop.anchor_beta,
+                        patch_token_start=m.patch_start_idx,
                     )
-                    if saved is not None:
-                        saved_kv_map[i] = saved
-                if i == len(m.decoder) - 2:
+                    i = loop_b1 + 1
+                    continue
+
+                hidden = _run_pi3_block(hidden, i, do_capture=capture_kv)
+                if i == dec_len - 2:
                     temp_features = hidden.clone().reshape(B * N, hw, -1)
+                i += 1
 
             concat = torch.cat((temp_features, hidden.reshape(B * N, hw, -1)), dim=-1)
             out = m.forward_head(concat, pos.reshape(B * N, hw, -1), B, N, H, W, patch_h, patch_w)
@@ -197,5 +235,5 @@ class Pi3XKVBackbone(GeometryBackbone):
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-            if hasattr(torch.cuda, "ipc_collect"):
+            if not torch.version.hip and hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()

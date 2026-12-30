@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+from ..compute import nvidia
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load
@@ -38,6 +39,7 @@ from safetensors.torch import load_file as safetensors_load
 from ..geometry import backproject_depth_to_pointmap
 from .base import BackboneCacheResult, BackboneQueryResult, GeometryBackbone, KVCache
 from .da3_kv import _gem_descriptor, _img_fingerprint
+from .loop_vggt import LoopVGGTConfig, damped_euler_loop
 
 
 RopeCosSin = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
@@ -45,7 +47,7 @@ RopeCosSin = Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 def _supports_hardware_fp8(device: torch.device) -> bool:
     """Return True if CUDA device supports native FP8 Tensor Core `_scaled_mm` (SM >= 8.9)."""
-    if device.type != "cuda" or not hasattr(torch, "_scaled_mm") or not hasattr(torch, "float8_e4m3fn"):
+    if not nvidia(device) or not hasattr(torch, "_scaled_mm") or not hasattr(torch, "float8_e4m3fn"):
         return False
     try:
         major, minor = torch.cuda.get_device_capability(device)
@@ -264,6 +266,7 @@ class VGGTKVBackbone(GeometryBackbone):
         self._dpt_pos_cache: Dict[Tuple[int, int, int, int, int, torch.dtype], torch.Tensor] = {}
         self._fp8_layers: List[FP8Linear] = []
         self._build_count: int = 0
+        self._loop_cfg: LoopVGGTConfig = LoopVGGTConfig()
         self.quantization_mode: str = "float32"
 
         try:
@@ -322,7 +325,7 @@ class VGGTKVBackbone(GeometryBackbone):
         if len(missing) > 10:
             raise RuntimeError(f"VGGT checkpoint mismatch: {len(missing)} missing keys (e.g. {missing[:3]})")
 
-        if self._device.type == "cuda":
+        if nvidia(self._device):
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
             torch.backends.cudnn.benchmark = False
@@ -331,8 +334,8 @@ class VGGTKVBackbone(GeometryBackbone):
 
         self._patch_cache: "OrderedDict[bytes, torch.Tensor]" = OrderedDict()
         self._cg_pool: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
-        self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if self._device.type == "cuda" else None
-        self._cg_disabled: bool = False
+        self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if nvidia(self._device) else None
+        self._cg_disabled: bool = not nvidia(self._device)
         self.model.eval()
 
         # Hardware FP8 quantization on Ada/Hopper/Blackwell (SM >= 8.9): quantize aggregator &
@@ -389,6 +392,26 @@ class VGGTKVBackbone(GeometryBackbone):
     def _set_fp8_calibrating(self, flag: bool) -> None:
         for mod in self._fp8_layers:
             mod._calibrating = flag
+
+    def set_loop_config(self, cfg: Optional[LoopVGGTConfig]) -> None:
+        new_cfg = cfg if cfg is not None else LoopVGGTConfig()
+        if new_cfg == self._loop_cfg:
+            return
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize(self._device)
+            except Exception:
+                pass
+        for entry in list(getattr(self, "_cg_pool", {}).values()):
+            g = entry.get("graph") if isinstance(entry, dict) else None
+            if g is not None and hasattr(g, "reset"):
+                try:
+                    g.reset()
+                except Exception:
+                    pass
+        if hasattr(self, "_cg_pool"):
+            self._cg_pool.clear()
+        self._loop_cfg = new_cfg
 
     @property
     def name(self) -> str:
@@ -518,50 +541,117 @@ class VGGTKVBackbone(GeometryBackbone):
             rope_global = rope_frame
 
         _, P, C = tokens.shape
-        frame_idx = 0
-        global_idx = 0
         output_list: List[Optional[torch.Tensor]] = []
         saved_kv_map: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
-        cached_indices = getattr(agg, "cached_layer_indices", {4, 11, 17, agg.depth - 1})
+        cached_indices = set(getattr(agg, "cached_layer_indices", {4, 11, 17, agg.depth - 1}))
 
-        for _ in range(agg.aa_block_num):
-            frame_inters: List[torch.Tensor] = []
-            global_inters: List[torch.Tensor] = []
-            for attn_type in agg.aa_order:
-                if attn_type == "frame":
-                    tokens = tokens.view(B * S, P, C)
-                    for _ in range(agg.aa_block_size):
-                        tokens, _ = _vggt_block_fast_kv(
-                            agg.frame_blocks[frame_idx],
-                            tokens,
-                            rope_cs=rope_frame,
-                            kv_in=None,
-                            capture_kv=False,
-                        )
-                        frame_idx += 1
-                        frame_inters.append(tokens.view(B, S, P, C))
-                elif attn_type == "global":
-                    tokens = tokens.view(B, S * P, C)
-                    for _ in range(agg.aa_block_size):
-                        layer_kv = kv_in.get(global_idx) if kv_in is not None else None
-                        tokens, saved = _vggt_block_fast_kv(
-                            agg.global_blocks[global_idx],
-                            tokens,
-                            rope_cs=rope_global,
-                            kv_in=layer_kv,
-                            capture_kv=capture_kv,
-                        )
-                        if saved is not None:
-                            saved_kv_map[global_idx] = saved
-                        global_idx += 1
-                        global_inters.append(tokens.view(B, S, P, C))
+        loop = self._loop_cfg
+        can_pair_loop = (
+            loop.active
+            and agg.aa_block_size == 1
+            and list(agg.aa_order) == ["frame", "global"]
+            and loop.end < agg.aa_block_num
+            and not cached_indices.intersection(range(loop.start, loop.end + 1))
+        )
 
-            for i in range(len(frame_inters)):
-                layer_idx = len(output_list)
-                if layer_idx in cached_indices:
-                    output_list.append(torch.cat([frame_inters[i], global_inters[i]], dim=-1))
+        if can_pair_loop:
+            def _run_pair(tok_4d: torch.Tensor, p_idx: int, do_capture: bool) -> Tuple[torch.Tensor, torch.Tensor]:
+                t_f, _ = _vggt_block_fast_kv(
+                    agg.frame_blocks[p_idx],
+                    tok_4d.reshape(B * S, P, C),
+                    rope_cs=rope_frame,
+                    kv_in=None,
+                    capture_kv=False,
+                )
+                f_4d = t_f.view(B, S, P, C)
+                layer_kv = kv_in.get(p_idx) if kv_in is not None else None
+                t_g, saved = _vggt_block_fast_kv(
+                    agg.global_blocks[p_idx],
+                    f_4d.reshape(B, S * P, C),
+                    rope_cs=rope_global,
+                    kv_in=layer_kv,
+                    capture_kv=do_capture,
+                )
+                if saved is not None:
+                    saved_kv_map[p_idx] = saved
+                return f_4d, t_g.view(B, S, P, C)
+
+            tok_4d = tokens.view(B, S, P, C)
+            pair_idx = 0
+            while pair_idx < agg.aa_block_num:
+                if pair_idx == loop.start:
+                    x0 = tok_4d
+                    anchor = x0
+                    for p_i in range(loop.start, loop.end + 1):
+                        _, anchor = _run_pair(anchor, p_i, do_capture=False)
+
+                    def _replay_window(h: torch.Tensor, is_last: bool) -> torch.Tensor:
+                        cur = h
+                        for p_i in range(loop.start, loop.end + 1):
+                            _, cur = _run_pair(cur, p_i, do_capture=(capture_kv and is_last))
+                        return cur
+
+                    tok_4d = damped_euler_loop(
+                        x0,
+                        anchor,
+                        _replay_window,
+                        loop.stages,
+                        token_scope=loop.token_scope,
+                        anchor_beta=loop.anchor_beta,
+                        patch_token_start=agg.patch_start_idx,
+                    )
+                    for _ in range(loop.start, loop.end + 1):
+                        output_list.append(None)
+                    pair_idx = loop.end + 1
+                    continue
+
+                f_out, tok_4d = _run_pair(tok_4d, pair_idx, do_capture=capture_kv)
+                if pair_idx in cached_indices:
+                    output_list.append(torch.cat([f_out, tok_4d], dim=-1))
                 else:
                     output_list.append(None)
+                pair_idx += 1
+        else:
+            frame_idx = 0
+            global_idx = 0
+            for _ in range(agg.aa_block_num):
+                frame_inters: List[torch.Tensor] = []
+                global_inters: List[torch.Tensor] = []
+                for attn_type in agg.aa_order:
+                    if attn_type == "frame":
+                        tokens = tokens.view(B * S, P, C)
+                        for _ in range(agg.aa_block_size):
+                            tokens, _ = _vggt_block_fast_kv(
+                                agg.frame_blocks[frame_idx],
+                                tokens,
+                                rope_cs=rope_frame,
+                                kv_in=None,
+                                capture_kv=False,
+                            )
+                            frame_idx += 1
+                            frame_inters.append(tokens.view(B, S, P, C))
+                    elif attn_type == "global":
+                        tokens = tokens.view(B, S * P, C)
+                        for _ in range(agg.aa_block_size):
+                            layer_kv = kv_in.get(global_idx) if kv_in is not None else None
+                            tokens, saved = _vggt_block_fast_kv(
+                                agg.global_blocks[global_idx],
+                                tokens,
+                                rope_cs=rope_global,
+                                kv_in=layer_kv,
+                                capture_kv=capture_kv,
+                            )
+                            if saved is not None:
+                                saved_kv_map[global_idx] = saved
+                            global_idx += 1
+                            global_inters.append(tokens.view(B, S, P, C))
+
+                for i in range(len(frame_inters)):
+                    layer_idx = len(output_list)
+                    if layer_idx in cached_indices:
+                        output_list.append(torch.cat([frame_inters[i], global_inters[i]], dim=-1))
+                    else:
+                        output_list.append(None)
 
         return output_list, agg.patch_start_idx, descriptors, saved_kv_map, patch_tokens
 
@@ -822,5 +912,5 @@ class VGGTKVBackbone(GeometryBackbone):
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-            if hasattr(torch.cuda, "ipc_collect"):
+            if not torch.version.hip and hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()

@@ -15,7 +15,8 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  late bool _installCuda;
+  late String _installBackend;
+  bool _existingOnly = false;
   bool _useChinaMirror = true;
   bool _forceReinstallTorch = false;
   late final TextEditingController _venvCtrl;
@@ -24,7 +25,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     final c = widget.controller;
-    _installCuda = c.cudaAvailable;
+    _installBackend = c.systemInfo?.gpuBackend ?? (c.cudaAvailable ? 'cuda' : 'cpu');
     _venvCtrl = TextEditingController(text: c.engine.defaultTargetVenv);
   }
 
@@ -162,10 +163,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       label: Text('自动优选'),
                     ),
                     ButtonSegment(
-                      value: 'cuda',
+                      value: c.gpuDevice,
                       icon: const Icon(Icons.memory_rounded, size: 16),
-                      label: const Text('GPU (CUDA)'),
-                      enabled: c.cudaAvailable,
+                      label: Text(c.gpuDevice == 'rocm' ? 'GPU (ROCm)' : 'GPU (CUDA)'),
+                      enabled: c.gpuAvailable,
                     ),
                     const ButtonSegment(
                       value: 'cpu',
@@ -184,11 +185,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const SizedBox(height: 14),
                 _diagRow('当前计算策略', switch (c.jobConfig.device) {
                   'cuda' => '强制 GPU (CUDA)',
+                  'rocm' => '强制 GPU (ROCm)',
                   'cpu' => '强制 CPU',
-                  _ => c.cudaAvailable ? '自动（当前使用 GPU CUDA）' : '自动（当前使用 CPU）',
+                  _ => c.rocmAvailable ? '自动（当前使用 GPU ROCm）' : c.cudaAvailable ? '自动（当前使用 GPU CUDA）' : '自动（当前使用 CPU）',
                 }),
                 _diagRow('GPU 设备', sys?.gpuName ?? eng.detectedGpuName),
                 _diagRow('CUDA 状态', (sys?.cudaAvailable ?? false) ? '可用 (VRAM ${sys!.vramTotalGb} GB)' : '不可用'),
+                _diagRow('ROCm 状态', c.rocmAvailable ? '可用 · ${sys!.gpuArch} · HIP ${sys.hipVersion}' : '不可用'),
+                if (sys != null && sys.gpuError.isNotEmpty) Text(sys.gpuError, style: TextStyle(color: cs.error)),
                 _diagRow('CPU 核心数', sys != null ? '${sys.cpuCores} 核 (${sys.cpuName})' : '-'),
                 _diagRow('PyTorch 版本', sys?.torchVersion.isNotEmpty == true ? sys!.torchVersion : '未检测到'),
                 _diagRow('Depth Anything 3', (sys?.da3Installed ?? false) ? '已就绪 (Apache-2.0)' : '未安装'),
@@ -318,7 +322,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Chip(
                       label: Text(
                         (sys?.torchInstalled ?? false)
-                            ? ((sys?.cudaAvailable ?? false) ? '已装 CUDA 版' : '已装 CPU 版')
+                            ? (sys?.gpuBackend == 'rocm' ? '已装 ROCm 版' : sys?.gpuBackend == 'cuda' ? '已装 CUDA 版' : '已装 CPU 版')
                             : '待安装',
                         style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
                       ),
@@ -329,28 +333,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '新电脑首次启动时会自动进入引导页提示安装；在此也可随时一键安装、修复环境，或在 CUDA GPU 版与纯 CPU 轻量版 PyTorch 之间自由切换。',
+                  'AMD ROCm 使用独立目录。切换前请先保存重建成果，切换运行时会重启本地引擎。',
                   style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12, height: 1.45),
                 ),
                 const SizedBox(height: 16),
 
                 Text('选择要安装的 PyTorch 版本', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
                 const SizedBox(height: 8),
-                SegmentedButton<bool>(
+                SegmentedButton<String>(
                   segments: const [
-                    ButtonSegment(
-                      value: true,
-                      icon: Icon(Icons.memory_rounded, size: 16),
-                      label: Text('CUDA GPU 版（自动适配 RTX 50/40/30/20）'),
-                    ),
-                    ButtonSegment(
-                      value: false,
-                      icon: Icon(Icons.developer_board_rounded, size: 16),
-                      label: Text('纯 CPU 轻量版（约 300 MB）'),
-                    ),
+                    ButtonSegment(value: 'cuda', label: Text('NVIDIA CUDA')),
+                    ButtonSegment(value: 'rocm', label: Text('AMD ROCm')),
+                    ButtonSegment(value: 'cpu', label: Text('纯 CPU')),
                   ],
-                  selected: {_installCuda},
-                  onSelectionChanged: (setupBusy || c.isRunning) ? null : (s) => setState(() => _installCuda = s.first),
+                  selected: {_installBackend},
+                  onSelectionChanged: (setupBusy || c.isRunning || c.isBaking) ? null : (s) => setState(() {
+                    _installBackend = s.first;
+                    _venvCtrl.text = eng.targetFor(_installBackend);
+                    _existingOnly = eng.hasTorchRuntime(_venvCtrl.text, _installBackend);
+                  }),
+                ),
+                if (_installBackend == 'rocm')
+                  const Text('Windows 11 · AMD 官方源 · 780M 自动选择 gfx1103。请使用兼容的 AMD 驱动和英文安装路径。'),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('接入已有运行时，仅自检并切换', style: TextStyle(fontSize: 13)),
+                  subtitle: const Text('可选择已安装依赖的自定义 PyTorch 环境，不修改其中的软件包。'),
+                  value: _existingOnly,
+                  onChanged: setupBusy ? null : (v) => setState(() => _existingOnly = v),
                 ),
                 const SizedBox(height: 12),
 
@@ -381,15 +391,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   value: _useChinaMirror,
-                  onChanged: (setupBusy || c.isRunning) ? null : (v) => setState(() => _useChinaMirror = v),
-                  title: const Text('启用国内加速镜像（交大 / 南大 PyTorch + 清华 PyPI，失败自动切换）', style: TextStyle(fontSize: 13)),
+                  onChanged: (_existingOnly || setupBusy || c.isRunning) ? null : (v) => setState(() => _useChinaMirror = v),
+                  title: const Text('启用国内加速镜像（ROCm 组件固定使用 AMD 官方源）', style: TextStyle(fontSize: 13)),
                   subtitle: const Text('国内网络环境下推荐开启，自动回退多镜像确保下载成功', style: TextStyle(fontSize: 11)),
                 ),
                 SwitchListTile(
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   value: _forceReinstallTorch,
-                  onChanged: (setupBusy || c.isRunning) ? null : (v) => setState(() => _forceReinstallTorch = v),
+                  onChanged: (_existingOnly || setupBusy || c.isRunning) ? null : (v) => setState(() => _forceReinstallTorch = v),
                   title: const Text('强制卸载并重装 PyTorch（修复损坏或同版本重装）', style: TextStyle(fontSize: 13)),
                   subtitle: const Text('切换 CUDA ↔ CPU 时脚本会自动卸载旧版，无需手动清理', style: TextStyle(fontSize: 11)),
                 ),
@@ -437,16 +447,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                     const SizedBox(width: 10),
                     FilledButton.icon(
-                      onPressed: (setupBusy || c.isRunning)
+                      onPressed: (setupBusy || c.isRunning || c.isBaking)
                           ? null
                           : () => c.installOrSwitchPyTorch(
-                                useCuda: _installCuda,
+                                useCuda: _installBackend == 'cuda',
+                                useRocm: _installBackend == 'rocm',
+                                existingOnly: _existingOnly,
                                 useChinaMirror: _useChinaMirror,
                                 forceReinstallTorch: _forceReinstallTorch,
                                 targetVenvDir: _venvCtrl.text,
                               ),
                       icon: const Icon(Icons.download_for_offline_rounded, size: 18),
-                      label: Text(setupBusy ? '正在安装，请稍候...' : '一键安装 / 切换 PyTorch'),
+                      label: Text(setupBusy ? '正在配置，请稍候...' : _existingOnly ? '验证并切换运行时' : '一键安装 / 切换 PyTorch'),
                     ),
                   ],
                 ),
@@ -468,7 +480,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Icon(Icons.gavel_rounded, color: cs.primary, size: 20),
                     const SizedBox(width: 8),
                     Text(
-                      'GeoRelief Desktop v1.7.4 · 开源协议与学术致谢 (GNU GPL v3.0)',
+                      'GeoRelief Desktop v1.7.9 · 开源协议与学术致谢 (GNU GPL v3.0)',
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
                     ),
                   ],
@@ -478,6 +490,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   '• 本软件（GeoRelief Android + GeoRelief Desktop Flutter 客户端 + KV-SLAM 融合引擎）遵循 GNU General Public License v3.0 (GPL-3.0) 开源发布。\n'
                   '• 核心算法参考论文：Zhang, Cheng, Taher, Davison (Imperial College London), "KV-SLAM: Real-Time SLAM via Flexible KV Caching" (arXiv:2612.00050, 2026)。\n'
                   '• 默认几何模型权重采用 ByteDance Seed 开源的 Depth Anything 3 (DA3-Small / DA3-Base, Apache-2.0)，与 GPL v3 完全兼容。\n'
+                  '• 360° 全景重建模型采用 YijingGuo/PanoVGGT (MIT / Apache-2.0)，与 GPL v3 完全兼容，支持等距柱状 2∶1 全景视频与图像序列。\n'
+                  '• 免训练推理期循环精修参考 Visionary-Laboratory/LoopVGGT (arXiv:2611.38227, MIT)，无需额外权重即可在全系几何骨干上开启阻尼欧拉层窗重放。\n'
                   '• 可选高精度模型 π³X (yyfz233/Pi3X) 权重遵循 CC BY-NC 4.0 非商用协议，不随本安装包分发，仅在用户确认协议后自行下载使用。',
                   style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12.5, height: 1.55),
                 ),

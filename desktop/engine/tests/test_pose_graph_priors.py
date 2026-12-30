@@ -66,6 +66,37 @@ class PoseGraphPriorTests(unittest.TestCase):
         matrix = solver.call_args.args[0]
         np.testing.assert_allclose((matrix - matrix.T).data, 0.0, atol=1e-10)
 
+    def test_legacy_gimbal_lock_compass_flips_disable_yaw_globally(self):
+        from kv_slam.georef import ImuAttitudeModel, TelemetryRecord
+
+        # Simulate legacy 15Hz landscape (roll ~ 90 deg) Euler telemetry flipping +/-180 deg
+        recs = []
+        for i in range(40):
+            az = 270.0 if (i // 4) % 2 == 0 else 75.0
+            recs.append(
+                TelemetryRecord(
+                    t_rel_ms=float(i * 100),
+                    t_utc_ms=1700000000000 + i * 100,
+                    has_gnss=False,
+                    lat=0.0,
+                    lon=0.0,
+                    east_m=0.0,
+                    north_m=0.0,
+                    fused_alt_m=100.0,
+                    h_acc_m=10.0,
+                    v_acc_m=1.0,
+                    is_stationary=False,
+                    azimuth_deg=az,
+                    pitch_deg=-10.0,
+                    roll_deg=89.5 + (i % 3) * 0.6,
+                    orientation_valid=True,
+                )
+            )
+        imu = ImuAttitudeModel(recs)
+        self.assertTrue(imu.yaw_corrupted)
+        for i in range(40):
+            self.assertFalse(imu.query_is_yaw_clean(float(i * 100)))
+
 
 if __name__ == "__main__":
     unittest.main()

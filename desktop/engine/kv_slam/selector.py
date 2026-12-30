@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from .config import KVSlamConfig
+from .locality import local_candidates
 from .geometry import (
     PreparedMatchTarget,
     batched_pointmap_match,
@@ -245,8 +246,8 @@ def select_historical_support_views(
 
     Builds bounded pool P_t <= A u R_t u S_t (max N_pool=32), qualifies candidates
     covering >= 3% valid pixels, then runs greedy submodular max-coverage on Eq. (5)
-    until Eq. (6) F_t(B) >= tau_sel * F_t(P_t+) with at least ceil(k/2)-1 views
-    and at most k-1 views.
+    until Eq. (6) F_t(B) >= tau_sel * F_t(P_t+). Aim for ceil(k/2)-1 qualified
+    views, at most k-1. Extra cache capacity never expands the weak-overlap fallback.
 
     Returns:
         (selected_H_t, joint_cov_H_t, best_pair_H_t)
@@ -254,13 +255,18 @@ def select_historical_support_views(
     k = cfg.k
     min_views = max(1, math.ceil(k / 2) - 1)
     max_views = max(1, k - 1)
+    # The previous 6/10-view windows fell back to 2/4 recent anchors. Enlarging
+    # that fallback would pull unrelated views into the map during abrupt turns.
+    legacy_k = 6 if cfg.backbone in ("vggt-omega", "vggt-1b", "pi3x") else 10
+    fallback_views = min(min_views, legacy_k // 2 - 1)
 
     # 1. Construct bounded candidate pool P_t: A -> R_t (recent k) -> S_t (spatial within r_sp)
+    allowed = local_candidates(all_kf_ids, kf_poses_world, cfg, view=cur_pose_world)
     pool: List[int] = []
     seen = set()
 
     def _add(kf_id: int) -> None:
-        if kf_id not in seen and len(pool) < cfg.n_pool:
+        if kf_id in allowed and kf_id not in seen and len(pool) < cfg.n_pool:
             seen.add(kf_id)
             pool.append(kf_id)
 
@@ -272,7 +278,7 @@ def select_historical_support_views(
         _add(kid)
 
     cur_center = cur_pose_world[:3, 3]
-    unseen_ids = [kid for kid in all_kf_ids if kid not in seen]
+    unseen_ids = sorted(allowed - seen, reverse=True)
     if unseen_ids:
         centers = np.array([kf_poses_world[kid][:3, 3] for kid in unseen_ids], dtype=np.float64)
         dists = np.linalg.norm(centers - cur_center[None, :], axis=1)
@@ -305,7 +311,7 @@ def select_historical_support_views(
     qualified = [kid for kid in pool if eval_res.per_kf_q.get(kid, 0.0) >= cfg.min_cand_coverage]
     if not qualified:
         # Fallback: take recent committed keyframes
-        fallback = list(all_kf_ids[-min_views:])
+        fallback = [kid for kid in all_kf_ids[-max(12, k):] if kid in allowed][-fallback_views:]
         return fallback, 0.0, 0.0
 
     # Compute total pool support F_t(P_t+) in one vectorized GPU op
@@ -319,6 +325,15 @@ def select_historical_support_views(
     cur_val = 0.0
 
     while rem_indices and len(selected) < max_views:
+        # After normal coverage is met, additional context must really match
+        # in both directions. A sliver of overlap during a turn is not enough.
+        if k > legacy_k and (len(selected) >= legacy_k - 1 or (
+                len(selected) >= fallback_views and cur_val >= cfg.tau_sel * total_support)):
+            rem_indices = [idx for idx in rem_indices
+                           if min(eval_res.per_kf_p.get(qualified[idx], 0.0),
+                                  eval_res.per_kf_q.get(qualified[idx], 0.0)) >= cfg.tau_pair]
+            if not rem_indices:
+                break
         rem_stack = qual_maps[rem_indices]  # (R, Hs, Ws)
         cand_vals = torch.maximum(cur_max.unsqueeze(0), rem_stack).flatten(1).sum(dim=1)
         best_pos = int(torch.argmax(cand_vals).item())
@@ -332,14 +347,14 @@ def select_historical_support_views(
             if cur_val >= cfg.tau_sel * total_support:
                 break
 
-    # Supplement with recent committed keyframes if fewer than ceil(k/2)-1
-    if len(selected) < min_views:
+    # Supplement only the original minimum when too few views pass the overlap gate.
+    if len(selected) < fallback_views:
         sel_set = set(selected)
-        for kid in reversed(all_kf_ids):
-            if kid not in sel_set:
+        for kid in reversed(all_kf_ids[-max(12, k):]):
+            if kid in allowed and kid not in sel_set:
                 selected.append(kid)
                 sel_set.add(kid)
-                if len(selected) >= min_views:
+                if len(selected) >= fallback_views:
                     break
 
     # Compute c_t(H_t) and b_t(H_t) for map reuse decision (Sec. 3.4)

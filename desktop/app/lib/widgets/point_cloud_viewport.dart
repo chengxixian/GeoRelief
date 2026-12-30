@@ -10,13 +10,21 @@ import '../models/slam_models.dart';
 import '../services/d3d11_point_cloud_bridge.dart';
 import '../theme/georelief_theme.dart';
 
+int _canvasPointCount(int count, bool streaming) => math.min(count, streaming ? 50000 : 120000);
+
 enum PointColorMode {
   rgb('真实色彩'),
   elevation('高程热力'),
-  contour('等高分层');
+  contour('等高分层'),
+  clay('白模');
 
   final String label;
   const PointColorMode(this.label);
+}
+
+enum ViewportDisplayMode {
+  pointCloud,
+  bakedMesh,
 }
 
 enum OrbitControlMode {
@@ -212,9 +220,14 @@ class _Quat {
   int get hashCode => Object.hash(w, x, y, z);
 }
 
-/// Smooth 60 FPS Blender-style 3-axis quaternion interactive 3D point cloud, camera frustum & follow-video viewport.
+/// Smooth 60 FPS Blender-style 3-axis quaternion interactive 3D point cloud, baked textured mesh & radial morph viewport.
 class PointCloudViewport extends StatefulWidget {
   final PointCloudBuffer cloud;
+  final BakedMeshBuffer? bakedMesh;
+  final int bakeRevision;
+  final bool isBaking;
+  final double bakeProgress;
+  final String bakeMessage;
   final bool compact;
   final bool isRunning;
   final String renderBackendMode; // 'igpu' | 'dgpu' | 'cpu'
@@ -222,6 +235,11 @@ class PointCloudViewport extends StatefulWidget {
   const PointCloudViewport({
     super.key,
     required this.cloud,
+    this.bakedMesh,
+    this.bakeRevision = 0,
+    this.isBaking = false,
+    this.bakeProgress = 0.0,
+    this.bakeMessage = '',
     this.compact = false,
     this.isRunning = false,
     this.renderBackendMode = 'igpu',
@@ -231,8 +249,8 @@ class PointCloudViewport extends StatefulWidget {
   State<PointCloudViewport> createState() => _PointCloudViewportState();
 }
 
-({double meanX, double meanY, double meanZ, double radius, double minElev, double maxElev}) _computeSceneBounds(
-    PointCloudBuffer cloud) {
+({double meanX, double meanY, double meanZ, double radius, double maxDist, double minElev, double maxElev})
+    _computeSceneBounds(PointCloudBuffer cloud, [BakedMeshBuffer? mesh]) {
   final n = cloud.count;
   final xyz = cloud.xyz;
   final zIsUp = cloud.georefAligned;
@@ -257,23 +275,88 @@ class PointCloudViewport extends StatefulWidget {
     meanX /= math.max(cnt, 1);
     meanY /= math.max(cnt, 1);
     meanZ /= math.max(cnt, 1);
+  } else if (mesh != null && mesh.isNotEmpty) {
+    final mv = mesh.vertices;
+    final vn = mesh.vertexCount;
+    final sampleStep = math.max(1, vn ~/ 2000);
+    int cnt = 0;
+    for (int i = 0; i < vn; i += sampleStep) {
+      final x = mv[i * 3];
+      final y = mv[i * 3 + 1];
+      final z = mv[i * 3 + 2];
+      meanX += x;
+      meanY += y;
+      meanZ += z;
+      final elev = mesh.zIsUp ? z : -y;
+      if (elev < minElev) minElev = elev;
+      if (elev > maxElev) maxElev = elev;
+      cnt++;
+    }
+    meanX /= math.max(cnt, 1);
+    meanY /= math.max(cnt, 1);
+    meanZ /= math.max(cnt, 1);
   }
 
   double radius = 1.0;
+  double maxDist = 2.0;
   if (n > 0) {
     final sampleStep = math.max(1, n ~/ 1000);
     double sumSq = 0;
+    double maxSq = 0;
     int cnt = 0;
     for (int i = 0; i < n; i += sampleStep) {
       final dx = xyz[i * 3] - meanX;
       final dy = xyz[i * 3 + 1] - meanY;
       final dz = xyz[i * 3 + 2] - meanZ;
-      sumSq += dx * dx + dy * dy + dz * dz;
+      final d2 = dx * dx + dy * dy + dz * dz;
+      sumSq += d2;
+      if (d2 > maxSq) maxSq = d2;
       cnt++;
     }
     radius = math.sqrt(sumSq / math.max(cnt, 1)).clamp(0.2, 5000.0);
+    maxDist = math.sqrt(maxSq).clamp(radius * 1.1, radius * 6.0);
+  } else if (mesh != null && mesh.isNotEmpty) {
+    final mv = mesh.vertices;
+    final vn = mesh.vertexCount;
+    final sampleStep = math.max(1, vn ~/ 1000);
+    double sumSq = 0;
+    double maxSq = 0;
+    int cnt = 0;
+    for (int i = 0; i < vn; i += sampleStep) {
+      final dx = mv[i * 3] - meanX;
+      final dy = mv[i * 3 + 1] - meanY;
+      final dz = mv[i * 3 + 2] - meanZ;
+      final d2 = dx * dx + dy * dy + dz * dz;
+      sumSq += d2;
+      if (d2 > maxSq) maxSq = d2;
+      cnt++;
+    }
+    radius = math.sqrt(sumSq / math.max(cnt, 1)).clamp(0.2, 5000.0);
+    maxDist = math.sqrt(maxSq).clamp(radius * 1.1, radius * 6.0);
   }
-  return (meanX: meanX, meanY: meanY, meanZ: meanZ, radius: radius, minElev: minElev, maxElev: maxElev);
+  if (mesh != null && mesh.isNotEmpty) {
+    final mv = mesh.vertices;
+    final vn = mesh.vertexCount;
+    final sampleStep = math.max(1, vn ~/ 1000);
+    double maxSq = maxDist * maxDist;
+    for (int i = 0; i < vn; i += sampleStep) {
+      final dx = mv[i * 3] - meanX;
+      final dy = mv[i * 3 + 1] - meanY;
+      final dz = mv[i * 3 + 2] - meanZ;
+      final d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > maxSq) maxSq = d2;
+    }
+    maxDist = math.sqrt(maxSq).clamp(radius * 1.1, radius * 8.0);
+  }
+  return (
+    meanX: meanX,
+    meanY: meanY,
+    meanZ: meanZ,
+    radius: radius,
+    maxDist: maxDist,
+    minElev: minElev,
+    maxElev: maxElev,
+  );
 }
 
 /// Convert OpenCV 12-float c2w pose into exact Blender Z-Up viewport camera quaternion + basis.
@@ -311,7 +394,7 @@ class PointCloudViewport extends StatefulWidget {
   );
 }
 
-class _PointCloudViewportState extends State<PointCloudViewport> with SingleTickerProviderStateMixin {
+class _PointCloudViewportState extends State<PointCloudViewport> with TickerProviderStateMixin {
   _Quat _rot = _Quat.viewDefault;
   double _zoom = 1.0;
   // 3D orbit pivot offset in radius-normalized Blender Z-Up coordinates (X right/E, Y forward/N, Z up).
@@ -331,6 +414,16 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
   bool _showCameras = true;
   bool _showGrid = true;
   bool _followCamera = false;
+  double _lensZoom = 1.0;
+
+  double? _videoFocal(Size size) {
+    if (!_followCamera || widget.cloud.currentPoseMat == null) return null;
+    final lens = widget.cloud.previewFocal;
+    final focal = lens == null
+        ? math.min(size.width, size.height) * .92
+        : math.min(size.width * lens.x, size.height * lens.y);
+    return focal * _lensZoom;
+  }
 
   bool _isPanning = false;
   bool _isOrbiting = false;
@@ -340,6 +433,12 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
 
   // Smooth quaternion SLERP camera transition (240ms easeOutCubic) for Blender XYZ gizmo & hotkeys
   late final AnimationController _animCtrl;
+  // Center-outward volumetric radial reveal transition (Point Cloud <-> Baked Textured 3D Mesh!)
+  late final AnimationController _revealCtrl;
+  ViewportDisplayMode _displayMode = ViewportDisplayMode.pointCloud;
+  int _lastSeenBakeRevision = 0;
+  final Stopwatch _fxClock = Stopwatch()..start();
+
   _Quat _animStartRot = _Quat.viewDefault;
   _Quat _animEndRot = _Quat.viewDefault;
   double _animStartZoom = 1.0;
@@ -353,23 +452,84 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
   // Native Direct3D 11 hardware renderer (iGPU preferred -> automatic dGPU fallback -> CPU Canvas fallback)
   D3D11RendererHandle? _d3dHandle;
   PointCloudBuffer? _d3dUploadedCloud;
-  ({double meanX, double meanY, double meanZ, double radius, double minElev, double maxElev})? _cachedBounds;
+  BakedMeshBuffer? _d3dUploadedMesh;
+  ({double meanX, double meanY, double meanZ, double radius, double maxDist, double minElev, double maxElev})? _cachedBounds;
   PointCloudBuffer? _cachedBoundsCloud;
+  BakedMeshBuffer? _cachedBoundsMesh;
   bool _d3dRenderInFlight = false;
   bool _d3dDirty = false;
   int _d3dInitEpoch = 0;
   int _lastD3DRenderKey = 0;
+  Timer? _wheelIdle;
+  bool _hardwareFailed = false;
+
+  int get _pointStride {
+    final moving = _isPanning || _isOrbiting || _isRolling || _activeGizmoAxis != null ||
+        _wheelIdle != null || _animCtrl.isAnimating || _revealCtrl.isAnimating;
+    return moving ? math.max(1, (widget.cloud.count + 999999) ~/ 1000000) : 1;
+  }
+
+  String get _pointStats {
+    final count = widget.cloud.count;
+    final total = math.max(count, widget.cloud.totalOriginalPoints);
+    if (!_useD3D) {
+      final drawn = _canvasPointCount(count, widget.isRunning);
+      final label = _hardwareFailed ? '显卡异常，软件预览' : '软件预览';
+      return '$label $drawn/$total 点';
+    }
+    if (_pointStride > 1) return '交互预览 · 已载入 $count/$total 点';
+    return '$count/$total 点';
+  }
+
+  void _fallbackToCanvas(D3D11RendererHandle handle) {
+    if (!mounted || !identical(_d3dHandle, handle)) return;
+    setState(() {
+      _d3dHandle = null;
+      _d3dUploadedCloud = null;
+      _d3dUploadedMesh = null;
+      _hardwareFailed = true;
+    });
+    unawaited(D3D11PointCloudBridge.disposeRenderer(handle.textureId));
+  }
 
   bool get _useD3D => _d3dHandle != null && widget.renderBackendMode != 'cpu';
+  bool get _hasBakedMesh => widget.bakedMesh != null && widget.bakedMesh!.isNotEmpty;
+  double get _revealProgress => Curves.easeInOutCubic.transform(_revealCtrl.value.clamp(0.0, 1.0));
 
-  ({double meanX, double meanY, double meanZ, double radius, double minElev, double maxElev}) _getBounds(
-      PointCloudBuffer cloud) {
-    if (_cachedBounds != null && identical(_cachedBoundsCloud, cloud)) {
+  int get _activeRevealMode {
+    if (!_hasBakedMesh) return 0;
+    if (_revealCtrl.isAnimating) return 1;
+    return _displayMode == ViewportDisplayMode.bakedMesh ? 2 : 0;
+  }
+
+  ({double meanX, double meanY, double meanZ, double radius, double maxDist, double minElev, double maxElev}) _getBounds(
+      PointCloudBuffer cloud,
+      [BakedMeshBuffer? mesh]) {
+    if (_cachedBounds != null &&
+        identical(_cachedBoundsCloud, cloud) &&
+        identical(_cachedBoundsMesh, mesh)) {
       return _cachedBounds!;
     }
     _cachedBoundsCloud = cloud;
-    _cachedBounds = _computeSceneBounds(cloud);
+    _cachedBoundsMesh = mesh;
+    _cachedBounds = _computeSceneBounds(cloud, mesh);
     return _cachedBounds!;
+  }
+
+  void _playRadialTransition({required bool toBaked, bool restartFromCenter = false}) {
+    if (!_hasBakedMesh) return;
+    setState(() {
+      _displayMode = toBaked ? ViewportDisplayMode.bakedMesh : ViewportDisplayMode.pointCloud;
+      if (!toBaked && _colorMode == PointColorMode.clay) {
+        _colorMode = PointColorMode.rgb;
+      }
+    });
+    if (toBaked) {
+      _revealCtrl.forward(from: restartFromCenter ? 0.0 : _revealCtrl.value.clamp(0.0, 0.99));
+    } else {
+      _revealCtrl.reverse(from: _revealCtrl.value.clamp(0.01, 1.0));
+    }
+    _scheduleD3DRender();
   }
 
   @override
@@ -392,17 +552,43 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
         });
         _scheduleD3DRender();
       });
+    _revealCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2200),
+    )
+      ..addListener(() {
+        if (mounted) setState(() {});
+        _scheduleD3DRender();
+      })
+      ..addStatusListener((status) {
+        if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
+          if (mounted) setState(() {});
+          _scheduleD3DRender();
+        }
+      });
+
+    if (_hasBakedMesh) {
+      _lastSeenBakeRevision = widget.bakeRevision;
+      _displayMode = ViewportDisplayMode.bakedMesh;
+      _revealCtrl.value = 1.0;
+    }
+    // Split-view layout mounts a new viewport with the first pose already present.
+    if (_followCamera) _syncFollowCamera();
     _initD3DRenderer();
   }
 
   Future<void> _initD3DRenderer() async {
     final epoch = ++_d3dInitEpoch;
+    _hardwareFailed = false;
+    _lastD3DRenderKey = 0;
     final prev = _d3dHandle;
     if (prev != null) {
       _d3dHandle = null;
       _d3dUploadedCloud = null;
+      _d3dUploadedMesh = null;
       await D3D11PointCloudBridge.disposeRenderer(prev.textureId);
     }
+    if (!mounted || epoch != _d3dInitEpoch) return;
     if (widget.renderBackendMode == 'cpu') {
       if (mounted) setState(() {});
       return;
@@ -416,7 +602,9 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
     }
     setState(() {
       _d3dHandle = handle;
+      _hardwareFailed = handle == null;
       _d3dUploadedCloud = null;
+      _d3dUploadedMesh = null;
     });
     if (handle != null) {
       _scheduleD3DRender();
@@ -439,22 +627,77 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
         final handle = _d3dHandle;
         if (handle == null) break;
         final cloud = widget.cloud;
+        final mesh = widget.bakedMesh;
 
-        if (!identical(_d3dUploadedCloud, cloud)) {
+        // A trajectory-only update shares the original arrays. Avoid sending
+        // every point again for an unchanged cloud.
+        if (!identical(_d3dUploadedCloud?.xyz, cloud.xyz) || !identical(_d3dUploadedCloud?.rgb, cloud.rgb)) {
+          final ok = await D3D11PointCloudBridge.setPointCloud(handle.textureId, cloud.xyz, cloud.rgb, cloud.count);
+          if (!mounted || !identical(_d3dHandle, handle)) continue;
+          if (!ok) {
+            _fallbackToCanvas(handle);
+            break;
+          }
           _d3dUploadedCloud = cloud;
-          await D3D11PointCloudBridge.setPointCloud(handle.textureId, cloud.xyz, cloud.rgb, cloud.count);
         }
-        if (!mounted || !_useD3D) break;
+        if (!identical(_d3dUploadedMesh, mesh)) {
+          final bool ok;
+          if (mesh != null && mesh.isNotEmpty) {
+            ok = await D3D11PointCloudBridge.setBakedMesh(
+              textureId: handle.textureId,
+              vertices: mesh.vertices,
+              normals: mesh.normals,
+              uvs: mesh.uvs,
+              vcolors: mesh.vertexColors,
+              indices: mesh.indices,
+              texRgba: mesh.textureRgba,
+              texW: mesh.texWidth,
+              texH: mesh.texHeight,
+              vertCount: mesh.vertexCount,
+              triCount: mesh.triangleCount,
+            );
+          } else {
+            ok = await D3D11PointCloudBridge.setBakedMesh(
+              textureId: handle.textureId,
+              vertices: Float32List(0),
+              normals: Float32List(0),
+              uvs: Float32List(0),
+              vcolors: Uint8List(0),
+              indices: Uint32List(0),
+              texRgba: null,
+              texW: 0,
+              texH: 0,
+              vertCount: 0,
+              triCount: 0,
+            );
+          }
+          if (!mounted || !identical(_d3dHandle, handle)) continue;
+          if (!ok) {
+            _fallbackToCanvas(handle);
+            break;
+          }
+          _d3dUploadedMesh = mesh;
+        }
 
         final w = _viewportSize.width.round().clamp(64, 2560);
         final h = _viewportSize.height.round().clamp(64, 1440);
-        if (cloud.count == 0) {
+        if (cloud.count == 0 && (mesh == null || !mesh.isNotEmpty)) {
           _lastD3DRenderKey = 0;
           break;
         }
+        // A newer pose may arrive during an asynchronous texture upload.
+        if (!identical(widget.cloud, cloud) || !identical(widget.bakedMesh, mesh)) {
+          _d3dDirty = true;
+          continue;
+        }
+        final focal = _videoFocal(Size(w.toDouble(), h.toDouble()));
+        final revMode = _activeRevealMode;
+        final revProg = _revealProgress;
+        final revProgQuant = (revProg * 10000).round();
         final renderKey = Object.hash(
           handle.textureId,
           identityHashCode(cloud),
+          identityHashCode(mesh),
           cloud.count,
           w,
           h,
@@ -464,15 +707,18 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
           _targetX,
           _targetY,
           _targetZ,
+          focal,
           _pointSize,
           _colorMode,
+          revMode,
+          revProgQuant,
+          _pointStride,
         );
         if (renderKey == _lastD3DRenderKey) break;
-        _lastD3DRenderKey = renderKey;
 
-        final bounds = _getBounds(cloud);
+        final bounds = _getBounds(cloud, mesh);
         final m = _rot.toMatrix3();
-        await D3D11PointCloudBridge.renderFrame(
+        final rendered = await D3D11PointCloudBridge.renderFrame(
           textureId: handle.textureId,
           width: w,
           height: h,
@@ -487,11 +733,24 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
           targetY: _targetY,
           targetZ: _targetZ,
           zoom: _zoom,
+          focal: focal,
           pointSize: _pointSize,
           isOrtho: _isOrtho,
-          zIsUp: cloud.georefAligned,
+          zIsUp: cloud.count > 0 ? cloud.georefAligned : (mesh?.zIsUp ?? false),
           colorMode: _colorMode.index,
+          pointStride: _pointStride,
+          revealMode: revMode,
+          revealProgress: revProg,
+          maxSceneRadius: bounds.maxDist,
+          revealBandWidth: bounds.maxDist * 0.14,
+          timeSec: _fxClock.elapsedMilliseconds / 1000.0,
         );
+        if (!mounted || !identical(_d3dHandle, handle)) continue;
+        if (!rendered) {
+          _fallbackToCanvas(handle);
+          break;
+        }
+        _lastD3DRenderKey = renderKey;
       }
     } finally {
       _d3dRenderInFlight = false;
@@ -508,24 +767,50 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
       // Auto-lock 3D camera onto the live video perspective whenever reconstruction starts!
       _followCamera = true;
       _isOrtho = false;
-      _syncFollowCamera(smooth: false);
+      _displayMode = ViewportDisplayMode.pointCloud;
+      _revealCtrl.stop();
+      _revealCtrl.value = 0.0;
+      if (_colorMode == PointColorMode.clay) {
+        _colorMode = PointColorMode.rgb;
+      }
+      _lensZoom = 1;
+      _syncFollowCamera();
     } else if (oldWidget.isRunning && !widget.isRunning) {
-      // Smoothly release follow lock at completion so user can freely orbit the final cloud
+      if (_followCamera) {
+        // Final poses can switch to ENU. Return to a centred overview.
+        _targetX = _targetY = _targetZ = 0;
+        _zoom = 1;
+        _rot = _Quat.viewDefault;
+      }
       _followCamera = false;
-    } else if (_followCamera && widget.cloud.currentPoseMat != oldWidget.cloud.currentPoseMat) {
-      _syncFollowCamera(smooth: true);
+    } else if (_followCamera && !identical(widget.cloud, oldWidget.cloud)) {
+      _syncFollowCamera();
     }
-    if (!identical(oldWidget.cloud, widget.cloud) || oldWidget.isRunning != widget.isRunning) {
+
+    // Automatically trigger the center-outward radial morph reveal whenever a brand-new baked mesh arrives!
+    if (_hasBakedMesh && widget.bakeRevision != _lastSeenBakeRevision) {
+      _lastSeenBakeRevision = widget.bakeRevision;
+      _followCamera = false;
+      _playRadialTransition(toBaked: true, restartFromCenter: true);
+    } else if (!_hasBakedMesh && _displayMode == ViewportDisplayMode.bakedMesh) {
+      _displayMode = ViewportDisplayMode.pointCloud;
+      _revealCtrl.stop();
+      _revealCtrl.value = 0.0;
+    }
+
+    if (!identical(oldWidget.cloud, widget.cloud) ||
+        !identical(oldWidget.bakedMesh, widget.bakedMesh) ||
+        oldWidget.isRunning != widget.isRunning) {
       _scheduleD3DRender();
     }
   }
 
-  void _syncFollowCamera({required bool smooth}) {
+  void _syncFollowCamera() {
     final mat = widget.cloud.currentPoseMat;
-    if (mat == null || mat.length < 12) return;
+    if (mat == null || mat.length < 12 || !mat.every((v) => v.isFinite)) return;
     if (_animCtrl.isAnimating) _animCtrl.stop();
 
-    final bounds = _computeSceneBounds(widget.cloud);
+    final bounds = _getBounds(widget.cloud, widget.bakedMesh);
     final zIsUp = widget.cloud.georefAligned;
     final view = _poseMat12ToBlenderView(mat, zIsUp);
 
@@ -534,32 +819,22 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
     final camY = (zIsUp ? (view.posY - bounds.meanY) : (view.posZ - bounds.meanZ)) / bounds.radius;
     final camZ = (zIsUp ? (view.posZ - bounds.meanZ) : -(view.posY - bounds.meanY)) / bounds.radius;
 
-    // Place viewport eye right behind & slightly above the real shooting camera frustum
-    // so 3D point growth matches the left-hand live video orientation left/right/up/down!
-    const double followZoom = 1.55;
-    const double camDistNorm = 2.8 / followZoom;
-    const double trailDist = 0.36;
-    const double liftUp = 0.12;
-    final ahead = camDistNorm - trailDist;
+    // The orbit renderer puts the eye one camera distance behind its pivot.
+    // Move the pivot forward by exactly that amount for the current video frame.
+    _rot = view.rot;
+    _isOrtho = false;
+    _zoom = 1.55;
+    final distance = 2.8 / _zoom;
+    _targetX = camX + distance * view.fwdX;
+    _targetY = camY + distance * view.fwdY;
+    _targetZ = camZ + distance * view.fwdZ;
+  }
 
-    final goalTX = camX + ahead * view.fwdX + liftUp * view.upX;
-    final goalTY = camY + ahead * view.fwdY + liftUp * view.upY;
-    final goalTZ = camZ + ahead * view.fwdZ + liftUp * view.upZ;
-
-    if (!smooth) {
-      _rot = view.rot;
-      _zoom = followZoom;
-      _targetX = goalTX;
-      _targetY = goalTY;
-      _targetZ = goalTZ;
-    } else {
-      const double alpha = 0.38;
-      _rot = _Quat.slerp(_rot, view.rot, alpha);
-      _zoom = _zoom + (followZoom - _zoom) * 0.25;
-      _targetX = _targetX + (goalTX - _targetX) * alpha;
-      _targetY = _targetY + (goalTY - _targetY) * alpha;
-      _targetZ = _targetZ + (goalTZ - _targetZ) * alpha;
-    }
+  void _toggleProjection() {
+    setState(() {
+      _followCamera = false;
+      _isOrtho = !_isOrtho;
+    });
   }
 
   void _toggleFollowCamera() {
@@ -567,7 +842,8 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
       _followCamera = !_followCamera;
       if (_followCamera) {
         _isOrtho = false;
-        _syncFollowCamera(smooth: false);
+        _lensZoom = 1;
+        _syncFollowCamera();
       }
     });
   }
@@ -575,12 +851,14 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
   @override
   void dispose() {
     ++_d3dInitEpoch;
+    _wheelIdle?.cancel();
     final h = _d3dHandle;
     _d3dHandle = null;
     if (h != null) {
       unawaited(D3D11PointCloudBridge.disposeRenderer(h.textureId));
     }
     _animCtrl.dispose();
+    _revealCtrl.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -760,7 +1038,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.digit5 || key == LogicalKeyboardKey.numpad5) {
-      setState(() => _isOrtho = !_isOrtho);
+      _toggleProjection();
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.digit0 ||
@@ -816,10 +1094,10 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
           child: LayoutBuilder(
             builder: (context, constraints) {
               final nextSize = Size(constraints.maxWidth, constraints.maxHeight);
-              final sizeChanged = (nextSize.width - _viewportSize.width).abs() > 1.0 ||
-                  (nextSize.height - _viewportSize.height).abs() > 1.0;
               _viewportSize = nextSize;
-              if (_useD3D && widget.cloud.count > 0 && (sizeChanged || !_d3dRenderInFlight)) {
+              // Capture the final pointer release even if the preceding frame
+              // is in flight. The render key coalesces repeated idle builds.
+              if (_useD3D && (widget.cloud.count > 0 || _hasBakedMesh)) {
                 WidgetsBinding.instance.addPostFrameCallback((_) => _scheduleD3DRender());
               }
               final isNarrow = nextSize.width < 700;
@@ -915,10 +1193,17 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                       onPointerSignal: (event) {
                         if (event is PointerScrollEvent) {
                           if (_animCtrl.isAnimating) _animCtrl.stop();
+                          _wheelIdle?.cancel();
+                          _wheelIdle = Timer(const Duration(milliseconds: 120), () {
+                            if (mounted) setState(() => _wheelIdle = null);
+                          });
                           setState(() {
-                            _followCamera = false;
                             final factor = event.scrollDelta.dy > 0 ? 0.89 : 1.12;
-                            _zoom = (_zoom * factor).clamp(0.15, 20.0);
+                            if (_followCamera) {
+                              _lensZoom = (_lensZoom * factor).clamp(0.5, 4.0);
+                            } else {
+                              _zoom = (_zoom * factor).clamp(0.15, 20.0);
+                            }
                           });
                         }
                       },
@@ -939,6 +1224,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                           cloud: widget.cloud,
                                           rot: _rot,
                                           zoom: _zoom,
+                                          videoFocal: _videoFocal(nextSize),
                                           isOrtho: _isOrtho,
                                           targetX: _targetX,
                                           targetY: _targetY,
@@ -956,20 +1242,24 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                         ),
                                       ),
                                     ),
-                                  // Layer 2: Native Direct3D 11 Hardware Point Cloud Texture (iGPU preferred!)
-                                  if (widget.cloud.count > 0)
+                                  // Layer 2: Native Direct3D 11 Hardware Point Cloud + Baked Textured Mesh + Radial Wave Shader
+                                  if (widget.cloud.count > 0 || _hasBakedMesh)
                                     Texture(
                                       textureId: _d3dHandle!.textureId,
                                       filterQuality: FilterQuality.low,
                                     ),
-                                  // Layer 3: Trajectory, 3D camera frustums, survey diamonds & pivot crosshair on top
+                                  // Layer 3: Trajectory, 3D camera frustums, center ignition pulse & pivot crosshair on top
                                   RepaintBoundary(
                                     child: CustomPaint(
                                       size: Size.infinite,
                                       painter: _PointCloudPainter(
                                         cloud: widget.cloud,
+                                        bakedMesh: widget.bakedMesh,
+                                        revealMode: _activeRevealMode,
+                                        revealProgress: _revealProgress,
                                         rot: _rot,
                                         zoom: _zoom,
+                                        videoFocal: _videoFocal(nextSize),
                                         isOrtho: _isOrtho,
                                         targetX: _targetX,
                                         targetY: _targetY,
@@ -981,6 +1271,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                         showGrid: false,
                                         showPivotCrosshair: isInteracting,
                                         drawPoints: false,
+                                        drawMeshOverlayOnly: true,
                                         isStreaming: widget.isRunning,
                                         accentColor: cs.primary,
                                         tertiaryColor: cs.tertiary,
@@ -994,8 +1285,12 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                   size: Size.infinite,
                                   painter: _PointCloudPainter(
                                     cloud: widget.cloud,
+                                    bakedMesh: widget.bakedMesh,
+                                    revealMode: _activeRevealMode,
+                                    revealProgress: _revealProgress,
                                     rot: _rot,
                                     zoom: _zoom,
+                                    videoFocal: _videoFocal(nextSize),
                                     isOrtho: _isOrtho,
                                     targetX: _targetX,
                                     targetY: _targetY,
@@ -1007,6 +1302,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                     showGrid: _showGrid,
                                     showPivotCrosshair: isInteracting,
                                     drawPoints: true,
+                                    drawMeshOverlayOnly: false,
                                     isStreaming: widget.isRunning,
                                     accentColor: cs.primary,
                                     tertiaryColor: cs.tertiary,
@@ -1018,7 +1314,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                   ),
 
                   // Empty placeholder (padded clear of top/bottom HUD zones)
-                  if (widget.cloud.count == 0)
+                  if (widget.cloud.count == 0 && !_hasBakedMesh)
                     IgnorePointer(
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(24, 96, 24, 68),
@@ -1079,14 +1375,22 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                       const SizedBox(width: 6),
                                       Flexible(
                                         child: Text(
-                                          isVeryNarrow
-                                              ? '${widget.cloud.count}/${widget.cloud.totalOriginalPoints} 点 · '
-                                                '${widget.cloud.georefAligned ? "ENU" : "局部"} · '
-                                                '${_useD3D ? _d3dHandle!.shortBadge : "Canvas"}'
-                                              : '${widget.cloud.count} 显示点 / ${widget.cloud.totalOriginalPoints} 总点 · '
-                                                '${widget.cloud.georefAligned ? "ENU 米制" : "视觉局部"} · '
-                                                '${_isOrtho ? "正交" : "透视"} · '
-                                                '${_useD3D ? _d3dHandle!.shortBadge : "Canvas 兼容"}',
+                                          _displayMode == ViewportDisplayMode.bakedMesh && _hasBakedMesh
+                                              ? (isVeryNarrow
+                                                  ? '${widget.bakedMesh!.triangleCount} 面 · ${widget.bakedMesh!.texWidth}² 烘焙 · '
+                                                    '${_useD3D ? _d3dHandle!.shortBadge : "Canvas"}'
+                                                  : '烘焙模型 ${widget.bakedMesh!.triangleCount} 面 · '
+                                                    '${widget.bakedMesh!.texWidth}×${widget.bakedMesh!.texHeight} 贴图 · '
+                                                    '${_isOrtho ? "正交" : "透视"} · '
+                                                    '${_useD3D ? _d3dHandle!.shortBadge : "Canvas 兼容"}')
+                                              : (isVeryNarrow
+                                                  ? '$_pointStats · '
+                                                    '${widget.cloud.georefAligned ? "ENU" : "局部"} · '
+                                                    '${_useD3D ? _d3dHandle!.shortBadge : "Canvas"}'
+                                                  : '$_pointStats · '
+                                                    '${widget.cloud.georefAligned ? "ENU 米制" : "视觉局部"} · '
+                                                    '${_isOrtho ? "正交" : "透视"} · '
+                                                    '${_useD3D ? _d3dHandle!.shortBadge : "Canvas 兼容"}'),
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: GeoReliefTheme.monoMetric.copyWith(color: Colors.white, fontSize: 11),
@@ -1104,11 +1408,30 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                   runSpacing: 6,
                                   crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
+                                    if (_hasBakedMesh) ...[
+                                      _hudModeChip(
+                                        icon: _displayMode == ViewportDisplayMode.bakedMesh
+                                            ? Icons.view_in_ar_rounded
+                                            : Icons.grain_rounded,
+                                        label: _displayMode == ViewportDisplayMode.bakedMesh ? '烘焙模型' : '原始点云',
+                                        tooltip: '点击切换 原始点云 ↔ 烘焙贴图模型（带中心向四周扩散转换特效）',
+                                        active: _displayMode == ViewportDisplayMode.bakedMesh,
+                                        onTap: () => _playRadialTransition(
+                                          toBaked: _displayMode != ViewportDisplayMode.bakedMesh,
+                                        ),
+                                      ),
+                                      _hudButton(
+                                        Icons.auto_awesome_rounded,
+                                        '重播中心向四周扩散转换特效',
+                                        () => _playRadialTransition(toBaked: true, restartFromCenter: true),
+                                        active: _revealCtrl.isAnimating,
+                                      ),
+                                    ],
                                     if (widget.cloud.currentPoseMat != null || widget.isRunning)
                                       _hudModeChip(
                                         icon: _followCamera ? Icons.videocam_rounded : Icons.videocam_outlined,
                                         label: _followCamera ? '跟随中' : '跟随视角',
-                                        tooltip: '锁定 3D 视口与左侧视频拍摄视角完全一致（拖动鼠标随时切回自由视角）',
+                                        tooltip: '同步视频相机位置和朝向，滚轮缩放，拖动切回自由视角',
                                         active: _followCamera,
                                         onTap: _toggleFollowCamera,
                                       ),
@@ -1128,7 +1451,7 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                     _hudButton(
                                       _isOrtho ? Icons.crop_square_rounded : Icons.view_in_ar_rounded,
                                       _isOrtho ? '正交投影 (按 5 切透视)' : '透视投影 (按 5 切正交)',
-                                      () => setState(() => _isOrtho = !_isOrtho),
+                                      _toggleProjection,
                                       active: _isOrtho,
                                     ),
                                     _hudButton(Icons.center_focus_strong_rounded, '复位视角 (Home / 双击)', _resetCamera),
@@ -1151,6 +1474,49 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                                       active: _showGrid,
                                     ),
                                   ],
+                                ),
+                              ],
+                              // Live auto-bake status pill (cleanly in flow, zero overlap!)
+                              if (widget.isBaking) ...[
+                                const SizedBox(height: 8),
+                                IgnorePointer(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                                    decoration: BoxDecoration(
+                                      color: Colors.black.withValues(alpha: 0.72),
+                                      borderRadius: BorderRadius.circular(16),
+                                      border: Border.all(
+                                        color: const Color(0xFF2DD4BF).withValues(alpha: 0.85),
+                                        width: 1.2,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const SizedBox(
+                                          width: 12,
+                                          height: 12,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: Color(0xFF2DD4BF),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Flexible(
+                                          child: Text(
+                                            '自动烘焙 ${(widget.bakeProgress * 100).round()}% · '
+                                            '${widget.bakeMessage.isEmpty ? "正在生成贴图三维模型..." : widget.bakeMessage}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: GeoReliefTheme.monoMetric.copyWith(
+                                              color: const Color(0xFF99F6E4),
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
                                 ),
                               ],
                               // Active single-axis lock pill (positioned cleanly in flow, zero overlap!)
@@ -1301,7 +1667,9 @@ class _PointCloudViewportState extends State<PointCloudViewport> with SingleTick
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
-                              children: PointColorMode.values.map((m) {
+                              children: PointColorMode.values
+                                  .where((m) => m != PointColorMode.clay || _hasBakedMesh)
+                                  .map((m) {
                                 final active = _colorMode == m;
                                 return InkWell(
                                   borderRadius: BorderRadius.circular(16),
@@ -1732,8 +2100,12 @@ class _BlenderAxisGizmoPainter extends CustomPainter {
 
 class _PointCloudPainter extends CustomPainter {
   final PointCloudBuffer cloud;
+  final BakedMeshBuffer? bakedMesh;
+  final int revealMode; // 0=cloudOnly, 1=radialMorph, 2=meshOnly
+  final double revealProgress;
   final _Quat rot;
   final double zoom;
+  final double? videoFocal;
   final bool isOrtho;
   final double targetX;
   final double targetY;
@@ -1745,14 +2117,19 @@ class _PointCloudPainter extends CustomPainter {
   final bool showGrid;
   final bool showPivotCrosshair;
   final bool drawPoints;
+  final bool drawMeshOverlayOnly;
   final bool isStreaming;
   final Color accentColor;
   final Color tertiaryColor;
 
   _PointCloudPainter({
     required this.cloud,
+    this.bakedMesh,
+    this.revealMode = 0,
+    this.revealProgress = 0.0,
     required this.rot,
     required this.zoom,
+    this.videoFocal,
     required this.isOrtho,
     required this.targetX,
     required this.targetY,
@@ -1764,6 +2141,7 @@ class _PointCloudPainter extends CustomPainter {
     required this.showGrid,
     required this.showPivotCrosshair,
     this.drawPoints = true,
+    this.drawMeshOverlayOnly = false,
     required this.isStreaming,
     required this.accentColor,
     required this.tertiaryColor,
@@ -1777,14 +2155,17 @@ class _PointCloudPainter extends CustomPainter {
     final xyz = cloud.xyz;
     final rgb = cloud.rgb;
 
-    final bounds = _computeSceneBounds(cloud);
+    final bounds = _computeSceneBounds(cloud, bakedMesh);
     final meanX = bounds.meanX;
     final meanY = bounds.meanY;
     final meanZ = bounds.meanZ;
     final radius = bounds.radius;
+    final maxDist = bounds.maxDist;
     final minElev = bounds.minElev;
     final maxElev = bounds.maxElev;
-    final zIsUp = cloud.georefAligned;
+    final zIsUp = cloud.count > 0 ? cloud.georefAligned : (bakedMesh?.zIsUp ?? false);
+    final waveR = revealProgress * maxDist * 1.18;
+    final bandW = math.max(maxDist * 0.14, radius * 0.06);
 
     final m = rot.toMatrix3();
     final r00 = m[0], r01 = m[1], r02 = m[2];
@@ -1792,7 +2173,7 @@ class _PointCloudPainter extends CustomPainter {
     final r20 = m[6], r21 = m[7], r22 = m[8];
 
     final camDist = radius * 2.8 / zoom;
-    final focal = math.min(size.width, size.height) * 0.92;
+    final focal = videoFocal ?? math.min(size.width, size.height) * 0.92;
     final orthoScale = focal / math.max(camDist, 1e-4);
     final offX = targetX * radius;
     final offY = targetY * radius;
@@ -1884,13 +2265,114 @@ class _PointCloudPainter extends CustomPainter {
       }
     }
 
+    // CPU Canvas Fallback: Baked mesh solid shaded triangles (inside expanding radial sphere!)
+    final mesh = bakedMesh;
+    if (!drawMeshOverlayOnly && drawPoints && mesh != null && mesh.isNotEmpty && (revealMode == 1 || revealMode == 2)) {
+      final mv = mesh.vertices;
+      final mn = mesh.normals;
+      final mvc = mesh.vertexColors;
+      final mi = mesh.indices;
+      final tTotal = mesh.triangleCount;
+      final triStep = math.max(1, tTotal ~/ 18000);
+      final elevSpan = math.max(maxElev - minElev, 1e-4);
+
+      final triList = <({double depth, Offset p0, Offset p1, Offset p2, Color col})>[];
+      for (int ti = 0; ti < tTotal; ti += triStep) {
+        final i0 = mi[ti * 3];
+        final i1 = mi[ti * 3 + 1];
+        final i2 = mi[ti * 3 + 2];
+
+        final wx0 = mv[i0 * 3], wy0 = mv[i0 * 3 + 1], wz0 = mv[i0 * 3 + 2];
+        final wx1 = mv[i1 * 3], wy1 = mv[i1 * 3 + 1], wz1 = mv[i1 * 3 + 2];
+        final wx2 = mv[i2 * 3], wy2 = mv[i2 * 3 + 1], wz2 = mv[i2 * 3 + 2];
+
+        final cxw = (wx0 + wx1 + wx2) / 3.0;
+        final cyw = (wy0 + wy1 + wy2) / 3.0;
+        final czw = (wz0 + wz1 + wz2) / 3.0;
+
+        final rx = cxw - meanX;
+        final ry = zIsUp ? (cyw - meanY) : (czw - meanZ);
+        final rz = zIsUp ? (czw - meanZ) : -(cyw - meanY);
+        final dist3D = math.sqrt(rx * rx + ry * ry + rz * rz);
+        if (revealMode == 1 && dist3D > waveR) continue;
+
+        final p0 = projectWorld(wx0, wy0, wz0);
+        final p1 = projectWorld(wx1, wy1, wz1);
+        final p2 = projectWorld(wx2, wy2, wz2);
+        if (p0 == null || p1 == null || p2 == null) continue;
+
+        final vz = r20 * (rx - offX) + r21 * (ry - offY) + r22 * (rz - offZ);
+        final depth = camDist - vz;
+        if (!isOrtho && depth <= 0.05) continue;
+
+        // Simple camera-relative diffuse shading using average vertex normal
+        double nx = mn[i0 * 3] + mn[i1 * 3] + mn[i2 * 3];
+        double ny = mn[i0 * 3 + 1] + mn[i1 * 3 + 1] + mn[i2 * 3 + 1];
+        double nz = mn[i0 * 3 + 2] + mn[i1 * 3 + 2] + mn[i2 * 3 + 2];
+        final nly = zIsUp ? ny : nz;
+        final nlz = zIsUp ? nz : -ny;
+        final nvx = r00 * nx + r01 * nly + r02 * nlz;
+        final nvy = r10 * nx + r11 * nly + r12 * nlz;
+        final nvz = r20 * nx + r21 * nly + r22 * nlz;
+        final nlen = math.sqrt(nvx * nvx + nvy * nvy + nvz * nvz) + 1e-6;
+        final ndotl = ((nvx * 0.36 + nvy * 0.54 + nvz * 0.76) / nlen).abs();
+        final shade = colorMode == PointColorMode.clay ? (0.28 + 0.72 * ndotl) : (0.65 + 0.35 * ndotl);
+
+        double cr, cg, cb;
+        if (colorMode == PointColorMode.clay) {
+          cr = 0.80 * shade;
+          cg = 0.82 * shade;
+          cb = 0.85 * shade;
+        } else if (colorMode == PointColorMode.elevation || colorMode == PointColorMode.contour) {
+          final elev = zIsUp ? czw : -cyw;
+          final t = ((elev - minElev) / elevSpan).clamp(0.0, 1.0);
+          final bFactor = (colorMode == PointColorMode.contour && ((t * 16).floor() % 2 != 0)) ? 0.65 : 1.0;
+          final tc = _terrainColor(t, brightness: bFactor);
+          cr = (((tc >> 16) & 0xFF) / 255.0) * shade;
+          cg = (((tc >> 8) & 0xFF) / 255.0) * shade;
+          cb = ((tc & 0xFF) / 255.0) * shade;
+        } else {
+          cr = ((mvc[i0 * 3] + mvc[i1 * 3] + mvc[i2 * 3]) / 765.0) * shade;
+          cg = ((mvc[i0 * 3 + 1] + mvc[i1 * 3 + 1] + mvc[i2 * 3 + 1]) / 765.0) * shade;
+          cb = ((mvc[i0 * 3 + 2] + mvc[i1 * 3 + 2] + mvc[i2 * 3 + 2]) / 765.0) * shade;
+        }
+
+        if (revealMode == 1) {
+          final edge = waveR - dist3D;
+          if (edge < bandW * 1.4) {
+            final glow = math.exp(-math.pow(edge / (bandW * 0.38), 2));
+            cr = (cr + 0.25 * glow).clamp(0.0, 1.0);
+            cg = (cg + 0.92 * glow).clamp(0.0, 1.0);
+            cb = (cb + 0.85 * glow).clamp(0.0, 1.0);
+          }
+        }
+        triList.add((
+          depth: depth,
+          p0: p0,
+          p1: p1,
+          p2: p2,
+          col: Color.fromARGB(255, (cr * 255).round(), (cg * 255).round(), (cb * 255).round()),
+        ));
+      }
+      triList.sort((a, b) => b.depth.compareTo(a.depth));
+      final triPaint = Paint()..style = PaintingStyle.fill;
+      for (final tri in triList) {
+        triPaint.color = tri.col;
+        final path = Path()
+          ..moveTo(tri.p0.dx, tri.p0.dy)
+          ..lineTo(tri.p1.dx, tri.p1.dy)
+          ..lineTo(tri.p2.dx, tri.p2.dy)
+          ..close();
+        canvas.drawPath(path, triPaint);
+      }
+    }
+
     // O(N) back-to-front depth-bucketed rendering (Painter's algorithm):
     // While streaming: lean 8-bin + 4-bit RGB (<=50k live points, ~20x fewer heap allocations -> low RAM, 60 FPS).
     // When paused/finished: full 24-bin + 5-bit RGB (up to 120k crisp points).
-    if (drawPoints && n > 0) {
+    if (!drawMeshOverlayOnly && drawPoints && n > 0 && revealMode != 2) {
       final elevSpan = math.max(maxElev - minElev, 1e-4);
-      final int maxDrawPts = isStreaming ? 50000 : 120000;
-      final drawStep = math.max(1, n ~/ maxDrawPts);
+      final drawCount = _canvasPointCount(n, isStreaming);
       final int numBins = isStreaming ? 8 : 24;
       final int rgbMask = isStreaming ? 0xF0 : 0xF8;
       final zNear = math.max(0.05, camDist - radius * 2.2);
@@ -1898,15 +2380,28 @@ class _PointCloudPainter extends CustomPainter {
       final invZRange = (numBins - 1) / zRange;
       final List<Map<int, List<double>>> depthBins = List.generate(numBins, (_) => <int, List<double>>{});
 
-      for (int i = 0; i < n; i += drawStep) {
+      for (int sample = 0; sample < drawCount; sample++) {
+        final i = drawCount == n ? sample : sample * (n - 1) ~/ (drawCount - 1);
         final wx = xyz[i * 3];
         final wy = xyz[i * 3 + 1];
         final wz = xyz[i * 3 + 2];
 
-        // Blender Z-Up coordinates centered on the 3D orbit pivot
-        final px = (wx - meanX) - offX;
-        final py = (zIsUp ? (wy - meanY) : (wz - meanZ)) - offY;
-        final pz = (zIsUp ? (wz - meanZ) : -(wy - meanY)) - offZ;
+        // Blender Z-Up coordinates centered on the scene (for radial wave) & 3D orbit pivot
+        final rx = wx - meanX;
+        final ry = zIsUp ? (wy - meanY) : (wz - meanZ);
+        final rz = zIsUp ? (wz - meanZ) : -(wy - meanY);
+        double waveSpark = 0.0;
+        if (revealMode == 1) {
+          final dist3D = math.sqrt(rx * rx + ry * ry + rz * rz);
+          if (dist3D < waveR - bandW * 0.15) continue;
+          final ahead = dist3D - waveR;
+          if (ahead < bandW * 1.1) {
+            waveSpark = math.exp(-math.pow(math.max(ahead, 0.0) / (bandW * 0.42), 2));
+          }
+        }
+        final px = rx - offX;
+        final py = ry - offY;
+        final pz = rz - offZ;
 
         final vx = r00 * px + r01 * py + r02 * pz;
         final vy = r10 * px + r11 * py + r12 * pz;
@@ -1923,7 +2418,9 @@ class _PointCloudPainter extends CustomPainter {
         }
 
         int colorKey;
-        if (colorMode == PointColorMode.rgb && rgb.length >= i * 3 + 3) {
+        if (waveSpark > 0.35) {
+          colorKey = 0xFF67F5E5;
+        } else if ((colorMode == PointColorMode.rgb || colorMode == PointColorMode.clay) && rgb.length >= i * 3 + 3) {
           final r = rgb[i * 3] & rgbMask;
           final g = rgb[i * 3 + 1] & rgbMask;
           final b = rgb[i * 3 + 2] & rgbMask;
@@ -2141,6 +2638,56 @@ class _PointCloudPainter extends CustomPainter {
       }
     }
 
+    // Luminous center-outward 3D energy pulse ring overlay during active radial transition!
+    if (revealMode == 1 && revealProgress > 0.0 && revealProgress < 1.0) {
+      final center2D = projectLocalZUp(0, 0, 0);
+      if (center2D != null) {
+        final fade = (1.0 - revealProgress) * math.sin(revealProgress * math.pi).clamp(0.0, 1.0);
+        // Project 3D spherical equator rings (XY, XZ, YZ) at radius waveR so the wave feels genuinely volumetric!
+        final ringPaint = Paint()
+          ..color = const Color(0xFF2DD4BF).withValues(alpha: (0.42 * fade).clamp(0.0, 0.45))
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6;
+        const int segs = 40;
+        for (int plane = 0; plane < 3; plane++) {
+          final ringPath = Path();
+          bool open = false;
+          for (int s = 0; s <= segs; s++) {
+            final ang = (s / segs) * math.pi * 2.0;
+            final ca = math.cos(ang) * waveR;
+            final sa = math.sin(ang) * waveR;
+            final pt = switch (plane) {
+              0 => projectLocalZUp(ca, sa, 0),
+              1 => projectLocalZUp(ca, 0, sa),
+              _ => projectLocalZUp(0, ca, sa),
+            };
+            if (pt == null) {
+              open = false;
+              continue;
+            }
+            if (!open) {
+              ringPath.moveTo(pt.dx, pt.dy);
+              open = true;
+            } else {
+              ringPath.lineTo(pt.dx, pt.dy);
+            }
+          }
+          canvas.drawPath(ringPath, ringPaint);
+        }
+        // Subtle core ignition flash at scene center during the first 25% of expansion
+        if (revealProgress < 0.30) {
+          final coreAlpha = (1.0 - revealProgress / 0.30).clamp(0.0, 1.0);
+          canvas.drawCircle(
+            center2D,
+            18.0 + revealProgress * 90.0,
+            Paint()
+              ..color = const Color(0xFF5EEAD4).withValues(alpha: 0.32 * coreAlpha)
+              ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 12),
+          );
+        }
+      }
+    }
+
     // Subtle 3D orbit pivot crosshair while actively orbiting/panning/rolling
     if (showPivotCrosshair) {
       final pivPaint = Paint()
@@ -2186,8 +2733,12 @@ class _PointCloudPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _PointCloudPainter old) =>
       old.cloud != cloud ||
+      old.bakedMesh != bakedMesh ||
+      old.revealMode != revealMode ||
+      old.revealProgress != revealProgress ||
       old.rot != rot ||
       old.zoom != zoom ||
+      old.videoFocal != videoFocal ||
       old.isOrtho != isOrtho ||
       old.targetX != targetX ||
       old.targetY != targetY ||
@@ -2199,5 +2750,6 @@ class _PointCloudPainter extends CustomPainter {
       old.showGrid != showGrid ||
       old.showPivotCrosshair != showPivotCrosshair ||
       old.drawPoints != drawPoints ||
+      old.drawMeshOverlayOnly != drawMeshOverlayOnly ||
       old.isStreaming != isStreaming;
 }

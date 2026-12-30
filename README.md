@@ -11,18 +11,19 @@
 </p>
 
 <p align="center">
-  <strong>开源全链路移动地形测绘 × 实时 KV-SLAM 三维重建套件</strong><br />
-  集多传感器融合野外采集、<code>O(1)</code> 长序列 / 硬件 FP8 实时三维重建与真实米制地理配准、以及 9 种专业 GIS / 3D / 3DGS 导出于一体
+  <strong>开源全链路移动地形测绘 × 实时 KV-SLAM / PanoVGGT 360° 全景 / LoopVGGT 三维重建套件</strong><br />
+  集多传感器融合野外采集、<code>O(1)</code> 长序列 / 硬件 FP8 / LoopVGGT 循环精修 / 360° 全景重建、自动 4K TSDF 贴图烘焙以及 10 种专业 GIS / 3D / 3DGS 导出于一体
 </p>
 
 <p align="center">
-  <a href="https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.4"><img src="https://img.shields.io/badge/Release-v1.7.4-0F766E?style=flat-square&logo=github" alt="Release v1.7.4" /></a>
+  <a href="https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.9"><img src="https://img.shields.io/badge/Release-v1.7.9-0F766E?style=flat-square&logo=github" alt="Release v1.7.9" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-0D9488?style=flat-square&logo=gnu&logoColor=white" alt="License GPL-3.0" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/Windows-x64-0284C7?style=flat-square" alt="Windows x64" /></a>
   <a href="#系统架构"><img src="https://img.shields.io/badge/Flutter-M3E-02569B?style=flat-square&logo=flutter&logoColor=white" alt="Flutter M3E" /></a>
-  <a href="#性能实测"><img src="https://img.shields.io/badge/PyTorch-CUDA%20%2F%20FP8-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch CUDA/FP8" /></a>
-  <a href="https://arxiv.org/abs/2612.00050"><img src="https://img.shields.io/badge/arXiv-2612.00050-B31B1B?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv:2612.00050" /></a>
+  <a href="#性能实测"><img src="https://img.shields.io/badge/PyTorch-CUDA%20%2F%20ROCm%20%2F%20FP8-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch CUDA/ROCm/FP8" /></a>
+  <a href="https://arxiv.org/abs/2612.00050"><img src="https://img.shields.io/badge/KV--SLAM-arXiv:2612.00050-B31B1B?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv:2612.00050" /></a>
+  <a href="https://arxiv.org/abs/2611.38227"><img src="https://img.shields.io/badge/LoopVGGT-arXiv:2611.38227-1E3A8A?style=flat-square&logo=arxiv&logoColor=white" alt="arXiv:2611.38227" /></a>
 </p>
 
 <p align="center">
@@ -37,7 +38,7 @@
 
 ---
 
-**GeoRelief（智绘地形）** 是一套基于 **GNU GPL v3.0** 协议的端到端开源地形测绘与三维重建系统。它将 **Android 多传感器外业采集端**（Kotlin + Jetpack Compose M3E + Camera2 + OpenGL ES 2.0）与 **Windows 桌面重建工作站**（Flutter M3E + 训练无关 KV-SLAM 引擎）无缝串联：外业只需一部手机即可同步采集多星座 GNSS、正高、气压、姿态与 30fps 无防抖 SLAM 视频；内业在普通 8 GB 消费级显卡（或纯 CPU）上即可一键输出真实米制三维点云、泊松去重影网格、高分辨率 DEM 以及 3D Gaussian Splatting 可用的 COLMAP 工程。
+**GeoRelief（智绘地形）** 是一套基于 **GNU GPL v3.0** 协议的端到端开源地形测绘与三维重建系统。它将 **Android 多传感器外业采集端**（Kotlin + Jetpack Compose M3E + Camera2 + OpenGL ES 2.0）与 **Windows 桌面重建工作站**（Flutter M3E + 原生 D3D11 硬件渲染 + 训练无关 KV-SLAM / **PanoVGGT 360° 全景** / **LoopVGGT 循环推理增强**引擎）无缝串联：外业只需一部手机（或 360° 全景相机）即可采集同步遥测与扫描视频；内业在 NVIDIA CUDA / AMD ROCm / 纯 CPU 环境下即可一键输出 120 万点真彩点云、自动 4K UV 贴图 TSDF 网格、高分辨率 DEM 以及 3D Gaussian Splatting 可用的 COLMAP 工程。
 
 ---
 
@@ -54,29 +55,29 @@
       </ul>
     </td>
     <td width="50%" valign="top">
-      <strong>2. 训练无关 KV-SLAM 核心引擎（<code>O(1)</code> + 硬件 FP8）</strong><br /><br />
+      <strong>2. KV-SLAM + PanoVGGT 全景 + LoopVGGT 核心引擎</strong><br /><br />
       <ul>
-        <li><strong>灵活交替全局注意力 KV-Cache</strong>：完整工程实现论文 <a href="https://arxiv.org/abs/2612.00050">KV-SLAM (arXiv:2612.00050)</a>，结合零同步批量 GPU 点图匹配、子模贪心历史支持帧选择、Map Reuse 复用校验与无偏对称尺度 Huber IRLS <code>Sim(3)</code> 配准。</li>
-        <li><strong>长序列恒定显存与零退化</strong>：<code>O(1)</code> 36 关键帧滑动窗口局部优化 + 闭环触发全局 PGO 与异常回滚保护，1,500 帧实测 <code>8.94 → 9.74 FPS</code>、恒定 <code>514–681 MB</code> 显存、<code>0</code> 跳变。</li>
-        <li><strong>RTX 40/50 系原生硬件 FP8 量化</strong>：在 <code>SM ≥ 8.9</code> GPU 上自动启用 <code>float8_e4m3fn</code>（<code>torch._scaled_mm</code>），将 12.6 亿参数 <code>VGGT-1B</code> 权重压缩至 <strong>1.28 GB</strong>（<code>-48%</code>），8 GB 显存流畅跑通 <code>224² / 308² / 512²</code>。</li>
+        <li><strong>灵活交替注意力 KV-Cache 与动态显存缓存</strong>：工程实现 <a href="https://arxiv.org/abs/2612.00050">KV-SLAM (arXiv:2612.00050)</a>，配合显存自适应 <code>CacheWindow</code>（最高 24 帧）、局部逐帧补算重放、交叉验证 RGB-D 位姿精修与 <code>O(1)</code> 滑窗 PGO，1,500 帧实测 <code>9.53 FPS</code>、<code>0</code> 跳变。</li>
+        <li><strong>PanoVGGT 360° 等距柱状全景重建（MIT）</strong>：原生支持已拼接 <code>2∶1</code> 全景视频/图像序列（含非正方形像素 SAR 自动识别与前 64 帧试跑）、显存自适应重叠滑窗 <code>Sim(3)</code> 拼接、球面多视角去重影，以及六面体 <code>VoxelBlockGrid</code> TSDF + 球面 Z-Buffer 360° 高清贴图烘焙。</li>
+        <li><strong>LoopVGGT 免训练推理期循环增强（MIT）</strong>：完整复现 <a href="https://arxiv.org/abs/2611.38227">LoopVGGT (arXiv:2611.38227)</a>，<strong>零额外权重下载</strong>，工作台一键开启阻尼欧拉块窗口重放（全系支持 <code>DA3</code> / <code>VGGT-1B FP8</code> / <code>VGGT-Ω FP8</code> / <code>π³X</code> / <code>PanoVGGT</code>），原生兼容 KV-Cache 与 CUDA Graph。</li>
       </ul>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>3. Flutter M3E 桌面工作站（Windows x64）</strong><br /><br />
+      <strong>3. Flutter M3E 桌面工作站与原生 D3D11 渲染</strong><br /><br />
       <ul>
-        <li><strong>跨端一致的 Material 3 Expressive 视觉</strong>：工作台 / 三维 / 地形图 / 导出模型 / 设置 5 大视图，完整同步手机端 4 套自然地貌配色（森野青 · 松石蓝 · 落日赭 · 暮山紫）与浅色/深色/跟随系统主题。</li>
-        <li><strong>零门槛计算设备与 PyTorch 管理</strong>：工作台与设置页实时同步切换 <code>自动 / GPU CUDA / CPU</code>；首次启动向导与设置页内置一键安装/切换 <strong>CUDA 12.6 GPU</strong> 或 <strong>纯 CPU</strong> PyTorch，支持国内镜像（上海交大 / 清华 PyPI / <code>hf-mirror</code>）与自定义 venv 目录。</li>
-        <li><strong>60 FPS 实时交互视口</strong>：本地 FastAPI + WebSocket Sidecar（<code>127.0.0.1:18765</code>）实时推送点云（RGB / 高程热力 / 等高带）与 12 级等高线二维 DEM 预览。</li>
+        <li><strong>跨端一致的 Material 3 Expressive 视觉</strong>：工作台 / 三维 / 地形图 / 导出模型 / 设置 5 大视图，完整同步手机端 4 套自然地貌配色，并内置原生 <strong>Direct3D 11 核显硬件渲染器</strong>（最高 <strong>100 万点 <code>GRPC</code> 二进制实时渲染</strong>与贴图网格中心向外扩散切换特效）。</li>
+        <li><strong>全平台 NVIDIA CUDA / AMD ROCm / CPU 双运行时管理</strong>：支持 <code>自动 / CUDA / ROCm / CPU</code> 切换与独立虚拟环境隔离（Windows 11 AMD 780M 自动适配 <code>gfx1103</code>），支持接入已有环境与国内加速镜像。</li>
+        <li><strong>可控防爆与时光回溯</strong>：同屏原视频对照、人工暂停回溯到任意关键帧并支持局部逐帧加密重算，配合 Blender 风格 XYZ 导航球与单轴锁旋转。</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <strong>4. 米制地理配准与 9 格式 GIS / 3DGS 生态</strong><br /><br />
+      <strong>4. 自动 4K 贴图烘焙与 10 格式 GIS / 3DGS 生态</strong><br /><br />
       <ul>
-        <li><strong>RANSAC-Umeyama 自动地理配准</strong>：基于定位精度加权，将纯视觉无尺度轨迹自动对齐至 GeoRelief 真实米制 ENU、WGS84 经纬度与海拔正高坐标系。</li>
-        <li><strong>9 种行业标准一键导出</strong>：覆盖 <code>PLY</code> / <code>XYZ</code> 稠密点云、<code>OBJ</code> / <code>GLB</code> 泊松去重影网格、<code>0.25 m</code> 分辨率 <code>ASC</code> DEM、<code>GeoJSON</code> / <code>TUM</code> 三维轨迹、可直接训练 3D Gaussian Splatting 的 <strong>COLMAP 稀疏重建</strong> 以及 <code>.kvmap</code> 工程包。</li>
-        <li><strong>无提权可覆盖升级安装包</strong>：纯开源 NSIS 3 打包（约 18.45 MB），自动优雅关闭旧版进程与 Sidecar，完整保留配置、模型缓存与 Python 环境。</li>
+        <li><strong>一键自动烘焙高清贴图网格</strong>：稀疏 <code>VoxelBlockGrid</code> TSDF（<code>8³</code> 体素块，全景自动切换六面体分块融合）+ 可选纯 PyTorch <code>NeuralSDF</code> 补洞 + 平面/柱体几何体吸附 + Open3D UVAtlas 与原视频 <strong>1K / 2K / 4K</strong> 双视角高清贴图重投影。</li>
+        <li><strong>10 种行业标准一键导出</strong>：覆盖自动烘焙贴图 <code>GLB</code> / <code>OBJ+MTL+PNG</code>、去重影稠密点云 <code>PLY</code> / <code>XYZ</code>、原始全量关键帧点云 <code>raw_ply</code>、<code>0.25 m</code> <code>ASC</code> DEM、<code>GeoJSON</code> / <code>TUM</code> 轨迹、<strong>COLMAP 3DGS 稀疏工程</strong>与 <code>.kvmap</code> 归档。</li>
+        <li><strong>无提权可覆盖升级安装包</strong>：纯开源 NSIS 3 打包（约 19 MB），自动优雅关闭旧版进程与 Sidecar，完整保留配置、模型缓存与 Python 环境。</li>
       </ul>
     </td>
   </tr>
@@ -139,18 +140,27 @@
 
 <sup>†</sup> `VGGT-1B FP8 @ 512²` 输出 139,873 点，尺度中位数 `1.000`，峰值显存完整容纳于 8 GB 显卡内且无共享内存溢出。
 
+### 3. LoopVGGT 免训练循环增强与 PanoVGGT 360° 全景实测（RTX 4070 8 GB）
+
+| 模型 | LoopVGGT 层窗配置（论文默认） | Raw → Loop 单帧查询 / 窗耗时 | 峰值显存（Raw → Loop） | 特性说明 |
+| :--- | :--- | :---: | :---: | :--- |
+| **`DA3-Base`** | 单视角块 `[2, 2] × K=3` | **`13 ms → 12 ms`** | `754 MB → 809 MB` | 预计算缓存复用 + CUDA Graph，几乎零额外耗时 |
+| **`VGGT-1B` (FP8)** | 交替层对 `[5, 8] × K=4` | **`36 ms → 46 ms`** | `1,898 MB → 2,197 MB` | 论文 HiRoom 重建 F1 `+6.64`，支持无重载热切换 |
+| **`VGGT-Ω` (FP8)** | 交替层对 `[8, 9] × K=4`（Patch · `β=0.125`） | **`24 ms → 27 ms`** | `1,624 MB → 1,814 MB` | 仅增 **3 ms**，保持相机/寄存器 Token 锚定稳定 |
+| **`PanoVGGT`**（`308×616`） | 球面层对 `[4, 8] × K=3`（4 帧窗） | **`332 ms → 440 ms`** | `1,912 MB → 1,962 MB` | 6 帧全流程 `1.12M` 点 + 六面体 TSDF 烘焙 `9.1s`（**`90.5%`** 高清贴图覆盖） |
+
 ---
 
 ## 快速开始
 
 ### 一键下载安装（推荐普通用户）
 
-前往 **[GitHub Releases v1.7.4](https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.4)** 直接下载官方预编译安装包：
+前往 **[GitHub Releases v1.7.9](https://github.com/chengxixian/GeoRelief/releases/tag/v1.7.9)** 直接下载官方预编译安装包：
 
 | 平台 | 安装包直链 | 体积 | 核心特性 |
 | :--- | :--- | :---: | :--- |
-| **Android 手机端**<br />(Android 8.0+, API 26+) | [**`GeoRelief-v1.7.3-release.apk`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.4/GeoRelief-v1.7.3-release.apk) | `13.26 MiB` | 正式 V2+V3 发行签名（`versionCode = 10`，证书 SHA-256 `599491f8…8eab`）；新增 **100 Hz 无磁 6 轴硬件 IMU** + **Camera2 逐帧硬件曝光时间戳** + **30 Hz 遥测与固定 30 FPS 录像**，可直接覆盖升级保留全部测区数据 |
-| **Windows 电脑端**<br />(Windows 10/11 x64) | [**`GeoRelief-Desktop-Setup-x64.exe`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.4/GeoRelief-Desktop-Setup-x64.exe) | `18.83 MiB` | 开源 NSIS 3 单用户安装包，**无需管理员 UAC**；支持**直接选择已有安装目录覆盖升级**（自动退出旧程序与 `:18765` Sidecar，保留偏好、模型与虚拟环境） |
+| **Android 手机端**<br />(Android 8.0+, API 26+) | [**`GeoRelief-v1.7.3-release.apk`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.9/GeoRelief-v1.7.3-release.apk) | `13.26 MiB` | 正式 V2+V3 发行签名（`versionCode = 10`，证书 SHA-256 `599491f8…8eab`）；内置 **100 Hz 无磁 6 轴硬件 IMU** + **Camera2 逐帧硬件曝光时间戳** + **30 Hz 遥测与固定 30 FPS 录像**，可直接覆盖升级保留全部测区数据 |
+| **Windows 电脑端**<br />(Windows 10/11 x64) | [**`GeoRelief-Desktop-Setup-x64.exe`**](https://github.com/chengxixian/GeoRelief/releases/download/v1.7.9/GeoRelief-Desktop-Setup-x64.exe) | `19.01 MiB` | **`v1.7.9`** 开源 NSIS 3 单用户安装包，**无需管理员 UAC**；整合 **LoopVGGT 循环推理增强**、**PanoVGGT 360° 全景重建与六面体 TSDF 烘焙**、**4K 自动贴图烘焙**与 **CUDA/ROCm 双运行时**，支持直接覆盖升级 |
 
 **三步上手工作流：**
 1. **外业采集**：打开 Android 端 GeoRelief，进入相机切换至 **「SLAM 扫描」**，围绕目标地貌匀速移动拍摄，随后在「记录」页导出 **测区 ZIP v2**（也可直接导入任意手持 MP4/MOV 视频）。
@@ -234,9 +244,13 @@ powershell -ExecutionPolicy Bypass -File desktop/installer/build_installer.ps1 -
 </details>
 
 <details>
-<summary><strong>移动端核心测绘算法与版本演进（v1.4.0 – v1.7.4）</strong></summary>
+<summary><strong>移动端与桌面端核心算法与版本演进（v1.4.0 – v1.7.9）</strong></summary>
 
-- **v1.7.4** 改进桌面端点云融合，实时预览和导出使用相同的多视图去重规则，修复相机位姿更新后旧点残留和长序列末段缺失。已有扫描可导入原测区 ZIP 或录像重新重建。
+- **v1.7.9**：新增 **LoopVGGT（`arXiv:2611.38227`，MIT）免训练推理期循环精修**——零额外权重下载，工作台一键开启，在 `DA3-Small/Base`、`VGGT-1B FP8`、`VGGT-Ω FP8`（Patch 作用域 + 锚定 `β=0.125`）、`π³X` 与 `PanoVGGT` 全系骨干上支持阻尼欧拉层窗重放与热切换，原生兼容 KV-Cache 与 CUDA Graph。
+- **v1.7.8**：全面支持 **PanoVGGT（MIT）360° 等距柱状全景三维重建**——涵盖 `2∶1` 宽高比与非正方形像素 SAR 自动识别、前 64 帧试跑、显存自适应重叠滑窗 `Sim(3)` 对齐与精确窗尺度 `gamma_w` 位姿图优化、球面空域去重影、长轨迹分块 + 六面体 `VoxelBlockGrid` TSDF 构网与球面 Z-Buffer 360° 高清贴图重投影（保留后半球 `z ≤ 0` 全部点云）。
+- **v1.7.7**：修复旧版 15 Hz 欧拉角万向节锁导致的 180° 罗盘翻转；解锁 **120 万点稠密点云 + `GRPC` 二进制分片 100 万点 D3D11 实时渲染**；升级稀疏 `VoxelBlockGrid` TSDF（`8³` 体素块、26 万面、4K 贴图）与可选纯 PyTorch `NeuralSDF`；整合 **Windows 11 AMD ROCm 双运行时隔离**、**显存自适应动态 `CacheWindow`**、**局部逐帧重放补算**与**交叉验证 RGB-D 位姿精修**。
+- **v1.7.5 / v1.7.6**：上线**解析完成自动烘焙高清贴图模型**（去悬浮噪点 + 平面/柱体几何体规整 + Open3D UVAtlas + 原视频高清双视角贴图重投影 + D3D11 中心向外扩散切换动画）及原始关键帧点云 `raw_ply` 导出。
+- **v1.7.4**：改进桌面端点云融合，实时预览和导出使用相同的多视图去重规则，修复相机位姿更新后旧点残留和长序列末段缺失。
 - **v1.7.3**：**手机端与桌面端双端 VIO 精度协同升级**——手机端新增 `SlamImuRecorder`（**100 Hz 无磁 6 轴 `TYPE_GAME_ROTATION_VECTOR` 四元数 + 原始陀螺仪/线加速度 `imu.jsonl`**）、Camera2 `onCaptureStarted` **逐帧硬件曝光时间戳（`video_frames.jsonl`，`< 1 ms` 同源时钟同步）**、`30 Hz` 遥测 1:1 匹配固定 `30 FPS` 录像与 GNSS 更新时间戳；桌面端全面接入 `100 Hz` 原始 IMU 与真实容器 PTS（消除 VFR 漂移与 `15 Hz` 帧率错位误差），升级为 **VIO 互补融合 + `±4.5°` 有界旋转 3D 点图 ICP 精配准 + 5 ms 在线时钟细化 + 位姿图内气压计高程/室外 GNSS 尺度位置约束**，显著收敛双层墙重影与长序列尺度漂移。
 - **v1.7.2**：全面升级为**软件记录传感器姿态权威驱动（Sensor-Authoritative KV-SLAM）**——相机 3D 朝向与重力水平直接由手机端记录的 15 Hz 姿态遥测主导（全序列中位重力误差 `0.00°`、航向误差 `< 1°`），配合**固定旋转已知姿态 3D 点图平移配准（`SENSOR_LOCK`）**与**气压计/GNSS/速度先验无死锁桥接（`SENSOR_BRIDGE`）**，彻底解决旧版防爆点云拦截后永久冻结不出点云及 AI 错判转向导致爆点云的难题；同步重构桌面端 3D 视口 HUD、工作台进度条与时光回溯栏自适应布局，彻底消除窄屏/分屏下的控件相互遮挡。
 - **v1.7.1**：新增**视频方向实时预览缩略图与手动矫正**（`自动 / 顺转90° / 倒置180° / 逆转90°`），配合 IMU 滚转角自动覆盖错误 MP4 旋转标签、启动期按键晃动跳过与 IMU 错标自愈；新增**原生 Direct3D 11 核显硬件 3D 点云渲染器**（双卡优先核显 + 保留 Windows 核显合成偏好，无核显台式机自动无缝回退独显/Canvas）；新增**单轴锁定（`锁X / 锁Y / 锁Z` 及导航球单轴拖动）**精确旋转与严格防爆点云门控。
@@ -257,6 +271,8 @@ GeoRelief 严格恪守 **GNU GPL v3.0 协议边界**：本仓库与所有预编�
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`DA3-Small`** | `depth-anything/DA3-SMALL` | `Apache-2.0` | 是 | 按需下载 | `~131 MB` / ≥ 4 GB | 极速轻量预览，与 GPL v3 完全兼容，适合低显存或超长视频初筛 |
 | **`DA3-Base`**（**默认**） | `depth-anything/DA3-BASE` | `Apache-2.0` | 是 | 按需下载 | `~516 MB` / ≥ 6 GB | **默认均衡推荐**：GPL v3 兼容，8 GB 显存下实测 `9.53 FPS` 且仅占 `~0.67 GB` 显存 |
+| **`PanoVGGT`**（**360° 全景**） | `YijingGuo/PanoVGGT` | `MIT / Apache-2.0` | 是 | 按需下载 | `~3.76 GB` / ≥ 6 GB | **360° 等距柱状全景专用**：GPL v3 兼容，支持 `2∶1` 全景视频/序列、球面滑窗对齐与六面体 TSDF 烘焙 |
+| **`LoopVGGT`**（**循环精修**） | `Visionary-Laboratory/LoopVGGT` | `MIT` | 是 | 内置引擎 | **`0 MB`（免训练）** | 推理期阻尼欧拉层窗循环增强，无需额外权重，通吃上述全部几何基础模型 |
 | **`VGGT-Ω`**（`vggt-omega`） | `wincentIsMe/VGGT-Omega` | `FAIR-Noncommercial-v1` | **否** | **否** | `~4.58 GB` 下载 / ≥ 6 GB | 新一代 `patch_size=16` + Register Attention + 动态场景增强；**RTX 40/50 自动 FP8（权重 `1.22 GB`）**，确认协议后按需拉取 |
 | **`VGGT-1B`** | `facebook/VGGT-1B` | `Meta VGGT-License` | 否（AUP） | **否** | `~4.8 GB` 下载 / ≥ 6 GB | 1.26B 72 层 ViT-L；**RTX 40/50 (`SM ≥ 8.9`) 自动 FP8（权重 `1.28 GB`）**，确认协议后按需拉取 |
 | **`π³X`**（`pi3x`） | `yyfz233/Pi3X` | `CC-BY-NC-4.0` | **否** | **否** | `~5.19 GB` / ≥ 8 GB | KV-SLAM 论文原版高精度模型；严禁商用，确认协议后由用户自行下载 |
@@ -266,19 +282,20 @@ GeoRelief 严格恪守 **GNU GPL v3.0 协议边界**：本仓库与所有预编�
 
 ## 导出生态
 
-桌面端「导出模型」中心支持一次重建、全链路一键输出 **9 种标准测绘、三维建模与神经渲染格式**：
+桌面端「导出模型」中心支持一次重建、全链路一键输出 **10 种标准测绘、三维建模与神经渲染格式**：
 
 | # | 格式 | 输出文件名 | 内容与核心规格 | 典型下游生态 |
 | :-: | :--- | :--- | :--- | :--- |
-| 1 | **PLY** | `*_cloud.ply` | 二进制小端 RGB 稠密三维点云（经 Open3D 统计离群点滤除与体素下采样） | CloudCompare · MeshLab · Blender |
-| 2 | **XYZ** | `*_cloud.xyz` | 纯文本真实米制 ENU `X Y Z R G B` 坐标表 | GIS 批处理 · CAD · 自定义脚本 |
-| 3 | **OBJ** | `*_mesh.obj` | Open3D Screened Poisson（`depth=8`，5% 密度裁剪）去重影带顶点色三维网格 | Blender · MeshLab · 工程 CAD |
-| 4 | **GLB** | `*_mesh.glb` | Trimesh 封装的单文件 glTF 2.0 二进制三维网格 | Web 3D · 移动端看图 · 汇报演示 |
-| 5 | **ASC DEM** | `*_dem.asc` | ESRI ASCII Grid 高分辨率数字高程模型（默认 `0.25 m` 格网，最大 `320×320`） | QGIS · ArcGIS · Global Mapper |
-| 6 | **GeoJSON** | `*_trajectory.geojson` | WGS84 三维轨迹 `LineString` 与地理配准 RMSE 属性 | GeoRelief Android · QGIS · WebGIS |
-| 7 | **TUM** | `*_trajectory.tum` | 标准 TUM 相机位姿序列（`timestamp tx ty tz qx qy qz qw`） | `evo` 精度评测 · SLAM 学术对比 |
-| 8 | **COLMAP 3DGS** | `*_colmap/{cameras,images,points3D}.txt` | 标准 COLMAP 稀疏重建目录（最高 20 万点） | **3D Gaussian Splatting** · Nerfstudio |
-| 9 | **`.kvmap`** | `*.kvmap` | 压缩工程归档（含 `manifest.json`、`keyframe_poses.json`、`cloud.npz`，支持 Windows 文件关联） | GeoRelief Desktop 二次加载与归档 |
+| 1 | **GLB（自动烘焙）** | `*_baked.glb` | 单文件 glTF 2.0 二进制，内嵌 **1K/2K/4K 原视频 UV 高清照片贴图**（TSDF / 六面体全景 TSDF / NeuralSDF） | Windows 3D 查看器 · Blender · Web 3D |
+| 2 | **OBJ + 贴图包** | `*_baked.{obj,mtl,png}` | 几何体规整后的高精度构网 + 完整 UV 漫反射贴图包 | Blender · MeshLab · 工程 CAD |
+| 3 | **PLY（稠密融合）** | `*_cloud.ply` | 二进制小端全量去重影 RGB 稠密三维点云（最高 120 万点，不按预览裁减） | CloudCompare · MeshLab · Blender |
+| 4 | **Raw PLY** | `*_raw_cloud.ply` | 全部关键帧逐像素有效深度原始点云（全景模式完整保留 `z ≤ 0` 后半球） | 科研评测 · 原始深度分析 |
+| 5 | **XYZ** | `*_cloud.xyz` | 纯文本真实米制 ENU `X Y Z R G B` 坐标表 | GIS 批处理 · CAD · 自定义脚本 |
+| 6 | **ASC DEM** | `*_dem.asc` | ESRI ASCII Grid 高分辨率数字高程模型（默认 `0.25 m` 格网） | QGIS · ArcGIS · Global Mapper |
+| 7 | **GeoJSON** | `*_trajectory.geojson` | WGS84 三维轨迹 `LineString` 与地理配准 RMSE 属性 | GeoRelief Android · QGIS · WebGIS |
+| 8 | **TUM** | `*_trajectory.tum` | 标准 TUM 相机位姿序列（`timestamp tx ty tz qx qy qz qw`） | `evo` 精度评测 · SLAM 学术对比 |
+| 9 | **COLMAP 3DGS** | `*_colmap/{cameras,images,points3D}.txt` | 标准 COLMAP 稀疏重建目录（全景模式附等距柱状说明头） | **3D Gaussian Splatting** · Nerfstudio |
+| 10 | **`.kvmap`** | `*.kvmap` | 压缩工程归档（含 `manifest.json`、`keyframe_poses.json`、`cloud.npz`，支持 Windows 文件关联） | GeoRelief Desktop 二次加载与归档 |
 
 ---
 
@@ -322,11 +339,11 @@ GeoRelief/
 ## 开源协议
 
 - **核心源码**：本仓库全部原创与整合源码（Android 端、Flutter 桌面工作站、KV-SLAM 重建引擎与 NSIS 安装脚本）均遵循 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源发布。
-- **第三方模型独立合规**：`DA3-Small` / `DA3-Base` 遵循 ByteDance Seed `Apache-2.0` 协议；`VGGT-1B` 遵循 Meta `VGGT-License`；`π³X` 权重遵循 `CC-BY-NC-4.0`（非商用）。所有第三方模型权重及上游受限代码包均独立于本 GPL v3 仓库，不随源码或安装包分发。
+- **第三方模型独立合规**：`DA3-Small` / `DA3-Base` 遵循 ByteDance Seed `Apache-2.0` 协议；`PanoVGGT` 与 `LoopVGGT` 遵循 `MIT / Apache-2.0` 协议（均与 GPL v3 兼容）；`VGGT-Ω` 遵循 `FAIR-Noncommercial-v1`；`VGGT-1B` 遵循 Meta `VGGT-License`；`π³X` 权重遵循 `CC-BY-NC-4.0`（非商用）。所有第三方模型权重及上游受限代码包均独立于本 GPL v3 仓库，不随源码或安装包分发。
 
 ### 学术引用
 
-如果本项目或其中的 KV-SLAM 工程实现为您的研究或工程带来了帮助，欢迎引用原始 KV-SLAM 论文及 GeoRelief 项目：
+如果本项目或其中的 KV-SLAM / LoopVGGT 工程实现为您的研究或工程带来了帮助，欢迎引用相关论文及 GeoRelief 项目：
 
 ```bibtex
 @article{zhang2026kvslam,
@@ -340,10 +357,21 @@ GeoRelief/
   url           = {https://arxiv.org/abs/2612.00050}
 }
 
+@article{loopvggt2026,
+  title         = {Training-Free Looped Vision Geometry Transformers},
+  author        = {Visionary Laboratory},
+  journal       = {arXiv preprint arXiv:2611.38227},
+  eprint        = {2611.38227},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV},
+  year          = {2026},
+  url           = {https://github.com/Visionary-Laboratory/LoopVGGT}
+}
+
 @software{georelief_suite,
   title   = {GeoRelief: Open-Source Mobile Multi-Sensor Terrain Surveying and Real-Time KV-SLAM 3D Reconstruction Suite},
   author  = {GeoRelief Contributors},
-  version = {1.7.4},
+  version = {1.7.9},
   year    = {2026},
   license = {GPL-3.0},
   url     = {https://github.com/chengxixian/GeoRelief}

@@ -16,14 +16,15 @@ class ModelsExportScreen extends StatefulWidget {
 }
 
 class _ModelsExportScreenState extends State<ModelsExportScreen> {
-  final Set<String> _selectedFormats = {'ply', 'asc', 'geojson', 'tum', 'colmap', 'kvmap'};
+  final Set<String> _selectedFormats = {'glb', 'ply', 'asc', 'geojson', 'tum', 'colmap', 'kvmap'};
   bool _exporting = false;
 
   static const _formatCatalog = [
-    ('ply', '彩色稠密点云 (.ply)', '通用三维点云，支持 CloudCompare / MeshLab / Blender'),
-    ('xyz', '米制 ENU 点云 (.xyz)', '纯文本 X Y Z R G B 坐标表'),
-    ('obj', '三维网格模型 (.obj)', '泊松去重影构网，带顶点色，兼容 CAD / GIS'),
-    ('glb', '现代三维模型 (.glb)', '单文件 glTF 二进制，可直接网页/移动端预览'),
+    ('glb', '自动烘焙贴图三维模型 (.glb)', '单文件 glTF 2.0 二进制，内嵌 UV 照片贴图，双击直接预览 / Blender / 网页'),
+    ('obj', '贴图三维网格包 (.obj + .mtl + .png)', '泊松光滑构网 + 完整 UV 漫反射贴图包，兼容 Blender / CAD / 切片'),
+    ('ply', '彩色稠密点云 (.ply)', '导出去重影后全部保留点，不按预览点数裁减'),
+    ('raw_ply', '原始关键帧点云 (.ply)', '保留关键帧逐像素有效深度，含重复观测、噪点和重影，文件较大'),
+    ('xyz', '彩色点云坐标表 (.xyz)', '导出全部融合点的 X Y Z R G B 数值'),
     ('asc', '高分辨率 DEM (.asc)', 'ESRI ASCII Grid 数字高程模型，直接导入 QGIS / ArcGIS'),
     ('geojson', '三维轨迹矢量 (.geojson)', 'WGS84 地理配准轨迹，与 GeoRelief 手机端无缝互通'),
     ('tum', '相机轨迹 (.tum)', '标准 TUM 位姿格式 (timestamp tx ty tz qx qy qz qw)'),
@@ -64,15 +65,30 @@ class _ModelsExportScreenState extends State<ModelsExportScreen> {
                         '测绘与三维成果导出中心',
                         style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
                       ),
+                      if (c.lastSummary?.isEquirectangular == true) ...[
+                        const SizedBox(width: 8),
+                        Chip(
+                          avatar: Icon(Icons.vrpano_rounded, size: 15, color: cs.onPrimaryContainer),
+                          label: const Text('360° 全景', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+                          backgroundColor: cs.primaryContainer,
+                          visualDensity: VisualDensity.compact,
+                        ),
+                      ],
                     ],
                   ),
                   const SizedBox(height: 6),
                   Text(
                     c.lastSummary != null
-                        ? '当前已就绪：${c.lastSummary!.sessionName}（${c.lastSummary!.pointCount} 点 · ${c.lastSummary!.georef.message}）'
+                        ? '当前已就绪：${c.lastSummary!.sessionName}（${c.lastSummary!.pointCount} 点'
+                          '${c.bakedMesh != null ? " · 已自动烘焙 ${c.bakedMesh!.triangleCount} 面 ${c.bakedMesh!.texWidth}² 贴图" : ""}'
+                          ' · ${c.lastSummary!.georef.message}）'
                         : '请先在工作台完成一次 KV-SLAM 三维重建。',
                     style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12),
                   ),
+                  if (c.lastSummary case final summary?) ...[
+                    const SizedBox(height: 6),
+                    Text(summary.cloudReport, style: TextStyle(color: cs.primary, fontSize: 12)),
+                  ],
                   const SizedBox(height: 14),
                   Expanded(
                     child: ListView(
@@ -91,7 +107,14 @@ class _ModelsExportScreenState extends State<ModelsExportScreen> {
                             });
                           },
                           title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
-                          subtitle: Text(sub, style: const TextStyle(fontSize: 11)),
+                          subtitle: Text(
+                            code == 'raw_ply' && c.lastSummary?.rawPointCount != null
+                                ? '${c.lastSummary!.rawPointCount} 点 · $sub'
+                                : (code == 'colmap' && c.lastSummary?.isEquirectangular == true)
+                                    ? '360° 全景模式下导出等距柱状说明头与稀疏位姿，完整三维成果推荐导出 GLB / PLY'
+                                    : sub,
+                            style: const TextStyle(fontSize: 11),
+                          ),
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                         );
                       }).toList(),

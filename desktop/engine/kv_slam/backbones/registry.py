@@ -35,7 +35,7 @@ def clear_backbone_cache() -> None:
         if torch.cuda.is_available():
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
-            if hasattr(torch.cuda, "ipc_collect"):
+            if not torch.version.hip and hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()
     except Exception:
         pass
@@ -86,6 +86,19 @@ MODEL_CATALOG: Dict[str, ModelSpec] = {
         speed_tier="流畅 (25-55 FPS)",
         accuracy_tier="高",
         description="默认推荐模型：Apache-2.0 协议与 GPL v3 完全兼容，在 8GB 显存上兼顾高精度与实时重建。",
+    ),
+    "panovggt": ModelSpec(
+        id="panovggt",
+        display_name="PanoVGGT (360° 全景 / MIT)",
+        repo_id="YijingGuo/PanoVGGT",
+        license="MIT",
+        commercial_ok=True,
+        gpl_bundle_allowed=True,
+        size_mb=3757,
+        recommended_vram_gb=8.0,
+        speed_tier="全景分窗推理",
+        accuracy_tier="360° 球面深度",
+        description="用于已拼接的 2∶1 等距柱状全景视频或图片序列。高分辨率权重，原生球面重建，重叠帧对齐。普通相机请选 DA3 或 VGGT。",
     ),
     "vggt-omega": ModelSpec(
         id="vggt-omega",
@@ -144,6 +157,10 @@ def get_local_model_dir(model_id: str) -> Path:
 
 
 def _find_model_weight_file(model_dir: Path, model_id: str) -> Optional[Path]:
+    if model_id == "panovggt":
+        from .panovggt import WEIGHT_BYTES
+        p = model_dir / "model.pt"
+        return p if p.is_file() and p.stat().st_size == WEIGHT_BYTES else None
     candidates = (
         ("vggt_omega_1b_512.pt", "model.pt", "model.safetensors", "vggt_omega_1b_416_reproduce.pt")
         if model_id == "vggt-omega"
@@ -161,7 +178,7 @@ def is_model_downloaded(model_id: str) -> bool:
     wt = _find_model_weight_file(d, model_id)
     if wt is None:
         return False
-    if model_id == "vggt-omega":
+    if model_id in ("vggt-omega", "panovggt"):
         return True
     return (d / "config.json").is_file()
 
@@ -170,7 +187,7 @@ def get_model_status(model_id: str) -> dict:
     spec = MODEL_CATALOG[model_id]
     local_dir = get_local_model_dir(model_id)
     wt = _find_model_weight_file(local_dir, model_id)
-    downloaded = (wt is not None) and (model_id == "vggt-omega" or (local_dir / "config.json").is_file())
+    downloaded = is_model_downloaded(model_id)
     actual_mb = round(wt.stat().st_size / (1024 * 1024), 1) if (wt is not None and wt.is_file()) else 0.0
     data = asdict(spec)
     data["downloaded"] = downloaded
@@ -272,6 +289,19 @@ def download_model(
     target_dir.mkdir(parents=True, exist_ok=True)
     endpoint = hf_endpoint or os.environ.get("HF_ENDPOINT") or None
 
+    if model_id == "panovggt":
+        from .panovggt import REVISION, verify_weights
+        if progress_cb:
+            progress_cb(.01, "正在下载 PanoVGGT 高分辨率权重 model.pt（约 3.94 GB）…")
+        path = hf_hub_download(repo_id=spec.repo_id, filename="model.pt", revision=REVISION,
+                               local_dir=str(target_dir), endpoint=endpoint)
+        if progress_cb:
+            progress_cb(.95, "正在校验 PanoVGGT 权重…")
+        verify_weights(Path(path))
+        if progress_cb:
+            progress_cb(1., "PanoVGGT 已就绪")
+        return target_dir
+
     files = ["vggt_omega_1b_512.pt"] if model_id == "vggt-omega" else ["config.json", "model.safetensors"]
     for idx, fname in enumerate(files):
         if progress_cb:
@@ -312,16 +342,22 @@ def create_backbone(
     dtype_name: str = "bfloat16",
     hf_endpoint: Optional[str] = None,
     allow_noncommercial: bool = False,
+    enable_loop_vggt: bool = False,
+    loop_vggt_k: int = 0,
 ) -> "GeometryBackbone":
     global _CACHED_BACKBONE_KEY, _CACHED_BACKBONE_OBJ
     import torch
+    from .loop_vggt import resolve_loop_config
+
+    loop_cfg = resolve_loop_config(model_id, enabled=enable_loop_vggt, stages_override=loop_vggt_k)
 
     if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        from ..compute import resolve_compute_device
+        device = resolve_compute_device()
 
     if device.type == "cpu":
         dtype = torch.float32
-    elif dtype_name == "bfloat16" and torch.cuda.is_bf16_supported():
+    elif dtype_name == "bfloat16" and not torch.version.hip and torch.cuda.is_bf16_supported():
         dtype = torch.bfloat16
     elif dtype_name in ("bfloat16", "float16"):
         dtype = torch.float16
@@ -332,6 +368,7 @@ def create_backbone(
     old_bb: Optional["GeometryBackbone"] = None
     with _BACKBONE_LOCK:
         if _CACHED_BACKBONE_KEY == cache_key and _CACHED_BACKBONE_OBJ is not None:
+            _CACHED_BACKBONE_OBJ.set_loop_config(loop_cfg)
             return _CACHED_BACKBONE_OBJ
         # Switching model or device: explicitly unload & destroy old GPU weights + CUDA Graphs first!
         if _CACHED_BACKBONE_OBJ is not None:
@@ -349,7 +386,7 @@ def create_backbone(
         if torch.cuda.is_available():
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
-            if hasattr(torch.cuda, "ipc_collect"):
+            if not torch.version.hip and hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()
 
     if not is_model_downloaded(model_id):
@@ -361,7 +398,11 @@ def create_backbone(
 
     local_dir = get_local_model_dir(model_id)
     bb: GeometryBackbone
-    if model_id in ("da3-small", "da3-base"):
+    if model_id == "panovggt":
+        from .panovggt import PanoVGGTBackbone
+
+        bb = PanoVGGTBackbone(model_dir=local_dir, device=device, dtype=dtype)
+    elif model_id in ("da3-small", "da3-base"):
         from .da3_kv import DA3KVBackbone
 
         bb = DA3KVBackbone(model_id=model_id, model_dir=local_dir, device=device, dtype=dtype)
@@ -388,6 +429,7 @@ def create_backbone(
     else:
         raise ValueError(f"Unsupported backbone: {model_id}")
 
+    bb.set_loop_config(loop_cfg)
     with _BACKBONE_LOCK:
         _CACHED_BACKBONE_KEY = cache_key
         _CACHED_BACKBONE_OBJ = bb

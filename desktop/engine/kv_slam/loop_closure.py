@@ -104,12 +104,20 @@ class LoopClosureDetector:
         self,
         query_desc: torch.Tensor,
         top_k: int = 4,
+        allowed_ids=None,
     ) -> List[int]:
         """Retrieve top-K visually closest historical healthy keyframes for LOST relocalization."""
         if self._desc_mat is None or not self._desc_ids:
             return []
         q_raw = F.normalize(query_desc.detach().float().cpu(), dim=-1)
-        ref_mat = self._desc_mat
+        if allowed_ids is None:
+            ref_ids, ref_mat = self._desc_ids, self._desc_mat
+        else:
+            # Probe the local keys directly. Rolled-back keyframes need not be contiguous.
+            ref_ids = sorted(k for k in allowed_ids if k in self._descriptors)
+            if not ref_ids:
+                return []
+            ref_mat = torch.stack([self._descriptors[k] for k in ref_ids])
         if self._desc_sum is not None and self._desc_count >= 8:
             mean_d = self._desc_sum / float(self._desc_count)
             q_cmp = F.normalize(q_raw - mean_d, dim=-1)
@@ -120,7 +128,7 @@ class LoopClosureDetector:
         order = np.argsort(dists)
         out: List[int] = []
         for idx in order:
-            kid = self._desc_ids[int(idx)]
+            kid = ref_ids[int(idx)]
             if all(abs(kid - prev) >= 2 for prev in out):
                 out.append(kid)
                 if len(out) >= top_k:
@@ -139,6 +147,7 @@ class LoopClosureDetector:
         kf_confs: Dict[int, torch.Tensor],
         has_edge_fn,
         backbone: GeometryBackbone,
+        spatial_check=None,
     ) -> Optional[VerifiedLoop]:
         if not self.cfg.enable_loop_closure:
             return None
@@ -188,7 +197,8 @@ class LoopClosureDetector:
             if kid >= cutoff:
                 break
             d_val = float(dists_all[idx])
-            if d_val < ret_thresh and not has_edge_fn(kid, cur_kf_id):
+            if (d_val < ret_thresh and (spatial_check is None or spatial_check(kid))
+                    and not has_edge_fn(kid, cur_kf_id)):
                 candidates.append((d_val, kid))
 
         if not candidates:

@@ -31,12 +31,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
+from ..compute import nvidia
 import torch.nn as nn
 import torch.nn.functional as F
 
 from ..geometry import backproject_depth_to_pointmap
 from .base import BackboneCacheResult, BackboneQueryResult, GeometryBackbone, KVCache
 from .da3_kv import _gem_descriptor, _img_fingerprint
+from .loop_vggt import LoopVGGTConfig, damped_euler_loop
 from .vggt_kv import (
     FP8Linear,
     _cast_non_fp8_to_dtype,
@@ -127,8 +129,9 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         self._cg_kv_slots: "OrderedDict[Tuple[int, int, int], Dict[str, Any]]" = OrderedDict()
         self._cg_pool: "OrderedDict[Tuple[int, int, int, int], Dict[str, Any]]" = OrderedDict()
         self._cg_hits: Dict[Tuple[int, int, int, int], int] = {}
-        self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if self._device.type == "cuda" else None
-        self._cg_disabled: bool = False
+        self._cg_mem_pool = torch.cuda.graphs.graph_pool_handle() if nvidia(self._device) else None
+        self._cg_disabled: bool = not nvidia(self._device)
+        self._loop_cfg: LoopVGGTConfig = LoopVGGTConfig()
         self.quantization_mode: str = "float32"
 
         try:
@@ -162,7 +165,7 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         if wt_path is None:
             raise FileNotFoundError(f"未在 {model_dir} 找到 VGGT-Omega 权重文件 (vggt_omega_1b_512.pt)")
 
-        if self._device.type == "cuda":
+        if nvidia(self._device):
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
             torch.backends.cudnn.benchmark = False
@@ -310,6 +313,27 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         for mod in self._fp8_layers:
             mod._calibrating = flag
 
+    def set_loop_config(self, cfg: Optional[LoopVGGTConfig]) -> None:
+        new_cfg = cfg if cfg is not None else LoopVGGTConfig()
+        if new_cfg == self._loop_cfg:
+            return
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize(self._device)
+            except Exception:
+                pass
+        for entry in list(self._cg_pool.values()):
+            g = entry.get("graph") if isinstance(entry, dict) else None
+            if g is not None and hasattr(g, "reset"):
+                try:
+                    g.reset()
+                except Exception:
+                    pass
+        self._cg_pool.clear()
+        self._cg_kv_slots.clear()
+        self._cg_hits.clear()
+        self._loop_cfg = new_cfg
+
     @property
     def name(self) -> str:
         return "vggt-omega"
@@ -436,45 +460,79 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
 
         outputs: List[Optional[torch.Tensor]] = []
         saved_kv_map: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        cached_indices = set(agg.cached_layer_indices)
+        loop = self._loop_cfg
+        can_loop = (
+            loop.active
+            and loop.end < agg.depth
+            and not cached_indices.intersection(range(loop.start, loop.end + 1))
+        )
 
-        for blk_idx in range(agg.depth):
+        def _run_omega_pair(tok_in: torch.Tensor, b_idx: int, do_capture: bool) -> Tuple[torch.Tensor, torch.Tensor]:
             # 1. Intra-frame attention (with DINOv3 RoPE)
-            tokens_f = tokens.view(B * S, P, C)
-            tokens_f = agg.frame_blocks[blk_idx](tokens_f, frame_rope)
+            tokens_f = agg.frame_blocks[b_idx](tok_in.reshape(B * S, P, C), frame_rope)
             frame_tokens = tokens_f.view(B, S, P, C)
 
             # 2. Inter-frame attention (Global OR Register Attention, rope=None) with KV-Cache
-            attn_type = agg.inter_frame_attention_types[blk_idx]
-            layer_kv = kv_in.get(blk_idx) if kv_in is not None else None
+            attn_type = agg.inter_frame_attention_types[b_idx]
+            layer_kv = kv_in.get(b_idx) if kv_in is not None else None
             if attn_type == "global":
-                tokens_g = frame_tokens.view(B, S * P, C)
                 tokens_g, saved = _omega_inter_frame_block_kv(
-                    agg.inter_frame_blocks[blk_idx],
-                    tokens_g,
+                    agg.inter_frame_blocks[b_idx],
+                    frame_tokens.reshape(B, S * P, C),
                     kv_in=layer_kv,
-                    capture_kv=capture_kv,
+                    capture_kv=do_capture,
                 )
-                tokens = tokens_g.view(B, S, P, C)
+                tok_out = tokens_g.view(B, S, P, C)
             else:
-                # Register Attention: ONLY the 17 camera+register tokens exchange cross-frame information!
                 cam_reg = frame_tokens[:, :, :patch_start].reshape(B, S * patch_start, C)
                 p_toks = frame_tokens[:, :, patch_start:]
                 cam_reg, saved = _omega_inter_frame_block_kv(
-                    agg.inter_frame_blocks[blk_idx],
+                    agg.inter_frame_blocks[b_idx],
                     cam_reg,
                     kv_in=layer_kv,
-                    capture_kv=capture_kv,
+                    capture_kv=do_capture,
                 )
-                cam_reg = cam_reg.view(B, S, patch_start, C)
-                tokens = torch.cat([cam_reg, p_toks], dim=2)
+                tok_out = torch.cat([cam_reg.view(B, S, patch_start, C), p_toks], dim=2)
 
             if saved is not None:
-                saved_kv_map[blk_idx] = saved
+                saved_kv_map[b_idx] = saved
+            return frame_tokens, tok_out
 
-            if blk_idx in agg.cached_layer_indices:
+        blk_idx = 0
+        while blk_idx < agg.depth:
+            if can_loop and blk_idx == loop.start:
+                x0 = tokens.view(B, S, P, C)
+                anchor = x0
+                for p_i in range(loop.start, loop.end + 1):
+                    _, anchor = _run_omega_pair(anchor, p_i, do_capture=False)
+
+                def _replay_omega(h: torch.Tensor, is_last: bool) -> torch.Tensor:
+                    cur = h
+                    for p_i in range(loop.start, loop.end + 1):
+                        _, cur = _run_omega_pair(cur, p_i, do_capture=(capture_kv and is_last))
+                    return cur
+
+                tokens = damped_euler_loop(
+                    x0,
+                    anchor,
+                    _replay_omega,
+                    loop.stages,
+                    token_scope=loop.token_scope,
+                    anchor_beta=loop.anchor_beta,
+                    patch_token_start=patch_start,
+                )
+                for _ in range(loop.start, loop.end + 1):
+                    outputs.append(None)
+                blk_idx = loop.end + 1
+                continue
+
+            frame_tokens, tokens = _run_omega_pair(tokens, blk_idx, do_capture=capture_kv)
+            if blk_idx in cached_indices:
                 outputs.append(torch.cat([frame_tokens, tokens], dim=-1))
             else:
                 outputs.append(None)
+            blk_idx += 1
 
         return outputs, patch_start, descriptors, saved_kv_map, patch_tokens
 
@@ -806,5 +864,5 @@ class VGGTOmegaKVBackbone(GeometryBackbone):
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-            if hasattr(torch.cuda, "ipc_collect"):
+            if not torch.version.hip and hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()

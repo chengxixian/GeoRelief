@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import '../models/slam_models.dart';
 import '../services/windows_native_bridge.dart';
 import '../state/app_controller.dart';
 import '../theme/georelief_theme.dart';
@@ -27,6 +28,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   bool _showSplitVideo = true;
   int? _selectedRewindKfIdx; // 0-based index into controller.checkpoints
   int _rewindSkipFrames = 0;
+  int _rewindDenseSeconds = 0;
+
+  bool get _videoInput => widget.controller.inspectedInput?.videoPath?.isNotEmpty == true;
+
+  void _continueFromSelection({bool preview = false}) {
+    final c = widget.controller;
+    if (c.isRewinding) return;
+    final denseSeconds = _videoInput ? _rewindDenseSeconds : 0;
+    final skip = _rewindSkipFrames;
+    final selected = _selectedRewindKfIdx;
+    final last = c.checkpoints.length - 1;
+    if (last < 0 || (!preview && selected == null && skip == 0 && denseSeconds == 0)) {
+      c.resumeReconstruction();
+      return;
+    }
+    final target = c.checkpoints[(selected ?? last).clamp(0, last)];
+    setState(() {
+      _selectedRewindKfIdx = null;
+      _rewindSkipFrames = 0;
+      _rewindDenseSeconds = 0;
+    });
+    c.rewindToKeyframe(target.kfId, skipFrames: skip, denseSeconds: denseSeconds, resumeAfter: !preview);
+  }
 
   @override
   void dispose() {
@@ -60,6 +84,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     final cs = Theme.of(context).colorScheme;
     final cfg = c.jobConfig;
     final info = c.inspectedInput;
+    final cacheLimit = c.lastSummary?.cacheLimit ?? c.progress.cacheLimit;
+    final denseExtraFrames = c.lastSummary?.denseExtraFrames ?? c.progress.denseExtraFrames;
+    final cacheSize = c.progress.activeCacheSize;
+    final isPano = cfg.backbone == 'panovggt';
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -332,10 +360,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                             label: Text('自动'),
                           ),
                           ButtonSegment(
-                            value: 'cuda',
+                            value: c.gpuDevice,
                             icon: const Icon(Icons.memory_rounded, size: 16),
-                            label: const Text('GPU'),
-                            enabled: c.cudaAvailable,
+                            label: Text(c.gpuDevice == 'rocm' ? 'ROCm' : 'GPU'),
+                            enabled: c.gpuAvailable,
                           ),
                           const ButtonSegment(
                             value: 'cpu',
@@ -352,7 +380,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                         style: TextStyle(color: cs.primary, fontSize: 11, fontWeight: FontWeight.w500),
                       ),
                       const SizedBox(height: 14),
-                      Text('几何基础模型（默认 Apache-2.0 兼容 GPL v3）', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
+                      Text('几何基础模型（DA3 Apache-2.0 / PanoVGGT MIT，兼容 GPL v3）',
+                          style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
                       const SizedBox(height: 6),
                       Wrap(
                         spacing: 6,
@@ -361,6 +390,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                           for (final entry in const [
                             ('da3-small', 'DA3-Small'),
                             ('da3-base', 'DA3-Base'),
+                            ('panovggt', 'PanoVGGT (360° 全景)'),
                             ('vggt-omega', 'VGGT-Ω (NC)'),
                             ('vggt-1b', 'VGGT-1B (NC)'),
                             ('pi3x', 'π³X (NC)'),
@@ -372,7 +402,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                   ? null
                                   : (_) {
                                       final chosen = entry.$1;
-                                      if ((chosen == 'pi3x' || chosen == 'vggt-1b' || chosen == 'vggt-omega') && !cfg.allowNoncommercial) {
+                                      if ((chosen == 'pi3x' || chosen == 'vggt-1b' || chosen == 'vggt-omega') &&
+                                          !cfg.allowNoncommercial) {
                                         _confirmThirdPartyModelLicense(context, c, chosen);
                                       } else {
                                         cfg.backbone = chosen;
@@ -382,14 +413,117 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                             ),
                         ],
                       ),
-                      const SizedBox(height: 14),
-                      Text('输入像素预算（论文 10.1 节精度-速度档位）', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11)),
+                      if (isPano) ...[
+                        const SizedBox(height: 8),
+                        Builder(builder: (_) {
+                          final swap = cfg.videoRotationDeg == 90 || cfg.videoRotationDeg == 270;
+                          final ew = info == null ? 0 : (swap ? info.videoHeight : info.videoWidth);
+                          final eh = info == null ? 0 : (swap ? info.videoWidth : info.videoHeight);
+                          final hasDims = ew > 0 && eh > 0;
+                          final sar = info?.videoPixelAspect ?? 1.0;
+                          final aspect = hasDims ? ew / eh * (swap ? 1 / sar : sar) : 0.0;
+                          final okAspect = hasDims && (aspect - 2.0).abs() <= 0.14;
+                          final isWarn = hasDims && !okAspect;
+                          final bg = isWarn
+                              ? cs.errorContainer.withValues(alpha: 0.65)
+                              : cs.primaryContainer.withValues(alpha: 0.55);
+                          final fg = isWarn ? cs.onErrorContainer : cs.onPrimaryContainer;
+                          final icon = isWarn ? Icons.warning_amber_rounded : Icons.vrpano_rounded;
+                          final text = !hasDims
+                              ? '360° 全景模式：请导入已拼接的 2∶1 等距柱状全景视频或图片序列（如 Insta360 / Theta 导出）'
+                              : okAspect
+                                  ? sar == 1.0
+                                      ? '已匹配 2∶1 等距柱状全景（$ew×$eh）· 将启用 360° 球面分窗重建与六面体 TSDF 烘焙'
+                                      : '编码尺寸 $ew×$eh · 显示比例 ${aspect.toStringAsFixed(2)}∶1 · 已按像素宽高比校正，可直接导入展开全景'
+                                  : '当前输入为 $ew×$eh（显示宽高比 ${aspect.toStringAsFixed(2)} ≠ 2∶1），PanoVGGT 仅支持已拼接 2∶1 全景视频/图片';
+                          return Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: bg,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Icon(icon, size: 16, color: fg),
+                                const SizedBox(width: 7),
+                                Expanded(
+                                  child: Text(
+                                    text,
+                                    style: TextStyle(color: fg, fontSize: 11, height: 1.35, fontWeight: FontWeight.w500),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }),
+                        if (info != null && info.videoPath != null && info.videoFrameCount > 64)
+                          SwitchListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('试跑前 64 个抽样帧', style: TextStyle(fontSize: 13)),
+                            subtitle: Text(
+                              cfg.panoTrial ? '只处理视频开头，关闭后可处理整段。' : '当前处理整段视频。长视频内存占用较高，建议先试跑。',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            value: cfg.panoTrial,
+                            onChanged: c.isRunning
+                                ? null
+                                : (v) {
+                                    cfg.panoTrial = v;
+                                    c.notifyConfigChanged();
+                                  },
+                          ),
+                      ],
+                      const SizedBox(height: 8),
+                      SwitchListTile(
+                        key: const ValueKey('loop-vggt-switch'),
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('LoopVGGT 循环推理增强（免训练）', style: TextStyle(fontSize: 13)),
+                        subtitle: Text(
+                          switch (cfg.backbone) {
+                            'vggt-1b' => '重放第 [5,8] 层对 × K=4 次（零额外权重），略降帧率换更高位姿与重建精度',
+                            'vggt-omega' => '重放第 [8,9] 层对 × K=4 次（Patch 作用域 · 锚定 β=0.125），无额外显存提精度',
+                            'pi3x' => '重放第 [4,8] 层对 × K=3 次（阻尼欧拉更新），降低深度误差与几何漂移',
+                            'panovggt' => '重放第 [4,8] 球面层对 × K=3 次，强化 360° 远景深度与跨窗一致性',
+                            _ => '重放单视角第 [2] 块 × K=3 次（预计算缓存复用，几乎零额外耗时）',
+                          },
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                        value: cfg.enableLoopVggt,
+                        onChanged: c.isRunning ? null : (v) => c.setLoopVggtEnabled(v),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        isPano ? '全景分辨率档位（2∶1 等距柱状，14 的整数倍）' : '输入像素预算（论文 10.1 节精度-速度档位）',
+                        style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11),
+                      ),
                       const SizedBox(height: 6),
                       SegmentedButton<int>(
-                        segments: const [
-                          ButtonSegment(value: 224, label: Text('224² 极速')),
-                          ButtonSegment(value: 308, label: Text('308² 推荐')),
-                          ButtonSegment(value: 512, label: Text('512² 高精')),
+                        segments: [
+                          ButtonSegment(
+                            value: 224,
+                            label: Text(
+                              isPano ? '224×448' : '224² 极速',
+                              style: isPano ? const TextStyle(fontSize: 11.5) : null,
+                            ),
+                          ),
+                          ButtonSegment(
+                            value: 308,
+                            label: Text(
+                              isPano ? '308×616 推荐' : '308² 推荐',
+                              style: isPano ? const TextStyle(fontSize: 11.5) : null,
+                            ),
+                          ),
+                          ButtonSegment(
+                            value: 512,
+                            label: Text(
+                              isPano ? '518×1036' : '512² 高精',
+                              style: isPano ? const TextStyle(fontSize: 11.5) : null,
+                            ),
+                          ),
                         ],
                         selected: {cfg.pixelBudget},
                         onSelectionChanged: c.isRunning
@@ -401,11 +535,17 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       ),
                       const SizedBox(height: 5),
                       Text(
-                        switch (cfg.pixelBudget) {
-                          224 => '极速模式：最高帧率（RTX 4070 实测约 15–20 FPS），适合长视频快速预览',
-                          512 => '高精模式：全局注意力计算量约为 308² 的 7.5×（实测约 6–8 FPS），细节最密',
-                          _ => '论文默认推荐档位（RTX 4070 实测约 12–16 FPS），兼顾速度与重建精度',
-                        },
+                        isPano
+                            ? switch (cfg.pixelBudget) {
+                                224 => '全景极速档（224×448）：显存占用约 2 GB，适合长轨迹全景视频快速预览',
+                                512 => '全景高精档（518×1036）：360° 细节最密，建议 ≥8 GB 显存（自动缩窗防 OOM）',
+                                _ => '全景推荐档（308×616，RTX 4070 实测约 10–12 FPS）：兼顾球面细节与多窗拼接稳定性',
+                              }
+                            : switch (cfg.pixelBudget) {
+                                224 => '极速模式：最高帧率（RTX 4070 实测约 15–20 FPS），适合长视频快速预览',
+                                512 => '高精模式：全局注意力计算量约为 308² 的 7.5×（实测约 6–8 FPS），细节最密',
+                                _ => '论文默认推荐档位（RTX 4070 实测约 12–16 FPS），兼顾速度与重建精度',
+                              },
                         style: TextStyle(color: cs.onSurfaceVariant, fontSize: 10.5),
                       ),
                       const SizedBox(height: 12),
@@ -431,13 +571,59 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                               style: GeoReliefTheme.monoMetric.copyWith(fontSize: 12)),
                         ],
                       ),
+                      Row(
+                        children: [
+                          Text(isPano ? '全景滑窗帧数' : '关键帧缓存上限',
+                              style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: DropdownButton<int>(
+                              key: const ValueKey('cache-frames'),
+                              isExpanded: true,
+                              value: cfg.cacheFrames,
+                              onChanged: c.isRunning
+                                  ? null
+                                  : (v) {
+                                      if (v != null) c.setCacheFrames(v);
+                                    },
+                              items: [
+                                for (final n in SlamJobConfig.cacheOptions)
+                                  DropdownMenuItem(
+                                    value: n,
+                                    child: Text(n == 0 ? '按可用显存自动调整' : '$n 帧', style: const TextStyle(fontSize: 12)),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      SwitchListTile(
+                        title: const Text('重建后校正相机位姿', style: TextStyle(fontSize: 13)),
+                        subtitle: Text(
+                          isPano ? '360° 全景分窗模式自动执行重叠 Sim(3) 对齐，无需单独开启' : '用独立匹配点验证，误差下降后才应用',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                        dense: true,
+                        value: !isPano && cfg.refinePoses,
+                        onChanged: (c.isRunning || isPano) ? null : c.setPoseRefinement,
+                        contentPadding: EdgeInsets.zero,
+                      ),
+                      Text(
+                        isPano
+                            ? '全景模式按显存自动选择 4–8 帧重叠滑窗，并通过 Sim(3) 全局对齐拼接。'
+                            : '显存或系统内存紧张时会下调缓存，实际帧数见右侧。',
+                        style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11),
+                      ),
                       SwitchListTile(
                         dense: true,
                         contentPadding: EdgeInsets.zero,
                         title: const Text('地图复用 (Map Reuse)', style: TextStyle(fontSize: 13)),
-                        subtitle: const Text('重访区域重建 KV Cache 而不增加冗余关键帧', style: TextStyle(fontSize: 11)),
-                        value: cfg.enableMapReuse,
-                        onChanged: c.isRunning
+                        subtitle: Text(
+                          isPano ? '360° 全景分窗模式自动处理，无需开启' : '重访区域重建 KV Cache 而不增加冗余关键帧',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                        value: !isPano && cfg.enableMapReuse,
+                        onChanged: (c.isRunning || isPano)
                             ? null
                             : (v) {
                                 cfg.enableMapReuse = v;
@@ -448,9 +634,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                         dense: true,
                         contentPadding: EdgeInsets.zero,
                         title: const Text('闭环检测与 Sim(3) 全局优化', style: TextStyle(fontSize: 13)),
-                        subtitle: const Text('DINOv2-GeM / SALAD 检索 + 双向几何校验', style: TextStyle(fontSize: 11)),
-                        value: cfg.enableLoopClosure,
-                        onChanged: c.isRunning
+                        subtitle: Text(
+                          isPano ? '360° 全景分窗模式内置重叠 Sim(3) 优化，无需单独开启' : 'DINOv2-GeM / SALAD 检索 + 双向几何校验',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                        value: !isPano && cfg.enableLoopClosure,
+                        onChanged: (c.isRunning || isPano)
                             ? null
                             : (v) {
                                 cfg.enableLoopClosure = v;
@@ -470,6 +659,59 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                 c.notifyConfigChanged();
                               },
                       ),
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('解析完成自动烘焙贴图模型', style: TextStyle(fontSize: 13)),
+                        subtitle: const Text('去悬浮噪点 + 几何体吸附 + 原视频高清 UV 贴图，中心向外扩散切换', style: TextStyle(fontSize: 11)),
+                        value: cfg.enableAutoBake,
+                        onChanged: c.isRunning ? null : (v) => c.setAutoBakeEnabled(v),
+                      ),
+                      if (cfg.enableAutoBake) ...[
+                        const SizedBox(height: 6),
+                        Row(
+                          children: [
+                            Text('烘焙引擎', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5)),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: SegmentedButton<String>(
+                                style: ButtonStyle(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                segments: const [
+                                  ButtonSegment(value: 'tsdf', label: Text('高精 TSDF', style: TextStyle(fontSize: 11.5))),
+                                  ButtonSegment(value: 'neural_sdf', label: Text('AI 补洞', style: TextStyle(fontSize: 11.5))),
+                                ],
+                                selected: {cfg.bakeMethod},
+                                onSelectionChanged: c.isRunning ? null : (s) => c.setBakeMethod(s.first),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Row(
+                          children: [
+                            Text('贴图精度', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 11.5)),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: SegmentedButton<int>(
+                                style: ButtonStyle(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                segments: const [
+                                  ButtonSegment(value: 1024, label: Text('1K', style: TextStyle(fontSize: 11.5))),
+                                  ButtonSegment(value: 2048, label: Text('2K 高清', style: TextStyle(fontSize: 11.5))),
+                                  ButtonSegment(value: 4096, label: Text('4K 超清', style: TextStyle(fontSize: 11.5))),
+                                ],
+                                selected: {cfg.bakeTextureSize},
+                                onSelectionChanged: c.isRunning ? null : (s) => c.setBakeTextureSize(s.first),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -487,7 +729,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                               height: 54,
                               child: c.isPaused
                                   ? FilledButton.icon(
-                                      onPressed: c.resumeReconstruction,
+                                      onPressed: c.isRewinding ? null : _continueFromSelection,
                                       icon: const Icon(Icons.play_arrow_rounded),
                                       label: const Text('继续重建'),
                                     )
@@ -516,7 +758,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                           c.engineReady ? Icons.play_arrow_rounded : Icons.hourglass_top_rounded,
                           size: 22,
                         ),
-                        label: Text(c.engineReady ? '一键启动 KV-SLAM 三维重建' : '本地引擎启动中，请稍候...'),
+                        label: Text(c.engineReady
+                            ? (isPano ? '一键启动 360° 全景三维重建' : '一键启动 KV-SLAM 三维重建')
+                            : '本地引擎启动中，请稍候...'),
                       ),
               ),
             ],
@@ -532,7 +776,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                 children: [
                   Expanded(child: _kpiCard(cs, '处理帧率', '${c.progress.fps.toStringAsFixed(1)} FPS', Icons.speed_rounded)),
                   const SizedBox(width: 10),
-                  Expanded(child: _kpiCard(cs, '关键帧 / 缓存', '${c.progress.keyframeCount} / ${c.progress.activeCacheSize}', Icons.layers_rounded)),
+                  Expanded(
+                    child: _kpiCard(
+                      cs,
+                      '关键帧 ${c.lastSummary?.keyframeCount ?? c.progress.keyframeCount}',
+                      cacheLimit > 0 ? '缓存 $cacheSize/$cacheLimit' : '缓存 $cacheSize',
+                      Icons.layers_rounded,
+                    ),
+                  ),
                   const SizedBox(width: 10),
                   Expanded(child: _kpiCard(cs, '地图复用 / 闭环', '${c.progress.mapReuseCount} / ${c.progress.loopClosureCount}', Icons.loop_rounded)),
                   const SizedBox(width: 10),
@@ -565,23 +816,29 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       Builder(builder: (_) {
                         final st = c.progress.trackingStatus;
                         final isSensorDriven = st == 'SENSOR_LOCK' || st == 'SENSOR_BRIDGE';
-                        final badgeBg = isSensorDriven
-                            ? cs.tertiaryContainer
-                            : (c.isRunning ? cs.primaryContainer : cs.secondaryContainer);
-                        final badgeFg = isSensorDriven
-                            ? cs.onTertiaryContainer
-                            : (c.isRunning ? cs.onPrimaryContainer : cs.onSecondaryContainer);
-                        final badgeLabel = switch (st) {
-                          'SENSOR_LOCK' => '传感器锁定',
-                          'SENSOR_BRIDGE' => '传感器桥接',
-                          _ => st,
-                        };
+                        final badgeBg = c.isBaking
+                            ? cs.primaryContainer
+                            : isSensorDriven
+                                ? cs.tertiaryContainer
+                                : (c.isRunning ? cs.primaryContainer : cs.secondaryContainer);
+                        final badgeFg = c.isBaking
+                            ? cs.onPrimaryContainer
+                            : isSensorDriven
+                                ? cs.onTertiaryContainer
+                                : (c.isRunning ? cs.onPrimaryContainer : cs.onSecondaryContainer);
+                        final badgeLabel = c.isBaking
+                            ? '自动烘焙'
+                            : switch (st) {
+                                'SENSOR_LOCK' => '传感器锁定',
+                                'SENSOR_BRIDGE' => '传感器桥接',
+                                _ => st,
+                              };
                         final rightStageW = constraints.maxWidth - leftColWidth;
                         final actions = <Widget>[
                           if (c.isRunning)
                             FilledButton.tonalIcon(
                               style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
-                              onPressed: c.isPaused ? c.resumeReconstruction : c.pauseReconstruction,
+                              onPressed: c.isRewinding ? null : (c.isPaused ? _continueFromSelection : c.pauseReconstruction),
                               icon: Icon(c.isPaused ? Icons.play_arrow_rounded : Icons.pause_rounded, size: 16),
                               label: Text(c.isPaused ? '继续重建' : '暂停纠错', style: const TextStyle(fontSize: 12)),
                             ),
@@ -594,6 +851,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                 size: 16,
                               ),
                               label: Text(_showSplitVideo ? '隐藏原视频' : '同屏对照', style: const TextStyle(fontSize: 12)),
+                            ),
+                          if (c.lastSummary != null && !c.isRunning && !c.isBaking)
+                            TextButton.icon(
+                              style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                              onPressed: c.triggerManualBake,
+                              icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                              label: Text(c.bakedMesh != null ? '重新烘焙' : '立即烘焙', style: const TextStyle(fontSize: 12)),
                             ),
                           if (c.lastSummary != null) ...[
                             TextButton.icon(
@@ -610,6 +874,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                             ),
                           ],
                         ];
+                        final statusText = c.isBaking
+                            ? (c.bakeMessage.isEmpty ? '正在自动烘焙三维贴图模型...' : c.bakeMessage)
+                            : (c.bakedMesh != null && !c.isRunning && c.bakeMessage.isNotEmpty
+                                ? c.bakeMessage
+                                : (c.progress.message.isEmpty
+                                    ? '就绪：请选择手机端 GeoRelief ZIP 或手持视频'
+                                    : c.progress.message));
                         final statusRow = Row(
                           children: [
                             Container(
@@ -626,7 +897,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                             const SizedBox(width: 10),
                             Expanded(
                               child: Text(
-                                c.progress.message.isEmpty ? '就绪：请选择手机端 GeoRelief ZIP 或手持视频' : c.progress.message,
+                                statusText,
                                 style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
@@ -657,10 +928,24 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       LinearProgressIndicator(
                         value: c.isRunning
                             ? (c.progress.totalFrames > 0 ? c.progress.fraction : null)
-                            : (c.lastSummary != null ? 1.0 : 0.0),
+                            : c.isBaking
+                                ? (c.bakeProgress > 0.02 ? c.bakeProgress : null)
+                                : (c.lastSummary != null ? 1.0 : 0.0),
                         borderRadius: BorderRadius.circular(8),
                         minHeight: 6,
                       ),
+                      if (denseExtraFrames > 0 || c.lastSummary != null) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          [
+                            if (denseExtraFrames > 0) '局部补算 $denseExtraFrames 帧',
+                            if (c.lastSummary case final summary?) summary.cloudReport,
+                          ].join('  ·  '),
+                          style: TextStyle(fontSize: 11.5, color: cs.primary, fontWeight: FontWeight.w500),
+                        ),
+                      ],
+                      if (c.lastSummary?.refinementReport.isNotEmpty == true)
+                        Text(c.lastSummary!.refinementReport, style: TextStyle(fontSize: 11.5, color: cs.primary)),
                       // Manual Time-Travel Rewind Panel (visible immediately whenever Paused!)
                       if (c.isRunning && c.isPaused && c.checkpoints.isNotEmpty) ...[
                         const SizedBox(height: 10),
@@ -694,6 +979,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                             flex: 6,
                             child: PointCloudViewport(
                               cloud: c.pointCloud,
+                              bakedMesh: c.bakedMesh,
+                              bakeRevision: c.bakeRevision,
+                              isBaking: c.isBaking,
+                              bakeProgress: c.bakeProgress,
+                              bakeMessage: c.bakeMessage,
                               isRunning: c.isRunning,
                               renderBackendMode: c.renderBackendMode,
                             ),
@@ -702,6 +992,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       )
                     : PointCloudViewport(
                         cloud: c.pointCloud,
+                        bakedMesh: c.bakedMesh,
+                        bakeRevision: c.bakeRevision,
+                        isBaking: c.isBaking,
+                        bakeProgress: c.bakeProgress,
+                        bakeMessage: c.bakeMessage,
                         isRunning: c.isRunning,
                         renderBackendMode: c.renderBackendMode,
                       ),
@@ -776,7 +1071,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  '人工时光回溯 · 目标检查点：关键帧 #${sel.index} / ${ckpts.length}（视频帧 ${sel.frameIdx} · ${sel.timeSec.toStringAsFixed(1)}s）',
+                  '续扫节点 #${sel.index} / ${ckpts.length}  ·  ${sel.timeSec.toStringAsFixed(2)} 秒  ·  源帧 ${sel.frameIdx}',
                   style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: cs.onSurface),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -820,7 +1115,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Text('恢复时跳过故障片段：', style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
+              Text('跳过故障片段', style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
               for (final skipOpt in const [0, 5, 15, 30])
                 ChoiceChip(
                   label: Text(skipOpt == 0 ? '不跳过' : '+$skipOpt 帧', style: const TextStyle(fontSize: 11)),
@@ -829,29 +1124,50 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   onSelected: (_) => setState(() => _rewindSkipFrames = skipOpt),
                 ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          if (_videoInput) ...[
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text('局部逐帧处理', style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
+                for (final seconds in const [0, 2, 5, 10, 20])
+                  ChoiceChip(
+                    key: ValueKey('dense-seconds-$seconds'),
+                    label: Text(seconds == 0 ? '原速抽帧' : '$seconds 秒', style: const TextStyle(fontSize: 11)),
+                    selected: _rewindDenseSeconds == seconds,
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    onSelected: (_) => setState(() => _rewindDenseSeconds = seconds),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              _rewindDenseSeconds == 0
+                  ? '偏差较大时，可选一段原视频逐帧处理，结束后自动恢复原抽帧率。'
+                  : '从续扫位置起逐帧处理 $_rewindDenseSeconds 秒，随后恢复原抽帧率。',
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+            ),
+          ] else
+            Text('图像序列已逐张处理，无法在帧间补取图像。', style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
               FilledButton.tonalIcon(
                 style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
-                onPressed: c.isRewinding
-                    ? null
-                    : () {
-                        setState(() => _selectedRewindKfIdx = null);
-                        c.rewindToKeyframe(sel.kfId, skipFrames: _rewindSkipFrames, resumeAfter: false);
-                      },
+                onPressed: c.isRewinding ? null : () => _continueFromSelection(preview: true),
                 icon: const Icon(Icons.undo_rounded, size: 16),
                 label: Text(c.isRewinding ? '回溯中...' : '回溯并预览', style: const TextStyle(fontSize: 12)),
               ),
               FilledButton.icon(
                 style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
-                onPressed: c.isRewinding
-                    ? null
-                    : () {
-                        setState(() => _selectedRewindKfIdx = null);
-                        if (selIdx < maxIdx || _rewindSkipFrames > 0) {
-                          c.rewindToKeyframe(sel.kfId, skipFrames: _rewindSkipFrames, resumeAfter: true);
-                        } else {
-                          c.resumeReconstruction();
-                        }
-                      },
+                onPressed: c.isRewinding ? null : _continueFromSelection,
                 icon: const Icon(Icons.play_arrow_rounded, size: 17),
                 label: const Text('从此位置继续重建', style: TextStyle(fontSize: 12)),
               ),
